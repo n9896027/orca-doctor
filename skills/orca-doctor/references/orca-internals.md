@@ -1,0 +1,41 @@
+# Orca v1.4.292 底层契约与常见根因手册
+
+本文档沉淀 Orca 本机运行态已实证（`static` / `local-runtime`）的内部机制，供排查从未见过的新故障时速查。
+
+## 1. 三大本地 SQLite 只读架构（严禁直写）
+
+1. **`~/Library/Application Support/Orca/profiles/local-default/profile-state.db`**
+   - `profile_state_documents`：
+     - `bots` + `botsNewerAgents`：保存全部 Bot 元数据（`id`、`name`、`agent`、`folder`、`folderWorkspaceId`、`chatSessionId`）。其中 `chatSessionId` 是唯一真主聊天 ID。
+     - `workspaceSession`（以及切片表 `profile_state_document_parts` 中 `part_key='["unifiedTabs","folder:<id>"]'`）：记录每个工作区顶部标签列表。若存在非真 `chatSessionId` 但 `conversationName == "Home"` 的条目，即为**分叉 Home 标签**。
+     - `settings`：全局设置（如 `workspaceCleanupPolicy`、`nativeChatIdleCompaction`）。
+2. **`~/Library/Application Support/Orca/agent-session-domain.db`**
+   - `agent_session_records`：保存 `conversationName`、`createdAt`、`updatedAt`、`lastTurn`、`forkedFrom`。
+   - `journal_items`：按 `session_id` 与 `ordinal` 存储消息与 `tool-call`。`payload_json` 超过阈值会触发本地模型（尤其 `pi` + MLX 64K MTP 窗口）预填充拖慢甚至超时。
+   - **`output_blob` 解压契约**：工具大输出会被压缩写入 `output_blob`，通常第 0 字节为版本标记 `0x01`，从第 1 字节起为 Zstandard 帧（魔数 `28 b5 2f fd`）。解压：`blob[1:]` 喂给 `zstd -d -c`。
+3. **`~/Library/Application Support/Orca/orchestration.db`**
+   - `bot_groups`：群聊定义（`name`、`folderWorkspaceId`、`members`、`threads`、`replyMode`）。群聊中多出的条目往往是 `threads` 里的空子话题，而非重复群聊。
+   - `worker_dispatches` & `worker_terminal_resources`：派发任务与终端资源映射。
+
+## 2. 「手机端关不掉 Worker」根因：借壳终端（`ownership_state = 'external'`）
+
+- 当任务通过 `orca terminal create` 先拉起 PTY 再由 `orca orchestration worker-start --terminal <handle>` 接入时，`worker_terminal_resources.ownership_state` 为 `'external'`。
+- 在手机端或单纯调用 `orca orchestration worker-stop --dispatch <id>` 时，Orca 为避免误杀用户自建终端，会返回 `stop_unknown: The worker terminal is external; no terminal was closed.`，导致卡在流式重连（如 Codex `Reconnecting...`）的 PTY 进程与 UI 卡片继续转圈。
+- **正确双步处置**：
+  1. `orca orchestration worker-stop --environment local --dispatch <ctx_id> --json`（先加围栏）
+  2. `orca terminal close --environment local --terminal <term_handle> --tab --json`（真正关闭 PTY 并注销 Tab）
+  3. 再等待 2 秒核对 `ps` 中是否仍残留匹配同一 `ORCA_TERMINAL_HANDLE` 的子进程。
+
+## 3. 自动化运行机制与常见坑
+
+- **`runsIn: "chat"` vs `runsIn: "new"`**：
+  - `runsIn: "chat"`：直接在 Bot 主聊天里跑并原地摊开展示，适合轻量化巡检（如已限长的单行采集）。
+  - `runsIn: "new"` + `resultsTo: "chat"`：后台新建支线运行，主聊天渲染折叠卡片 `automation-result`（多次汇总为 `N updates`）并附「Bot 尚未读取此结果」，适合重搜索/多轮任务（如 `DSH` / `studio-cn`）以免撑爆主聊天。
+- **僵尸 `dispatched` run**：若 Orca 重启或异常中断未回写结束状态，旧 run 会永远停在 `dispatched` 占着「工作中」列表，需使用 `orca automations cancel-run <aid> --run <rid>` 清理。
+- **本地单槽 `pi` 错峰**：多个 `agentId == "pi"` 定时任务必须错开分钟（如 `:05/:35`、`:10`），否则同时抢占本地 `127.0.0.1:11234` MLX 槽位引发排队超时。
+
+## 4. 支线聊天与插件能力边界
+
+- 当前 Orca（v1.4.292）`orca bot chats` 仅支持 `list`/`open`，Plugin Host API 仅支持 `terminal.close`，**无法通过 CLI 或插件静默批量关闭历史支线聊天**。防堆积应优先改为在自动化 Prompt 里复用固定 `--chat <sessionId>`。
+- 对原生 Chat 会话（`orca_session_id:...`）禁止调用 `terminal.focus`，应调 `workspace.open` 打开对应 Bot 工作区。
+- Codex 全局 `~/.codex/config.toml` 的 `[mcp_servers.<name>]` 会被 Codex Bot 静态名录展示，但 Codex 运行时实际遵从各自节下的 `enabled = false` 门禁（通过 `codex mcp list --json` 仅抽查 `(name, enabled)` 验真）。

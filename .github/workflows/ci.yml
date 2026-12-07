@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate manifest, assets & privacy boundaries
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(".")
+          manifest = json.loads((root / "orca-plugin.json").read_text(encoding="utf-8"))
+          assert manifest["manifestVersion"] == 2, "manifestVersion must be 2"
+          assert "publisher" not in manifest, "Deprecated publisher key must stay omitted"
+          assert manifest["license"] == "MIT"
+          assert (root / "LICENSE").is_file(), "LICENSE missing"
+
+          total_img_bytes = 0
+          for key, limit_kb in [("icon", 256), ("cover", 1024)]:
+              val = manifest[key]
+              rel = val if isinstance(val, str) else val["path"]
+              p = root / rel
+              assert p.is_file(), f"Missing {rel}"
+              sz = p.stat().st_size
+              total_img_bytes += sz
+              assert sz <= limit_kb * 1024, f"{rel} exceeds {limit_kb} KB"
+
+          for shot in manifest.get("screenshots", []):
+              p = root / shot["path"]
+              assert p.is_file(), f"Missing {shot['path']}"
+              sz = p.stat().st_size
+              total_img_bytes += sz
+              assert sz <= 1536 * 1024, f"{shot['path']} exceeds 1536 KB"
+
+          assert total_img_bytes <= 8 * 1024 * 1024, "Total image assets exceed 8 MB"
+
+          secret_re = re.compile(r"(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|-----BEGIN [A-Z ]+PRIVATE KEY-----)")
+          for p in root.rglob("*"):
+              if ".git" in p.parts or p.is_symlink():
+                  assert not p.is_symlink(), f"Symlinks are disallowed: {p}"
+                  continue
+              if p.is_file() and p.suffix in {".py", ".ts", ".js", ".html", ".css", ".json", ".md"}:
+                  txt = p.read_text(encoding="utf-8", errors="ignore")
+                  assert not secret_re.search(txt), f"Credential-like pattern in {p}"
+
+          print(f"Manifest & hygiene checks passed (assets={total_img_bytes} bytes)")
+          PY

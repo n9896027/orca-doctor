@@ -1,0 +1,1193 @@
+const api = globalThis.orca
+const $ = (id) => document.getElementById(id)
+
+const CLEANNEST_REPO_URL = 'https://github.com/n9896027/CleanNest'
+const CLEANNEST_BREW_CMD = 'brew install --cask n9896027/tap/cleannest'
+
+function applyTheme(scheme) {
+  const isLight = scheme === 'light' || document.documentElement.classList.contains('light')
+  document.documentElement.classList.toggle('light', isLight)
+}
+
+if (api?.on) {
+  api.on('theme', (payload) => applyTheme(payload?.colorScheme))
+}
+applyTheme(document.documentElement.classList.contains('light') ? 'light' : 'dark')
+
+const initialRawLocale = String(api?.locale || navigator.language || 'en').toLowerCase()
+let currentLang = initialRawLocale.startsWith('zh') ? 'zh' : 'en'
+let snapshot = null
+let scanning = false
+let switchingLang = false
+let consulting = false
+let proposingBot = false
+let showAllBots = false
+const fixingActions = new Set()
+const failedFixMessages = new Map()
+const openDimensions = new Set()
+let autoOpenedOnLoad = false
+
+const I18N = {
+  zh: {
+    statusLabels: { healthy: '健康正常', warning: '存在预警', error: '存在故障', neutral: '体检中' },
+    dimShort: {
+      runtime_watchdog: '守护',
+      home_chat_bloat: '聊天',
+      automation_health: '调度',
+      plugin_health: '插件',
+      soul_and_group_hygiene: '守则',
+      mcp_privilege_boundary: '权限',
+      mac_vitals_and_orphans: '散热',
+    },
+    rescanBtn: '立即体检',
+    rescanBusy: '体检中…',
+    langSwitchLabel: 'EN',
+    findingsTitle: '异常处置队列',
+    findingsNone: '0 项异常',
+    findingsMeta: (e, w, f) => `故障 ${e} · 预警 ${w} · 可自愈 ${f}`,
+    allClear: '7 大维度运行平稳，当前无需介入处理',
+    loadingFindings: '正在采集 7 维运行态基线…',
+    sevErr: '故障',
+    sevWarn: '预警',
+    fixing: '修复并复检中…',
+    retryFix: '重试修复',
+    fixDefault: '一键修复',
+    consultFinding: '派单深度会诊',
+    lastFixFailed: (m) => `上次修复失败：${m}`,
+    meterCur: (v) => `当前 ${v} KB`,
+    meterLimit: (v, pct) => `阈值 ${v} KB (${pct}%)`,
+    sessionChip: (s) => `会话 #${s}`,
+    itemsChip: (n) => `${n} 条记录`,
+    matchedChip: (s) => `匹配：${s}`,
+    thermalTitle: '热力与算力波形',
+    legTemp: '温度 °C',
+    legCpu: 'CPU %',
+    avg5m: (v) => `5m 均 ${v}°C`,
+    avg5mEmpty: '5m 均 --',
+    cpuRange: (c, lo, hi) => `CPU ${c} · 极值 ${lo}–${hi}°C`,
+    cpuOnly: (c) => `CPU ${c}`,
+    nowLabel: '现在',
+    limit75: '75°C 警戒线',
+    noCleanNestCurve: '安装开源 CleanNest 后解锁 30m 实时硬件温度波形',
+    memoryTitle: '统一内存与核心守护',
+    memReclaimable: (v) => `可回收 ${v} GB`,
+    memPending: '内存待采样',
+    memEmpty: '暂无内存分布桶数据',
+    memBasicLoad: (cpu, disk) => `系统负载 ${cpu ?? '--'}% · 磁盘余 ${disk ?? '--'} GB`,
+    cnPill: '⚡ CleanNest ↗',
+    cnPromoTitle: '⚡ 联动 CleanNest 解锁硬件与孤儿进程遥测',
+    cnPromoDesc: '安装开源 Apple 公证工具 CleanNest，即可显示 30 分钟核心温度曲线、统一内存分层光谱与孤儿 MCP 审计（零后台打扰）。',
+    cnCopyBrew: '复制 brew install 命令',
+    cnBrewCopied: '已复制 CleanNest 安装命令：',
+    cnOpenRepo: 'CleanNest GitHub ↗',
+    cnRepoCopied: '已复制 CleanNest GitHub 仓库地址：',
+    orcaOffline: '离线',
+    orphansLabel: (v) => `孤儿 ${v ?? '--'}`,
+    diskFreeLabel: (v) => (typeof v === 'number' ? `磁盘余 ${v} GB` : '磁盘 --'),
+    botChatsTitle: 'Bot 主聊天水位',
+    botChatsMeta: (wt, bots) => `${wt} 活跃工作区 · ${bots} Bot`,
+    botChatsEmpty: '暂无 Bot 主聊天采样明细',
+    botFork: (n) => `${n} 分叉`,
+    botMetric: (kb, items) => `<strong>${kb} KB</strong> · ${items} 条`,
+    botLimitTip: (kb) => `膨胀阈值 ${kb} KB`,
+    showAllBots: (n) => `查看全部 ${n} 个 Bot`,
+    showTopBots: '收起至前 6 项',
+    autoTitle: '自动化错峰刻度',
+    autoMeta: (e, c, ev, o) => `${e}启用 · ${c}定时 · ${ev}事件 · ${o}单次`,
+    autoEmpty: '暂无自动化调度采样数据',
+    extraCron: (n) => `另有 ${n} 条非标准表达式周期任务在后台运行`,
+    consultTitle: '未知错误会诊与急救',
+    botOnline: (name) => `● 专职接诊：${name}`,
+    botFallback: (name) => `暂派 ${name}（待建专职 Bot）`,
+    botNone: '未检测到 Bot（待建）',
+    symptomPlaceholder: '描述新异常（如：某 Bot 无响应、卡重连…）',
+    consultBtn: '派单会诊',
+    consultBusy: '派单中…',
+    proposeDefault: '向现有 Bot 申请创建 orca-doctor',
+    proposeBusy: '正在发送申请…',
+    proposeSent: '已发送创建提案（去对应 Bot 主聊天确认）',
+    copyCliBtn: '复制外部终端急救命令',
+    dimsTitle: '7 维临床体检凭单',
+    dimsMeta: (p, t) => `${p} / ${t} 通过`,
+    dimNoDetails: '无额外明细',
+    rescanOk: (p, t) => `已完成全量体检（${p}/${t} 通过）。`,
+    rescanErr: (e) => `体检失败：${e}`,
+    fixOkDefault: '修复成功并已复检。',
+    fixErrDefault: '修复失败，请检查日志或重试。',
+    fixCallErr: (e) => `修复调用异常：${e}`,
+    consultNeedSymptom: '请先输入一条需要排查的未知症状描述。',
+    consultErrDefault: '派单失败。',
+    consultCallErr: (e) => `派单请求异常：${e}`,
+    proposeDoneDefault: '请求已处理。',
+    proposeCallErr: (e) => `发送创建提案失败：${e}`,
+    cliCopied: '已复制外部终端急救命令（Orca 卡死时可直接粘贴到任意终端/T3 Code 运行）：',
+    cliFallback: '请复制以下外部终端急救命令：',
+    snapshotErr: (e) => `读取体检数据失败：${e}`,
+  },
+  en: {
+    statusLabels: { healthy: 'Healthy', warning: 'Warning', error: 'Critical', neutral: 'Scanning' },
+    dimShort: {
+      runtime_watchdog: 'Guard',
+      home_chat_bloat: 'Chats',
+      automation_health: 'Cron',
+      plugin_health: 'Plugs',
+      soul_and_group_hygiene: 'SOUL',
+      mcp_privilege_boundary: 'MCP',
+      mac_vitals_and_orphans: 'Mac',
+    },
+    rescanBtn: 'Scan',
+    rescanBusy: 'Scanning…',
+    langSwitchLabel: '中',
+    findingsTitle: 'Action Queue',
+    findingsNone: '0 issues',
+    findingsMeta: (e, w, f) => `${e} err · ${w} warn · ${f} fixable`,
+    allClear: 'All 7 diagnostic dimensions passed. No manual intervention required.',
+    loadingFindings: 'Collecting 7-dimension runtime baseline…',
+    sevErr: 'ERR',
+    sevWarn: 'WARN',
+    fixing: 'Fixing & Rescanning…',
+    retryFix: 'Retry Fix',
+    fixDefault: 'Auto-Fix',
+    consultFinding: 'Diagnose via Bot',
+    lastFixFailed: (m) => `Last fix failed: ${m}`,
+    meterCur: (v) => `Current ${v} KB`,
+    meterLimit: (v, pct) => `Limit ${v} KB (${pct}%)`,
+    sessionChip: (s) => `Session #${s}`,
+    itemsChip: (n) => `${n} items`,
+    matchedChip: (s) => `Matched: ${s}`,
+    thermalTitle: 'Thermal & CPU Waveform',
+    legTemp: 'Temp °C',
+    legCpu: 'CPU %',
+    avg5m: (v) => `5m avg ${v}°C`,
+    avg5mEmpty: '5m avg --',
+    cpuRange: (c, lo, hi) => `CPU ${c} · ${lo}–${hi}°C`,
+    cpuOnly: (c) => `CPU ${c}`,
+    nowLabel: 'Now',
+    limit75: '75°C threshold',
+    noCleanNestCurve: 'Install open-source CleanNest to unlock 30m Apple Silicon thermal waveform',
+    memoryTitle: 'Unified Memory & Guards',
+    memReclaimable: (v) => `Free ${v} GB`,
+    memPending: 'Memory pending',
+    memEmpty: 'No memory bucket telemetry available',
+    memBasicLoad: (cpu, disk) => `CPU load ${cpu ?? '--'}% · Disk free ${disk ?? '--'} GB`,
+    cnPill: '⚡ CleanNest ↗',
+    cnPromoTitle: '⚡ Unlock Hardware Thermal & Orphan MCP Telemetry with CleanNest',
+    cnPromoDesc: 'Install open-source notarized CleanNest for macOS to enable live 30m temperature curves, unified memory spectrum, and orphan MCP auditing.',
+    cnCopyBrew: 'Copy brew install',
+    cnBrewCopied: 'Copied CleanNest install command:',
+    cnOpenRepo: 'CleanNest GitHub ↗',
+    cnRepoCopied: 'Copied CleanNest GitHub URL:',
+    orcaOffline: 'offline',
+    orphansLabel: (v) => `Orphans ${v ?? '--'}`,
+    diskFreeLabel: (v) => (typeof v === 'number' ? `Disk ${v} GB` : 'Disk --'),
+    botChatsTitle: 'Bot Context Gauges',
+    botChatsMeta: (wt, bots) => `${wt} active · ${bots} bots`,
+    botChatsEmpty: 'No bot Home Chat samples found',
+    botFork: (n) => `${n} fork`,
+    botMetric: (kb, items) => `<strong>${kb} KB</strong> · ${items}`,
+    botLimitTip: (kb) => `Bloat limit ${kb} KB`,
+    showAllBots: (n) => `Show all ${n} bots`,
+    showTopBots: 'Show top 6',
+    autoTitle: '60m Cron Distribution',
+    autoMeta: (e, c, ev, o) => `${e} on · ${c} cron · ${ev} evt · ${o} 1x`,
+    autoEmpty: 'No automation schedule telemetry',
+    extraCron: (n) => `+${n} non-standard interval job(s) running in background`,
+    consultTitle: 'Diagnosis & External Rescue',
+    botOnline: (name) => `● Dedicated: ${name}`,
+    botFallback: (name) => `Fallback: ${name}`,
+    botNone: 'No bots found yet',
+    symptomPlaceholder: 'Describe issue (e.g., stuck bot, stalled worker)…',
+    consultBtn: 'Diagnose',
+    consultBusy: 'Sending…',
+    proposeDefault: 'Propose Dedicated orca-doctor Bot',
+    proposeBusy: 'Sending proposal…',
+    proposeSent: 'Proposal sent (confirm card in Bot Home Chat)',
+    copyCliBtn: 'Copy External Rescue CLI',
+    dimsTitle: '7-Dimension Clinical Report',
+    dimsMeta: (p, t) => `${p} / ${t} passed`,
+    dimNoDetails: 'No extra details',
+    rescanOk: (p, t) => `Full audit complete (${p}/${t} passed).`,
+    rescanErr: (e) => `Audit failed: ${e}`,
+    fixOkDefault: 'Fix applied and re-verified.',
+    fixErrDefault: 'Fix failed. Check logs or retry.',
+    fixCallErr: (e) => `Fix invocation failed: ${e}`,
+    consultNeedSymptom: 'Enter a symptom description first.',
+    consultErrDefault: 'Dispatch failed.',
+    consultCallErr: (e) => `Dispatch error: ${e}`,
+    proposeDoneDefault: 'Proposal handled.',
+    proposeCallErr: (e) => `Failed to send proposal: ${e}`,
+    cliCopied: 'Copied external rescue command (run outside Orca if it freezes):',
+    cliFallback: 'Copy this external rescue CLI command:',
+    snapshotErr: (e) => `Failed to load audit snapshot: ${e}`,
+  },
+}
+
+function t() {
+  return I18N[currentLang] || I18N.en
+}
+
+const MEM_COLORS = {
+  localModelRuntime: 'var(--c-model)',
+  generalApps: 'var(--c-apps)',
+  agentAndMCPStack: 'var(--c-agent)',
+  kernelWiredAndCompressed: 'var(--c-kern)',
+  containersAndVMs: 'var(--c-vm)',
+  freeAndReclaimable: 'var(--c-free)',
+}
+
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function showBanner(tone, message, codeText = '') {
+  const el = $('feedbackBanner')
+  if (!message) {
+    el.hidden = true
+    el.innerHTML = ''
+    return
+  }
+  el.hidden = false
+  el.dataset.tone = tone
+  el.innerHTML =
+    escapeHtml(message) + (codeText ? `<code>${escapeHtml(codeText)}</code>` : '')
+}
+
+function statusGlyph(status) {
+  if (status === 'error') return '✕'
+  if (status === 'warning') return '!'
+  return '✓'
+}
+
+function applyStaticLabels() {
+  const dict = t()
+  document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en'
+  $('langBtn').textContent = dict.langSwitchLabel
+  $('rescanBtn').textContent = scanning ? dict.rescanBusy : dict.rescanBtn
+  $('findingsTitle').textContent = dict.findingsTitle
+  $('thermalTitle').textContent = dict.thermalTitle
+  $('legTempLbl').textContent = dict.legTemp
+  $('legCpuLbl').textContent = dict.legCpu
+  $('memoryTitle').textContent = dict.memoryTitle
+  $('botChatsTitle').textContent = dict.botChatsTitle
+  $('autoRulerTitle').textContent = dict.autoTitle
+  $('consultTitle').textContent = dict.consultTitle
+  $('symptomInput').placeholder = dict.symptomPlaceholder
+  $('consultBtn').textContent = consulting ? dict.consultBusy : dict.consultBtn
+  $('copyCliBtn').textContent = dict.copyCliBtn
+  $('dimsTitle').textContent = dict.dimsTitle
+  if ($('loadingFindingsNote')) {
+    $('loadingFindingsNote').textContent = dict.loadingFindings
+  }
+  if (!snapshot) {
+    $('statusBadge').textContent = dict.statusLabels.neutral
+    $('findingsMeta').textContent = dict.findingsNone
+  }
+}
+
+function renderHeaderAndMatrix(snap) {
+  const dict = t()
+  const dot = $('pulseDot')
+  const badge = $('statusBadge')
+  dot.dataset.state = snap.status
+  badge.dataset.state = snap.status
+  badge.textContent = dict.statusLabels[snap.status] || snap.status
+
+  const timeOnly = String(snap.generatedAtText || '').split(' ').pop() || '--:--:--'
+  $('scanStamp').textContent = timeOnly
+
+  const strip = $('matrixStrip')
+  const dims = snap.dimensions || []
+  strip.innerHTML = dims
+    .map((d) => {
+      const label = dict.dimShort[d.id] || d.title.slice(0, 4)
+      return `
+        <button
+          type="button"
+          class="matrix-cell is-${escapeHtml(d.status)}"
+          data-jump-dim="${escapeHtml(d.id)}"
+          title="${escapeHtml(d.title)}: ${escapeHtml(d.summary)}"
+        >
+          <span class="matrix-icon" aria-hidden="true">${statusGlyph(d.status)}</span>
+          <span class="matrix-lbl">${escapeHtml(label)}</span>
+        </button>
+      `
+    })
+    .join('')
+}
+
+function parseEvidenceForDisplay(finding, botChats) {
+  const dict = t()
+  const raw = String(finding.evidence || '').trim()
+  const chips = []
+  let prose = ''
+
+  if (/^(?:session|items|bytes|matched)=/i.test(raw)) {
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    for (const part of parts) {
+      const mSession = /^session=([A-Za-z0-9_-]+)$/i.exec(part)
+      const mItems = /^items=(\d+)$/i.exec(part)
+      const mBytes = /^bytes=(\d+)(?:\s*\((.+)\))?$/i.exec(part)
+      const mMatched = /^matched=(.+)$/i.exec(part)
+      if (mSession) {
+        chips.push(dict.sessionChip(mSession[1]))
+      } else if (mItems) {
+        chips.push(dict.itemsChip(mItems[1]))
+      } else if (mBytes) {
+        if (mBytes[2]) chips.push(mBytes[2])
+      } else if (mMatched) {
+        chips.push(dict.matchedChip(mMatched[1].trim()))
+      } else if (part.length <= 28 && !/\s/.test(part)) {
+        chips.push(part)
+      } else {
+        prose = prose ? `${prose} · ${part}` : part
+      }
+    }
+  } else {
+    prose = raw
+  }
+
+  let meter = null
+  if (finding.dimension === 'home_chat_bloat' && finding.id?.startsWith('chat-bloat-')) {
+    const mTitleKb = /\(([0-9.]+)\s*KB\)/i.exec(finding.title || '')
+    const mThreshKb = /([0-9.]+)\s*KB/i.exec(raw)
+    let curKb = mTitleKb ? Number(mTitleKb[1]) : null
+    let limitKb = mThreshKb ? Number(mThreshKb[1]) : null
+    if ((curKb == null || limitKb == null) && Array.isArray(botChats)) {
+      const matched = botChats.find((b) => (finding.title || '').startsWith(b.name))
+      if (matched) {
+        curKb = matched.kb
+        limitKb = finding.severity === 'error' ? matched.errKb : matched.warnKb
+      }
+    }
+    if (curKb && limitKb && limitKb > 0) {
+      const pct = Math.round((curKb / limitKb) * 100)
+      const scaleMax = Math.max(limitKb * 1.45, curKb * 1.05)
+      meter = {
+        curKb,
+        limitKb,
+        pct,
+        fillPct: Math.min(100, Math.round((curKb / scaleMax) * 100)),
+        tickPct: Math.min(98, Math.round((limitKb / scaleMax) * 100)),
+      }
+    }
+  }
+
+  return { chips, prose, meter }
+}
+
+function renderFindings(snap) {
+  const dict = t()
+  const { errorCount, warningCount, fixableCount } = snap.summary
+  const meta = $('findingsMeta')
+  const listEl = $('findingsBody')
+  const botChats = snap.telemetry?.botChats || []
+
+  meta.textContent =
+    errorCount + warningCount === 0
+      ? dict.findingsNone
+      : dict.findingsMeta(errorCount, warningCount, fixableCount)
+
+  if (!snap.findings.length) {
+    listEl.innerHTML = `
+      <div class="all-clear-bar">
+        <span class="all-clear-dot" aria-hidden="true"></span>
+        <span>${escapeHtml(dict.allClear)}</span>
+      </div>
+    `
+    return
+  }
+
+  listEl.innerHTML = snap.findings
+    .map((f) => {
+      const isErr = f.severity === 'error'
+      const actionKey = f.fixAction || ''
+      const isFixing = actionKey && fixingActions.has(actionKey)
+      const failMsg = actionKey ? failedFixMessages.get(actionKey) : ''
+      const fixBtnLabel = isFixing
+        ? dict.fixing
+        : failMsg
+          ? dict.retryFix
+          : f.fixLabel || dict.fixDefault
+
+      const parsed = parseEvidenceForDisplay(f, botChats)
+      const chipsHtml = parsed.chips.length
+        ? `<div class="finding-chips">${parsed.chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')}</div>`
+        : ''
+      const proseHtml = parsed.prose
+        ? `<p class="finding-evidence">${escapeHtml(parsed.prose)}</p>`
+        : ''
+      const meterHtml = parsed.meter
+        ? `
+          <div class="finding-meter">
+            <div class="finding-meter-track">
+              <div class="finding-meter-fill ${isErr ? 'is-error' : ''}" style="width:${parsed.meter.fillPct}%"></div>
+              <div class="finding-meter-tick" style="left:${parsed.meter.tickPct}%" title="${escapeHtml(dict.botLimitTip(parsed.meter.limitKb))}"></div>
+            </div>
+            <div class="finding-meter-labels">
+              <span>${escapeHtml(dict.meterCur(parsed.meter.curKb))}</span>
+              <span>${escapeHtml(dict.meterLimit(parsed.meter.limitKb, parsed.meter.pct))}</span>
+            </div>
+          </div>
+        `
+        : ''
+
+      const actionBtn =
+        f.fixable && actionKey
+          ? `<button type="button" class="btn btn-primary" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(fixBtnLabel)}</button>`
+          : `<button type="button" class="btn btn-secondary" data-consult-finding="${escapeHtml(f.id)}" ${consulting ? 'disabled' : ''}>${escapeHtml(dict.consultFinding)}</button>`
+
+      const failHint = failMsg
+        ? `<span class="finding-fail-hint">${escapeHtml(dict.lastFixFailed(failMsg))}</span>`
+        : ''
+
+      return `
+        <article class="finding-card ${isErr ? 'is-error' : ''}">
+          <div class="finding-top">
+            <h3 class="finding-title">${escapeHtml(f.title)}</h3>
+            <span class="sev-tag ${isErr ? 'is-error' : 'is-warning'}">${isErr ? dict.sevErr : dict.sevWarn}</span>
+          </div>
+          ${chipsHtml}
+          ${proseHtml}
+          ${meterHtml}
+          ${failHint}
+          <div class="finding-actions">${actionBtn}</div>
+        </article>
+      `
+    })
+    .join('')
+}
+
+function renderThermalChart(snap) {
+  const dict = t()
+  const mac = snap.vitals.mac || {}
+  const hist = snap.telemetry?.macHistory || []
+  const headEl = $('thermalHeadline')
+  const cpuEl = $('cpuHeadline')
+  const wrapEl = $('thermalChartWrap')
+
+  const tNow = mac.tempNowC
+  const tAvg = mac.temp5mAvgC
+  const hot =
+    (mac.thermalState && mac.thermalState !== 'nominal' && mac.thermalState !== 'unknown') ||
+    (typeof tAvg === 'number' && tAvg >= 75)
+  const severe = typeof tAvg === 'number' && tAvg >= 88
+  const toneClass = severe ? 'is-err' : hot ? 'is-warn' : 'is-ok'
+
+  const nowStr = typeof tNow === 'number' ? `${tNow.toFixed(1)}°C` : typeof mac.cpuPercent === 'number' ? `CPU ${mac.cpuPercent.toFixed(1)}%` : '--°C'
+  const avgStr = typeof tAvg === 'number' ? dict.avg5m(tAvg.toFixed(1)) : mac.cleannestInstalled ? dict.avg5mEmpty : (mac.diskFreeGb != null ? dict.diskFreeLabel(mac.diskFreeGb) : '')
+  const fanStr = typeof mac.fanRpm === 'number' ? `${mac.fanRpm} RPM` : ''
+  headEl.innerHTML = `
+    <span class="kpi-num ${toneClass}">${escapeHtml(nowStr)}</span>
+    ${avgStr ? `<span class="kpi-pill">${escapeHtml(avgStr)}</span>` : ''}
+    ${fanStr ? `<span class="kpi-pill">${escapeHtml(fanStr)}</span>` : ''}
+  `
+
+  const cpuVal = typeof mac.cpuPercent === 'number' ? `${mac.cpuPercent.toFixed(1)}%` : '--%'
+  if (hist.length >= 2) {
+    const temps = hist.map((p) => p.tempC).filter((n) => typeof n === 'number')
+    const minT = Math.min(...temps).toFixed(1)
+    const maxT = Math.max(...temps).toFixed(1)
+    cpuEl.textContent = dict.cpuRange(cpuVal, minT, maxT)
+  } else {
+    cpuEl.textContent = dict.cpuOnly(cpuVal)
+  }
+
+  if (hist.length < 2) {
+    if (typeof tNow !== 'number') {
+      const cpuNum = typeof mac.cpuPercent === 'number' ? Math.min(100, Math.max(4, Math.round(mac.cpuPercent))) : null
+      wrapEl.innerHTML =
+        cpuNum !== null
+          ? `
+            <div class="thermo-fallback">
+              <div class="thermo-track">
+                <div class="thermo-fill" style="width:${cpuNum}%;background:var(--info)"></div>
+              </div>
+              <div class="finding-meter-labels">
+                <span>${escapeHtml(dict.memBasicLoad(mac.cpuPercent?.toFixed(1), mac.diskFreeGb))}</span>
+                <span>100%</span>
+              </div>
+            </div>
+          `
+          : `<p class="empty-inline">${escapeHtml(dict.noCleanNestCurve)}</p>`
+      return
+    }
+    const fillPct = Math.min(100, Math.max(4, Math.round(((tNow - 25) / 75) * 100)))
+    wrapEl.innerHTML = `
+      <div class="thermo-fallback">
+        <div class="thermo-track">
+          <div class="thermo-fill ${toneClass === 'is-ok' ? '' : toneClass}" style="width:${fillPct}%"></div>
+        </div>
+        <div class="finding-meter-labels">
+          <span>25°C</span>
+          <span>${escapeHtml(dict.limit75)}</span>
+          <span>100°C</span>
+        </div>
+      </div>
+    `
+    return
+  }
+
+  const W = 360
+  const H = 92
+  const padL = 6
+  const padR = 34
+  const padT = 10
+  const padB = 18
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+
+  const temps = hist.map((p) => p.tempC)
+  const rawMin = Math.min(...temps)
+  const rawMax = Math.max(...temps)
+  const yMin = Math.floor(Math.min(35, rawMin - 4) / 5) * 5
+  const yMax = Math.ceil(Math.max(80, rawMax + 5) / 5) * 5
+  const spanY = Math.max(10, yMax - yMin)
+
+  const xOf = (idx) => padL + (idx / (hist.length - 1)) * plotW
+  const yTempOf = (tVal) => padT + (1 - (tVal - yMin) / spanY) * plotH
+  const yCpuOf = (c) => padT + (1 - Math.min(100, Math.max(0, c)) / 100) * plotH
+
+  const tempPts = hist.map((p, i) => [Number(xOf(i).toFixed(1)), Number(yTempOf(p.tempC).toFixed(1))])
+  const tempLinePath = tempPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ')
+  const areaBottom = padT + plotH
+  const tempAreaPath = `${tempLinePath} L${tempPts[tempPts.length - 1][0]},${areaBottom} L${tempPts[0][0]},${areaBottom} Z`
+
+  const cpuPts = hist
+    .map((p, i) => (typeof p.cpuPct === 'number' ? [Number(xOf(i).toFixed(1)), Number(yCpuOf(p.cpuPct).toFixed(1))] : null))
+    .filter(Boolean)
+  const cpuLinePath =
+    cpuPts.length >= 2
+      ? cpuPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ')
+      : ''
+
+  const yThresh = Number(yTempOf(75).toFixed(1))
+  const midVal = Math.round((yMin + yMax) / 2)
+  const yMid = Number(yTempOf(midVal).toFixed(1))
+
+  const spanMin = Math.max(1, Math.round((hist[hist.length - 1].ts - hist[0].ts) / 60))
+  const midMin = Math.max(1, Math.round(spanMin / 2))
+  const lastPt = tempPts[tempPts.length - 1]
+  const strokeColor = severe ? 'var(--err)' : hot ? 'var(--warn)' : 'var(--ok)'
+
+  wrapEl.innerHTML = `
+    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(dict.thermalTitle)}">
+      <defs>
+        <linearGradient id="tempAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.24" />
+          <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.01" />
+        </linearGradient>
+      </defs>
+      <line class="svg-grid" x1="${padL}" y1="${padT}" x2="${padL + plotW}" y2="${padT}" />
+      <line class="svg-grid" x1="${padL}" y1="${yMid}" x2="${padL + plotW}" y2="${yMid}" />
+      <line class="svg-grid" x1="${padL}" y1="${areaBottom}" x2="${padL + plotW}" y2="${areaBottom}" />
+      <line class="svg-thresh" x1="${padL}" y1="${yThresh}" x2="${padL + plotW}" y2="${yThresh}" />
+      <text class="svg-axis-lbl" x="${padL + plotW + 4}" y="${padT + 4}">${yMax}°</text>
+      <text class="svg-thresh-lbl" x="${padL + plotW + 4}" y="${yThresh + 3}">75°</text>
+      <text class="svg-axis-lbl" x="${padL + plotW + 4}" y="${areaBottom + 3}">${yMin}°</text>
+      ${cpuLinePath ? `<path class="svg-cpu-line" d="${cpuLinePath}" />` : ''}
+      <path d="${tempAreaPath}" fill="url(#tempAreaGrad)" />
+      <path class="svg-temp-line ${toneClass}" d="${tempLinePath}" />
+      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="5" fill="${strokeColor}" opacity="0.22" />
+      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="2.7" fill="${strokeColor}" />
+      <text class="svg-axis-lbl" x="${padL}" y="${H - 3}">-${spanMin}m</text>
+      <text class="svg-axis-lbl" x="${padL + plotW / 2}" y="${H - 3}" text-anchor="middle">-${midMin}m</text>
+      <text class="svg-axis-lbl" x="${padL + plotW}" y="${H - 3}" text-anchor="end">${escapeHtml(dict.nowLabel)}</text>
+    </svg>
+  `
+}
+
+function shortDaemonName(label) {
+  const parts = String(label || '').split('.')
+  if (parts.length >= 3) return parts.slice(2).join('.')
+  return label
+}
+
+function renderMemoryAndGuards(snap) {
+  const dict = t()
+  const mac = snap.vitals.mac || {}
+  const rt = snap.vitals.runtime || {}
+  const metaEl = $('memPressureMeta')
+  const wrapEl = $('memoryBarWrap')
+  const guardsEl = $('runtimeGuardsBar')
+  const cnBadge = $('cnBadgeBtn')
+  const cnPromo = $('cnPromoBox')
+
+  const press = mac.memoryPressure || 'unknown'
+  const freeStr = typeof mac.freeReclaimableGb === 'number' ? dict.memReclaimable(mac.freeReclaimableGb) : dict.memPending
+  metaEl.textContent = `${freeStr} · ${press}`
+
+  const cnInstalled = mac.cleannestInstalled !== false
+  cnBadge.textContent = dict.cnPill
+  cnBadge.hidden = !cnInstalled
+
+  if (!cnInstalled) {
+    cnPromo.hidden = false
+    cnPromo.innerHTML = `
+      <div class="cn-promo-title">${escapeHtml(dict.cnPromoTitle)}</div>
+      <div class="cn-promo-desc">${escapeHtml(dict.cnPromoDesc)}</div>
+      <div class="cn-promo-actions">
+        <button type="button" class="btn btn-primary" data-cn-action="brew">${escapeHtml(dict.cnCopyBrew)}</button>
+        <button type="button" class="btn btn-secondary" data-cn-action="repo">${escapeHtml(dict.cnOpenRepo)}</button>
+      </div>
+    `
+  } else {
+    cnPromo.hidden = true
+    cnPromo.innerHTML = ''
+  }
+
+  let buckets = snap.telemetry?.memoryBuckets || []
+  if (!buckets.length && (typeof mac.localModelGb === 'number' || typeof mac.freeReclaimableGb === 'number')) {
+    const model = mac.localModelGb || 0
+    const free = mac.freeReclaimableGb || 0
+    const total = Math.max(1, model + free)
+    buckets = [
+      ...(model > 0
+        ? [{ kind: 'localModelRuntime', label: currentLang === 'zh' ? '本地模型运行时' : 'Local Model Runtime', gb: model, share: model / total }]
+        : []),
+      ...(free > 0
+        ? [{ kind: 'freeAndReclaimable', label: currentLang === 'zh' ? '空闲与可回收缓存' : 'Free & Reclaimable', gb: free, share: free / total }]
+        : []),
+    ]
+  }
+
+  if (!buckets.length) {
+    wrapEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.memEmpty)}</p>`
+  } else {
+    const segsHtml = buckets
+      .map((b) => {
+        const pct = Math.max(0.5, Number((b.share * 100).toFixed(2)))
+        const color = MEM_COLORS[b.kind] || 'var(--muted)'
+        return `<span class="mem-seg" style="flex:${pct} 0 3px;background:${color}" title="${escapeHtml(b.label)} ${Number(b.gb || 0).toFixed(1)} GB (${Math.round(b.share * 100)}%)"></span>`
+      })
+      .join('')
+
+    const legendHtml = buckets
+      .map((b) => {
+        const color = MEM_COLORS[b.kind] || 'var(--muted)'
+        const pctText = Math.round((b.share || 0) * 100)
+        const gbText = Number(b.gb || 0).toFixed(1)
+        return `
+          <div class="mem-leg-row">
+            <span class="mem-leg-left">
+              <i class="mem-dot" style="background:${color}"></i>
+              <span class="mem-leg-name">${escapeHtml(b.label)}</span>
+            </span>
+            <span class="mem-leg-val">${gbText} GB · ${pctText}%</span>
+          </div>
+        `
+      })
+      .join('')
+
+    wrapEl.innerHTML = `
+      <div class="mem-spectrum" role="img" aria-label="${escapeHtml(dict.memoryTitle)}">${segsHtml}</div>
+      <div class="mem-legend">${legendHtml}</div>
+    `
+  }
+
+  const rtOk = rt.appRunning && rt.runtimeReachable && rt.graphReady
+  const orph = mac.orphanMcpCount
+  const orphTone = typeof orph === 'number' && orph > 0 ? 'is-warn' : 'is-ok'
+  const diskStr = dict.diskFreeLabel(mac.diskFreeGb)
+
+  const daemonPills = (rt.daemons || [])
+    .slice(0, 4)
+    .map((d) => {
+      const name = shortDaemonName(d.label)
+      return `<span class="guard-pill" title="${escapeHtml(d.label)}"><i class="guard-dot ${d.ok ? 'is-ok' : 'is-warn'}"></i>${escapeHtml(name)}</span>`
+    })
+    .join('')
+
+  const orphanPill = cnInstalled
+    ? `<span class="guard-pill"><i class="guard-dot ${orphTone}"></i>${escapeHtml(dict.orphansLabel(orph))}</span>`
+    : ''
+
+  guardsEl.innerHTML = `
+    <span class="guard-pill"><i class="guard-dot ${rtOk ? 'is-ok' : 'is-err'}"></i>Orca ${rt.pid ? `PID ${rt.pid}` : dict.orcaOffline}</span>
+    ${daemonPills}
+    ${orphanPill}
+    <span class="guard-pill">${escapeHtml(diskStr)}</span>
+  `
+}
+
+function renderBotChatsChart(snap) {
+  const dict = t()
+  const wk = snap.vitals.workers || {}
+  const bots = snap.telemetry?.botChats || []
+  const metaEl = $('botChatsMeta')
+  const listEl = $('botChatsList')
+  const footEl = $('botChatsFoot')
+  const toggleBtn = $('toggleAllBotsBtn')
+
+  metaEl.textContent = dict.botChatsMeta(wk.activeWorktreeCount, wk.botCount)
+
+  if (!bots.length) {
+    footEl.hidden = true
+    listEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.botChatsEmpty)}</p>`
+    return
+  }
+
+  const maxKb = Math.max(...bots.map((b) => Number(b.kb) || 0))
+  const scaleMax = Math.max(960, maxKb * 1.08)
+  const visible = showAllBots ? bots : bots.slice(0, 6)
+
+  listEl.innerHTML = visible
+    .map((b) => {
+      const fillPct = Math.min(100, Math.max(1.5, Number((((b.kb || 0) / scaleMax) * 100).toFixed(1))))
+      const tickPct = Math.min(98, Number((((b.errKb || 900) / scaleMax) * 100).toFixed(1)))
+      const forkTag = b.forkCount > 0 ? `<span class="bot-fork-tag">${escapeHtml(dict.botFork(b.forkCount))}</span>` : ''
+      return `
+        <div class="bot-row is-${escapeHtml(b.status)}">
+          <div class="bot-row-top">
+            <span class="bot-ident">
+              <span class="bot-name">${escapeHtml(b.name)}</span>
+              <span class="bot-agent-tag">${escapeHtml(b.agent)}</span>
+              ${forkTag}
+            </span>
+            <span class="bot-metric">${dict.botMetric(Number(b.kb || 0).toFixed(1), b.items)}</span>
+          </div>
+          <div class="bot-track">
+            <div class="bot-fill" style="width:${fillPct}%"></div>
+            <div class="bot-thresh-tick" style="left:${tickPct}%" title="${escapeHtml(dict.botLimitTip(b.errKb))}"></div>
+          </div>
+        </div>
+      `
+    })
+    .join('')
+
+  if (bots.length > 6) {
+    footEl.hidden = false
+    toggleBtn.textContent = showAllBots ? dict.showTopBots : dict.showAllBots(bots.length)
+  } else {
+    footEl.hidden = true
+  }
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0')
+}
+
+function formatCronMoment(job) {
+  const mins = (job.minutes || []).map((m) => `:${pad2(m)}`).join('/')
+  if (job.hourly) {
+    return job.hourSpec === '*' ? mins : `${job.hourSpec}h ${mins}`
+  }
+  const h = /^\d+$/.test(String(job.hourSpec || '')) ? pad2(Number(job.hourSpec)) : job.hourSpec
+  return `${h}:${pad2(job.minutes?.[0] ?? 0)}`
+}
+
+function renderAutomationRuler(snap) {
+  const dict = t()
+  const auto = snap.telemetry?.automations
+  const metaEl = $('autoMeta')
+  const wrapEl = $('autoRulerWrap')
+
+  if (!auto) {
+    metaEl.textContent = '--'
+    wrapEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.autoEmpty)}</p>`
+    return
+  }
+
+  metaEl.textContent = dict.autoMeta(auto.enabledCount, auto.cronCount, auto.eventCount, auto.onceCount)
+
+  const W = 360
+  const H = 48
+  const padL = 12
+  const padR = 12
+  const rulerW = W - padL - padR
+  const baseY = 26
+  const xOfMin = (m) => Number((padL + (m / 59) * rulerW).toFixed(1))
+
+  let nowMin = null
+  const mTime = /\b(\d{2}):(\d{2}):\d{2}\b/.exec(snap.generatedAtText || '')
+  if (mTime) nowMin = Number(mTime[2])
+
+  const collideSet = new Set(auto.collidingMinutes || [])
+  const minuteStacks = new Map()
+  const pins = []
+  for (const job of auto.cronJobs || []) {
+    for (const m of job.minutes || []) {
+      const idx = minuteStacks.get(m) || 0
+      minuteStacks.set(m, idx + 1)
+      pins.push({ job, m, stack: idx })
+    }
+  }
+
+  const ticksHtml = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 59]
+    .map((m) => {
+      const x = xOfMin(m)
+      const major = m === 0 || m === 15 || m === 30 || m === 45 || m === 59
+      const h = major ? 6 : 3
+      const lbl = major ? `<text class="svg-axis-lbl" x="${x}" y="${H - 3}" text-anchor="middle">:${pad2(m)}</text>` : ''
+      return `<line x1="${x}" y1="${baseY}" x2="${x}" y2="${baseY + h}" stroke="var(--line)" stroke-width="1" />${lbl}`
+    })
+    .join('')
+
+  const nowHtml =
+    nowMin !== null
+      ? (() => {
+          const nx = xOfMin(nowMin)
+          return `<polygon points="${nx - 3},3 ${nx + 3},3 ${nx},8" fill="var(--accent)" /><line x1="${nx}" y1="8" x2="${nx}" y2="${baseY}" stroke="var(--accent)" stroke-width="1" opacity="0.5" />`
+        })()
+      : ''
+
+  const pinsHtml = pins
+    .map(({ job, m, stack }) => {
+      const x = xOfMin(m)
+      const cy = Math.max(6, baseY - 8 - stack * 7)
+      const isCollide = collideSet.has(m)
+      const isPi = job.agent === 'pi'
+      const color = isCollide ? 'var(--err)' : isPi ? 'var(--ok)' : 'var(--info)'
+      const ring = isCollide ? `<circle cx="${x}" cy="${cy}" r="6" fill="none" stroke="var(--err)" stroke-width="1.2" />` : ''
+      const stem = stack === 0 ? `<line x1="${x}" y1="${cy}" x2="${x}" y2="${baseY}" stroke="${color}" stroke-width="1.2" opacity="0.65" />` : ''
+      const shape = job.hourly
+        ? `<circle cx="${x}" cy="${cy}" r="3.2" fill="${color}" />`
+        : `<circle cx="${x}" cy="${cy}" r="2.8" fill="var(--surface)" stroke="${color}" stroke-width="1.6" />`
+      return `<g><title>${escapeHtml(job.name)} (${escapeHtml(job.rrule)})</title>${stem}${ring}${shape}</g>`
+    })
+    .join('')
+
+  const chipsHtml = (auto.cronJobs || [])
+    .map((job) => {
+      const isCollide = (job.minutes || []).some((m) => collideSet.has(m))
+      const dotCls = isCollide ? 'is-collide' : !job.hourly ? 'is-daily' : job.agent === 'pi' ? 'is-pi' : ''
+      return `
+        <div class="cron-chip ${isCollide ? 'is-collide' : ''}" title="${escapeHtml(job.name)} · ${escapeHtml(job.rrule)}">
+          <i class="cron-dot ${dotCls}" aria-hidden="true"></i>
+          <span class="cron-time">${escapeHtml(formatCronMoment(job))}</span>
+          <span class="cron-name">${escapeHtml(job.name)}</span>
+        </div>
+      `
+    })
+    .join('')
+
+  const extraCron = auto.cronCount - (auto.cronJobs || []).length
+  const noteHtml =
+    extraCron > 0 ? `<p class="cron-note">${escapeHtml(dict.extraCron(extraCron))}</p>` : ''
+
+  wrapEl.innerHTML = `
+    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(dict.autoTitle)}">
+      <line x1="${padL}" y1="${baseY}" x2="${padL + rulerW}" y2="${baseY}" stroke="var(--line)" stroke-width="1.4" />
+      ${ticksHtml}
+      ${nowHtml}
+      ${pinsHtml}
+    </svg>
+    <div class="cron-chips">${chipsHtml}</div>
+    ${noteHtml}
+  `
+}
+
+function renderConsultSection(snap) {
+  const dict = t()
+  const wk = snap.vitals.workers || {}
+  const botMeta = $('botStateMeta')
+  const proposeBtn = $('proposeBotBtn')
+
+  if (wk.doctorBotExists && wk.doctorBotName) {
+    botMeta.className = 'bot-route-pill is-online'
+    botMeta.textContent = dict.botOnline(wk.doctorBotName)
+    proposeBtn.hidden = true
+  } else if (wk.fallbackBotName) {
+    botMeta.className = 'bot-route-pill'
+    botMeta.textContent = dict.botFallback(wk.fallbackBotName)
+    proposeBtn.hidden = false
+    proposeBtn.disabled = proposingBot
+    if (proposingBot) {
+      proposeBtn.textContent = dict.proposeBusy
+    } else if (snap.proposeBotRequestedAt) {
+      proposeBtn.textContent = dict.proposeSent
+    } else {
+      proposeBtn.textContent = dict.proposeDefault
+    }
+  } else {
+    botMeta.className = 'bot-route-pill'
+    botMeta.textContent = dict.botNone
+    proposeBtn.hidden = true
+  }
+}
+
+function renderDimensions(snap) {
+  const dict = t()
+  $('dimsMeta').textContent = dict.dimsMeta(snap.summary.passedDimensions, snap.summary.totalDimensions)
+  if (!autoOpenedOnLoad) {
+    for (const d of snap.dimensions) {
+      if (d.status !== 'ok') openDimensions.add(d.id)
+    }
+    autoOpenedOnLoad = true
+  }
+
+  const list = $('dimsList')
+  const prevScroll = list.scrollTop
+  list.innerHTML = snap.dimensions
+    .map((d) => {
+      const isOpen = openDimensions.has(d.id)
+      const detailsHtml = (d.details || []).map((line) => `<li>${escapeHtml(line)}</li>`).join('')
+      return `
+        <details class="dim-item" id="dim-${escapeHtml(d.id)}" data-dim="${escapeHtml(d.id)}" data-status="${escapeHtml(d.status)}" ${isOpen ? 'open' : ''}>
+          <summary class="dim-summary">
+            <span class="dim-glyph is-${escapeHtml(d.status)}" aria-hidden="true">${statusGlyph(d.status)}</span>
+            <span class="dim-title-wrap">
+              <span class="dim-title">${escapeHtml(d.title)}</span>
+              <span class="dim-sub">${escapeHtml(d.summary)}</span>
+            </span>
+            <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+          </summary>
+          <ul class="dim-details">${detailsHtml || `<li>${escapeHtml(dict.dimNoDetails)}</li>`}</ul>
+        </details>
+      `
+    })
+    .join('')
+  list.scrollTop = prevScroll
+}
+
+function renderAll(snap) {
+  snapshot = snap
+  if (snap.language === 'zh' || snap.language === 'en') {
+    currentLang = snap.language
+  }
+  applyStaticLabels()
+  renderHeaderAndMatrix(snap)
+  renderFindings(snap)
+  renderThermalChart(snap)
+  renderMemoryAndGuards(snap)
+  renderBotChatsChart(snap)
+  renderAutomationRuler(snap)
+  renderConsultSection(snap)
+  renderDimensions(snap)
+}
+
+async function copyTextWithFeedback(text, copiedMsg, fallbackMsg) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      showBanner('ok', copiedMsg, text)
+      return
+    }
+  } catch {
+    // clipboard restricted
+  }
+  showBanner('ok', fallbackMsg, text)
+}
+
+async function openCleanNestRepo() {
+  const dict = t()
+  try {
+    if (api?.shell?.openExternal) {
+      await api.shell.openExternal(CLEANNEST_REPO_URL)
+      return
+    }
+  } catch {
+    // fall back to clipboard copy if Orca window is hidden
+  }
+  await copyTextWithFeedback(CLEANNEST_REPO_URL, dict.cnRepoCopied, dict.cnRepoCopied)
+}
+
+async function doToggleLanguage() {
+  if (switchingLang || !api?.plugin) return
+  const next = currentLang === 'zh' ? 'en' : 'zh'
+  currentLang = next
+  applyStaticLabels()
+  if (snapshot) renderAll({ ...snapshot, language: next })
+  switchingLang = true
+  $('langBtn').disabled = true
+  try {
+    const updated = await api.plugin.request('doctor.setLanguage', { language: next })
+    renderAll(updated)
+  } catch (err) {
+    showBanner('err', String(err?.message || err))
+  } finally {
+    switchingLang = false
+    $('langBtn').disabled = false
+  }
+}
+
+async function doRescan() {
+  if (scanning || !api?.plugin) return
+  const dict = t()
+  scanning = true
+  const btn = $('rescanBtn')
+  btn.disabled = true
+  btn.textContent = dict.rescanBusy
+  try {
+    const next = await api.plugin.request('doctor.rescan')
+    renderAll(next)
+    showBanner('ok', t().rescanOk(next.summary.passedDimensions, next.summary.totalDimensions))
+  } catch (err) {
+    showBanner('err', t().rescanErr(err?.message || err))
+  } finally {
+    scanning = false
+    btn.disabled = false
+    btn.textContent = t().rescanBtn
+  }
+}
+
+async function doFix(action) {
+  if (!action || fixingActions.has(action) || !api?.plugin) return
+  fixingActions.add(action)
+  failedFixMessages.delete(action)
+  if (snapshot) renderFindings(snapshot)
+
+  try {
+    const res = await api.plugin.request('doctor.fix', { action })
+    if (res?.snapshot) renderAll(res.snapshot)
+    const dict = t()
+    if (res?.ok) {
+      showBanner('ok', res.message || dict.fixOkDefault)
+    } else {
+      failedFixMessages.set(action, res?.message || dict.fixErrDefault)
+      if (snapshot) renderFindings(snapshot)
+      showBanner('err', res?.message || dict.fixErrDefault)
+    }
+  } catch (err) {
+    const msg = err?.message || String(err)
+    failedFixMessages.set(action, msg)
+    if (snapshot) renderFindings(snapshot)
+    showBanner('err', t().fixCallErr(msg))
+  } finally {
+    fixingActions.delete(action)
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
+async function doConsult(symptom, findingId) {
+  if (consulting || !api?.plugin) return
+  const dict = t()
+  const clean = String(symptom || '').trim()
+  if (!clean) {
+    showBanner('err', dict.consultNeedSymptom)
+    return
+  }
+  consulting = true
+  const btn = $('consultBtn')
+  btn.disabled = true
+  btn.textContent = dict.consultBusy
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.consult', { symptom: clean, findingId })
+    if (res?.ok) {
+      $('symptomInput').value = ''
+      showBanner('ok', res.message)
+    } else {
+      showBanner('err', res?.message || t().consultErrDefault)
+    }
+  } catch (err) {
+    showBanner('err', t().consultCallErr(err?.message || err))
+  } finally {
+    consulting = false
+    btn.disabled = false
+    btn.textContent = t().consultBtn
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
+async function doProposeBot() {
+  if (proposingBot || !api?.plugin) return
+  proposingBot = true
+  if (snapshot) renderConsultSection(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.proposeBot')
+    if (snapshot && res?.requestedAt) {
+      snapshot.proposeBotRequestedAt = res.requestedAt
+    }
+    showBanner(res?.ok ? 'ok' : 'err', res?.message || t().proposeDoneDefault)
+  } catch (err) {
+    showBanner('err', t().proposeCallErr(err?.message || err))
+  } finally {
+    proposingBot = false
+    if (snapshot) renderConsultSection(snapshot)
+  }
+}
+
+async function copyEmergencyCmd() {
+  const dict = t()
+  const cmd = snapshot?.cliCommand || 'python3 skills/orca-doctor/scripts/orca_doctor_cli.py audit'
+  await copyTextWithFeedback(cmd, dict.cliCopied, dict.cliFallback)
+}
+
+$('langBtn').addEventListener('click', () => void doToggleLanguage())
+$('rescanBtn').addEventListener('click', () => void doRescan())
+$('proposeBotBtn').addEventListener('click', () => void doProposeBot())
+$('copyCliBtn').addEventListener('click', () => void copyEmergencyCmd())
+$('cnBadgeBtn').addEventListener('click', () => void openCleanNestRepo())
+$('cnPromoBox').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-cn-action]')
+  if (!btn) return
+  const act = btn.dataset.cnAction
+  const dict = t()
+  if (act === 'brew') {
+    void copyTextWithFeedback(CLEANNEST_BREW_CMD, dict.cnBrewCopied, dict.cnBrewCopied)
+  } else if (act === 'repo') {
+    void openCleanNestRepo()
+  }
+})
+
+$('consultForm').addEventListener('submit', (e) => {
+  e.preventDefault()
+  void doConsult($('symptomInput').value)
+})
+
+$('toggleAllBotsBtn').addEventListener('click', () => {
+  showAllBots = !showAllBots
+  if (snapshot) renderBotChatsChart(snapshot)
+})
+
+$('matrixStrip').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-jump-dim]')
+  if (!btn) return
+  const dimId = btn.dataset.jumpDim
+  if (!dimId) return
+  openDimensions.add(dimId)
+  const target = document.getElementById(`dim-${dimId}`)
+  if (target instanceof HTMLDetailsElement) {
+    target.open = true
+    target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  }
+})
+
+$('findingsBody').addEventListener('click', (e) => {
+  const fixBtn = e.target.closest('[data-fix]')
+  if (fixBtn) {
+    void doFix(fixBtn.dataset.fix)
+    return
+  }
+  const consultBtn = e.target.closest('[data-consult-finding]')
+  if (consultBtn && snapshot) {
+    const f = snapshot.findings.find((x) => x.id === consultBtn.dataset.consultFinding)
+    if (f) {
+      const prefix =
+        currentLang === 'en'
+          ? 'Diagnose and propose safest fix:'
+          : '请定位并给出安全处理方案：'
+      void doConsult(`${prefix} ${f.title} (${f.evidence})`, f.id)
+    }
+  }
+})
+
+$('dimsList').addEventListener(
+  'toggle',
+  (e) => {
+    const item = e.target
+    if (item instanceof HTMLDetailsElement && item.dataset.dim) {
+      if (item.open) openDimensions.add(item.dataset.dim)
+      else openDimensions.delete(item.dataset.dim)
+    }
+  },
+  true,
+)
+
+applyStaticLabels()
+
+if (api?.plugin) {
+  api.plugin.on('doctor.updated', (payload) => {
+    if (payload?.snapshot) renderAll(payload.snapshot)
+  })
+  void api.plugin
+    .request('doctor.snapshot', { locale: api?.locale || navigator.language || 'en' })
+    .then((snap) => renderAll(snap))
+    .catch((err) => {
+      $('findingsBody').innerHTML = `<p class="empty-note">${escapeHtml(t().snapshotErr(err?.message || err))}</p>`
+    })
+}

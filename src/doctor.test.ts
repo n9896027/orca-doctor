@@ -1,0 +1,405 @@
+import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import type { DoctorSnapshot } from './protocol'
+import { avvia, deactivate } from './worker'
+
+let activeWorker: TestWorker | null = null
+
+afterEach(async () => {
+  if (activeWorker) {
+    await activeWorker.deactivate()
+    activeWorker = null
+  }
+})
+
+function makeSnapshot(overrides: Partial<DoctorSnapshot> = {}): DoctorSnapshot {
+  return {
+    schemaVersion: 1,
+    language: 'zh',
+    generatedAt: 1796651000000,
+    generatedAtText: '2026-12-07 21:55:00',
+    status: 'healthy',
+    summary: {
+      passedDimensions: 7,
+      totalDimensions: 7,
+      errorCount: 0,
+      warningCount: 0,
+      fixableCount: 0,
+    },
+    vitals: {
+      runtime: {
+        appRunning: true,
+        runtimeReachable: true,
+        graphReady: true,
+        pid: 17586,
+        daemons: [
+          { label: 'com.example.orca-watchdog', pid: 401, status: 0, ok: true },
+          { label: 'com.example.local-helper', pid: 402, status: 0, ok: true },
+        ],
+      },
+      workers: {
+        botCount: 12,
+        activeWorktreeCount: 3,
+        doctorBotExists: false,
+        doctorBotName: null,
+        fallbackBotName: 'coordinator',
+      },
+      mac: {
+        available: true,
+        cleannestInstalled: true,
+        tempNowC: 44.2,
+        temp5mAvgC: 46.5,
+        temp5mMinC: 43.0,
+        temp5mMaxC: 52.1,
+        thermalState: 'nominal',
+        fanRpm: 0,
+        cpuPercent: 18.0,
+        memoryPressure: 'normal',
+        localModelGb: 33.1,
+        freeReclaimableGb: 61.2,
+        diskFreeGb: 302.1,
+        orphanMcpCount: 0,
+      },
+    },
+    findings: [],
+    dimensions: [
+      { id: 'runtime_watchdog', title: 'Runtime 与常驻看门狗', status: 'ok', summary: 'Orca ready', details: [] },
+    ],
+    ...overrides,
+  }
+}
+
+function makeHost(settings: Record<string, unknown> = {}) {
+  return mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true },
+      'commands.run': { ran: true },
+    },
+    settings: {
+      language: 'zh',
+      refreshSeconds: 60,
+      consultBot: 'coordinator',
+      notifications: true,
+      ...settings,
+    },
+    storage: {},
+  })
+}
+
+test('healthy scan updates status bar with success tone and temperature', async () => {
+  const host = makeHost()
+  const snap = makeSnapshot()
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async () => ({ stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }),
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+  )
+
+  const res = await activeWorker.request('doctor.snapshot')
+  assert.equal(res.status, 'healthy')
+  const sbCalls = host.callsOf('statusBar.update') as Array<{ tone: string; text: string }>
+  assert.ok(sbCalls.length >= 1)
+  assert.equal(sbCalls.at(-1)!.tone, 'success')
+  assert.ok(sbCalls.at(-1)!.text.includes('46.5°C'))
+  assert.equal(host.callsOf('notifications.show').length, 0)
+})
+
+test('error findings emit danger statusBar tone and deduplicate notifications across rescans', async () => {
+  const host = makeHost()
+  const errSnap = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 0, fixableCount: 0 },
+    findings: [
+      {
+        id: 'chat-bloat-bot',
+        dimension: 'home_chat_bloat',
+        severity: 'error',
+        title: 'bot-alpha 主聊天严重膨胀 (1700 KB)',
+        evidence: 'items=1254',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+    ],
+  })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async () => ({ stdout: JSON.stringify(errSnap), stderr: '', exitCode: 2 }),
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  const sb = (host.callsOf('statusBar.update') as Array<{ tone: string; text: string }>).at(-1)!
+  assert.equal(sb.tone, 'danger')
+  assert.ok(sb.text.includes('1故障'))
+
+  // 同一错误二次扫描不重复骚扰
+  await activeWorker.request('doctor.rescan')
+  assert.equal(host.callsOf('notifications.show').length, 1)
+})
+
+test('doctor.fix executes allowlisted fix, triggers rescan, handles failure truthfully, and prevents reentrancy', async () => {
+  const host = makeHost()
+  let fixed = false
+  let releaseSlowFix: (() => void) | null = null
+
+  const warnSnap = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 1, fixableCount: 1 },
+    findings: [
+      {
+        id: 'auto-dup',
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: '重复触发器',
+        evidence: 'github.pr_opened x2',
+        fixable: true,
+        fixAction: 'dedupe_automation_triggers:auto_1',
+        fixLabel: '去重触发器',
+      },
+    ],
+  })
+  const cleanSnap = makeSnapshot()
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(fixed ? cleanSnap : warnSnap), stderr: '', exitCode: fixed ? 0 : 1 }
+            }
+            if (args.includes('fix')) {
+              const idx = args.indexOf('--action')
+              const act = args[idx + 1]
+              if (act === 'dedupe_automation_triggers:fail_case') {
+                return { stdout: JSON.stringify({ ok: false, action: act, message: 'CLI refused edit' }), stderr: '', exitCode: 1 }
+              }
+              await new Promise<void>((resolve) => {
+                releaseSlowFix = resolve
+              })
+              fixed = true
+              return { stdout: JSON.stringify({ ok: true, action: act, message: '已去重 (2 -> 1)' }), stderr: '', exitCode: 0 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+
+  // 1. 失败用例不伪装成功
+  const failRes = await activeWorker.request('doctor.fix', { action: 'dedupe_automation_triggers:fail_case' })
+  assert.equal(failRes.ok, false)
+  assert.equal(failRes.message, 'CLI refused edit')
+
+  // 2. 并发锁拒绝第二次同步修复
+  const p1 = activeWorker.request('doctor.fix', { action: 'dedupe_automation_triggers:auto_1' })
+  const p2 = activeWorker.request('doctor.fix', { action: 'dedupe_automation_triggers:other' })
+  const r2 = await p2
+  assert.equal(r2.ok, false)
+  assert.ok(r2.message.includes('进行中'))
+
+  releaseSlowFix?.()
+  const r1 = await p1
+  assert.equal(r1.ok, true)
+  assert.equal(r1.snapshot?.status, 'healthy')
+  assert.ok(activeWorker.posts.some((p) => p.event === 'doctor.updated'))
+})
+
+test('doctor.consult routes to fallback bot when doctor bot absent and to orca-doctor when present; proposeBot deduplicates', async () => {
+  const host = makeHost()
+  let hasDoctorBot = false
+  const cliCalls: Array<{ args: string[]; stdinText?: string }> = []
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          now: () => 1796651000000,
+          runCli: async (args, _timeoutMs, stdinText) => {
+            cliCalls.push({ args, stdinText })
+            if (args.includes('audit')) {
+              return {
+                stdout: JSON.stringify(
+                  makeSnapshot({
+                    vitals: {
+                      ...makeSnapshot().vitals,
+                      workers: {
+                        botCount: hasDoctorBot ? 13 : 12,
+                        activeWorktreeCount: 2,
+                        doctorBotExists: hasDoctorBot,
+                        doctorBotName: hasDoctorBot ? 'orca-doctor' : null,
+                      },
+                    },
+                  }),
+                ),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+  const c1 = await activeWorker.request('doctor.consult', { symptom: 'W3 无响应' })
+  assert.equal(c1.ok, true)
+  assert.equal(c1.targetBot, 'coordinator')
+
+  const consultCall = cliCalls.find((c) => c.args.includes('orchestration') && c.args.includes('--chat'))!
+  assert.ok(consultCall)
+  assert.equal(consultCall.args[consultCall.args.indexOf('--from') + 1], 'doctor')
+  assert.equal(consultCall.args[consultCall.args.indexOf('--type') + 1], 'handoff')
+  assert.equal(consultCall.args[consultCall.args.indexOf('--chat') + 1], 'new')
+  assert.equal(consultCall.args[consultCall.args.indexOf('--body-file') + 1], '-')
+  assert.ok(!consultCall.args.includes('question'))
+  assert.ok((consultCall.stdinText || '').includes('W3 无响应'))
+
+  const p1 = await activeWorker.request('doctor.proposeBot')
+  assert.equal(p1.ok, true)
+  assert.ok(host.data().storage['doctor.proposeBotRequestedAt'])
+
+  const proposeCall = cliCalls.find((c) => c.args.includes('bot:coordinator') && !c.args.includes('--chat'))!
+  assert.ok(proposeCall)
+  assert.equal(proposeCall.args[proposeCall.args.indexOf('--from') + 1], 'doctor')
+  assert.equal(proposeCall.args[proposeCall.args.indexOf('--type') + 1], 'handoff')
+  assert.equal(proposeCall.args[proposeCall.args.indexOf('--body-file') + 1], '-')
+  assert.ok((proposeCall.stdinText || '').includes('orca bot create --offer --name orca-doctor --agent antigravity --purpose'))
+
+  // 1小时内重复申请不二次发邮件
+  const sendCountBefore = cliCalls.filter((c) => c.args.includes('orchestration')).length
+  const p2 = await activeWorker.request('doctor.proposeBot')
+  assert.equal(p2.alreadyRequested, true)
+  const sendCountAfter = cliCalls.filter((c) => c.args.includes('orchestration')).length
+  assert.equal(sendCountBefore, sendCountAfter)
+
+  // 创建后再会诊应指向 orca-doctor
+  hasDoctorBot = true
+  await activeWorker.request('doctor.rescan')
+  const c2 = await activeWorker.request('doctor.consult', { symptom: '测试新路由' })
+  assert.equal(c2.targetBot, 'orca-doctor')
+})
+
+test('doctor.setLanguage switches locale cleanly and empty consultBot falls back dynamically', async () => {
+  const host = makeHost({ language: 'auto', consultBot: '' })
+  const cliCalls: string[][] = []
+  let hasAnyBot = true
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            cliCalls.push(args)
+            if (args.includes('audit')) {
+              const langIdx = args.indexOf('--lang')
+              const lang = langIdx >= 0 && args[langIdx + 1] === 'en' ? 'en' : 'zh'
+              return {
+                stdout: JSON.stringify(
+                  makeSnapshot({
+                    language: lang,
+                    vitals: {
+                      ...makeSnapshot().vitals,
+                      workers: {
+                        botCount: hasAnyBot ? 2 : 0,
+                        activeWorktreeCount: 0,
+                        doctorBotExists: false,
+                        doctorBotName: null,
+                        fallbackBotName: hasAnyBot ? 'alpha-bot' : null,
+                      },
+                    },
+                  }),
+                ),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+  )
+
+  // Initial panel locale hint 'zh-CN' -> 'zh', then user switches to 'en'
+  const initSnap = await activeWorker.request('doctor.snapshot', { locale: 'zh-CN' })
+  assert.equal(initSnap.language, 'zh')
+
+  const enSnap = await activeWorker.request('doctor.setLanguage', { language: 'en' })
+  assert.equal(enSnap.language, 'en')
+  assert.ok(cliCalls.some((a) => a.includes('--lang') && a[a.indexOf('--lang') + 1] === 'en'))
+  const sb = (host.callsOf('statusBar.update') as Array<{ tone: string; text: string }>).at(-1)!
+  assert.equal(sb.text, 'Doctor OK 46.5°C')
+
+  // Empty consultBot setting routes to dynamic fallbackBotName
+  const cFallback = await activeWorker.request('doctor.consult', { symptom: 'Check stalled worker' })
+  assert.equal(cFallback.ok, true)
+  assert.equal(cFallback.targetBot, 'alpha-bot')
+
+  // Missing fallbackBotName fails gracefully instead of targeting hardcoded name
+  hasAnyBot = false
+  await activeWorker.request('doctor.rescan')
+  const cNone = await activeWorker.request('doctor.consult', { symptom: 'Check stalled worker' })
+  assert.equal(cNone.ok, false)
+  assert.equal(cNone.targetBot, '')
+})
+
+test('doctor.proposeBot surfaces ok:false JSON errors without recording proposed timestamp', async () => {
+  const host = makeHost()
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          now: () => 1796652000000,
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(makeSnapshot()), stderr: '', exitCode: 0 }
+            }
+            return {
+              stdout: JSON.stringify({
+                ok: false,
+                error: { code: 'no_active_sender_terminal', message: 'simulated failure' },
+              }),
+              stderr: '',
+              exitCode: 0,
+            }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+  const res = await activeWorker.request('doctor.proposeBot')
+  assert.equal(res.ok, false)
+  assert.ok(res.message.includes('simulated failure'))
+  assert.equal(host.data().storage['doctor.proposeBotRequestedAt'], undefined)
+})

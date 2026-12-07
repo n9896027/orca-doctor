@@ -1,0 +1,150 @@
+{
+  "manifestVersion": 2,
+  "id": "doctor",
+  "name": "Orca Doctor",
+  "version": "1.0.0",
+  "description": "Zero-token clinical diagnostics, 1-click self-healing & live telemetry for Orca (with CleanNest hardware integration). 零 Token 常驻生态体检、一键自愈与实时遥测面板。",
+  "author": {
+    "name": "n9896027",
+    "url": "https://github.com/n9896027"
+  },
+  "repository": "https://github.com/n9896027/orca-doctor",
+  "homepage": "https://github.com/n9896027/orca-doctor",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Orca Doctor 7-dimension clinical health strip, CleanNest 30m thermal waveform, unified memory spectrum, and one-click self-healing inside Orca"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-en.png",
+      "alt": "Orca Doctor English telemetry sidebar panel inside Orca",
+      "caption": "English UI · 7-dimension health matrix, CleanNest 30m thermal curve, unified memory spectrum & bot context gauges",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-zh.png",
+      "alt": "Orca Doctor Simplified Chinese telemetry sidebar panel inside Orca",
+      "caption": "简体中文模式 · 7 维健康灯带、CleanNest 30m 热力波形、统一内存光谱与自动化错峰刻度",
+      "theme": "dark"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "doctor",
+        "title": "Orca Doctor",
+        "icon": "activity",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "show",
+        "title": "Orca Doctor: Open Clinical Panel",
+        "when": "global"
+      },
+      {
+        "id": "scan",
+        "title": "Orca Doctor: Run Ecosystem Health Scan",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "health",
+        "text": "Doctor",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Orca Doctor: Live ecosystem health & 1-click self-healing",
+        "command": "show"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "language",
+        "title": "Language / 界面语言",
+        "description": "Display language for the sidebar panel, status bar, and audit diagnostics (Auto follows Orca UI locale).",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "zh"
+        ],
+        "enumLabels": [
+          "Auto (Follow Orca) / 自动跟随",
+          "English",
+          "简体中文"
+        ]
+      },
+      {
+        "key": "refreshSeconds",
+        "title": "Audit Interval (seconds) / 后台体检周期（秒）",
+        "description": "How often to run the zero-token 7-dimension audit and refresh status bar telemetry (30–600).",
+        "type": "integer",
+        "default": 60,
+        "minimum": 30,
+        "maximum": 600
+      },
+      {
+        "key": "consultBot",
+        "title": "Fallback Consultation Bot / 默认会诊 Bot",
+        "description": "Preferred fallback Orca Bot for unknown-issue handoffs when a dedicated orca-doctor Bot does not exist yet (auto-detected if empty).",
+        "type": "string",
+        "default": "",
+        "maxLength": 80,
+        "placeholder": "orca-doctor (auto-detected if empty)"
+      },
+      {
+        "key": "watchedLaunchAgents",
+        "title": "Custom macOS LaunchAgents / 自定义常驻守护（可选）",
+        "description": "Comma-separated LaunchAgent labels to monitor in addition to auto-discovered Orca/local-LLM daemons.",
+        "type": "string",
+        "default": "",
+        "maxLength": 240,
+        "placeholder": "com.example.watchdog,com.example.omlx"
+      },
+      {
+        "key": "notifications",
+        "title": "Desktop Alerts on Critical Errors / 故障级桌面通知",
+        "description": "Send a deduplicated desktop notification when a new error-level finding is detected.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

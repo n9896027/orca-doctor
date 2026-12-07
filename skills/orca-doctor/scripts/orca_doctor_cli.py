@@ -1,0 +1,2537 @@
+#!/usr/bin/env python3
+"""Read-only Orca ecosystem auditor, session inspector, and allowlisted fixer."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+PROTECTED_DIR_NAMES = {
+    ".secrets",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    "Keychains",
+}
+PROTECTED_FILE_EXTENSIONS = {".pem", ".key", ".p12", ".mobileprovision"}
+PROTECTED_EXACT_FILENAMES = {"id_rsa", "id_ed25519", "credentials", "credentials.json", "MEMORY.md"}
+
+HIGH_PRIV_CODEX_MCP = {"x-chrome", "node_repl", "computer-use", "gflow", "agentkey", "jev"}
+PROTECTED_PLUGINS = ("local.doctor", "n9896027.doctor")
+AUTO_DAEMON_KEYWORDS = ("orca-watchdog", "mlx-serve", "omlx", "ollama", "litellm", "vllm")
+VALID_BOT_FOLDER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+RE_ERROR_LOG = re.compile(
+    r"(?:\berror\b|\benoent\b|\beconnrefused\b|\btraceback\b|\buncaught\b|"
+    r"is a chat session,\s*not a terminal|\bfailed\b)",
+    re.IGNORECASE,
+)
+RE_BENIGN_ZERO_ERR = re.compile(r"\b0\s+errors?\b|\berrors?\s*[:=]\s*0\b", re.IGNORECASE)
+RE_STUCK_CODEX_SCREEN = re.compile(
+    r"(?:\bReconnecting\b|\((?:[3-9]\dm|\d+h)[^)]*esc to interrupt)",
+    re.IGNORECASE,
+)
+
+# Redaction patterns for common credentials/tokens
+RE_REDACT_PATTERNS = [
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{12,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\bwt_[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
+    re.compile(
+        r"(?i)(\b(?:token|api[_-]?key|secret|password|passwd|auth|bearer)\b\s*[:=]\s*[\"']?)([^\s\"',;\]})]{4,})"
+    ),
+]
+
+BUCKET_LABELS: dict[str, tuple[str, str]] = {
+    "kernelWiredAndCompressed": ("内核与压缩内存", "Kernel & Compressed"),
+    "localModelRuntime": ("本地模型运行时", "Local Model Runtime"),
+    "agentAndMCPStack": ("Agent 与 MCP 栈", "Agent & MCP Stack"),
+    "containersAndVMs": ("容器与虚拟机", "Containers & VMs"),
+    "generalApps": ("常规应用", "General Apps"),
+    "freeAndReclaimable": ("空闲与可回收缓存", "Free & Reclaimable"),
+}
+
+
+def tr(lang: str, zh: str, en: str) -> str:
+    """Return English text when lang == 'en', otherwise Simplified Chinese."""
+    return en if lang == "en" else zh
+
+
+def local_tz() -> datetime.tzinfo:
+    """Return host local timezone with UTC fallback."""
+    tz = datetime.datetime.now().astimezone().tzinfo
+    return tz if tz is not None else datetime.timezone.utc
+
+
+def is_protected_path(path: str | Path) -> bool:
+    """Return True if path points to secrets, vaults, keys, or MEMORY.md."""
+    p = Path(str(path))
+    for part in p.parts:
+        low_part = part.lower()
+        if part in PROTECTED_DIR_NAMES or "vault" in low_part or "secret" in low_part:
+            return True
+    name = p.name
+    low = name.lower()
+    if low == ".env" or low.startswith(".env."):
+        return True
+    if name in PROTECTED_EXACT_FILENAMES or low in PROTECTED_EXACT_FILENAMES:
+        return True
+    if p.suffix.lower() in PROTECTED_FILE_EXTENSIONS:
+        return True
+    if "secret" in low and (low.startswith(".") or p.suffix.lower() in {".json", ".yaml", ".yml", ".txt"}):
+        return True
+    return False
+
+
+def redact_text(text: str) -> str:
+    """Scrub likely API keys, tokens, and bearer credentials from text output."""
+    if not text:
+        return ""
+    out = text
+    for idx, pat in enumerate(RE_REDACT_PATTERNS):
+        if idx == len(RE_REDACT_PATTERNS) - 1:
+            out = pat.sub(r"\1<REDACTED>", out)
+        else:
+            out = pat.sub("<REDACTED>", out)
+    return out
+
+
+@dataclass
+class DoctorPaths:
+    orca_bin: str
+    cleannest_bin: str
+    orca_support_dir: Path
+    orca_bots_dir: Path
+    codex_config_path: Path
+    cleannest_metrics_db: Path
+
+
+def get_paths() -> DoctorPaths:
+    """Build runtime paths, honoring ORCA_DOCTOR_* overrides for isolated testing."""
+    home = Path.home()
+    orca_bin = os.environ.get("ORCA_DOCTOR_ORCA_BIN", "").strip()
+    if not orca_bin:
+        app_orca = "/Applications/Orca.app/Contents/Resources/bin/orca"
+        orca_bin = app_orca if os.path.isfile(app_orca) else "orca"
+    cn_bin = os.environ.get("ORCA_DOCTOR_CLEANNEST_BIN", "").strip()
+    if not cn_bin:
+        cn_bin = "/Applications/CleanNest.app/Contents/Helpers/cleannest"
+    return DoctorPaths(
+        orca_bin=orca_bin,
+        cleannest_bin=cn_bin,
+        orca_support_dir=Path(
+            os.environ.get("ORCA_DOCTOR_SUPPORT_DIR") or (home / "Library" / "Application Support" / "Orca")
+        ),
+        orca_bots_dir=Path(os.environ.get("ORCA_DOCTOR_BOTS_DIR") or (home / ".orca" / "bots")),
+        codex_config_path=Path(os.environ.get("ORCA_DOCTOR_CODEX_CONFIG") or (home / ".codex" / "config.toml")),
+        cleannest_metrics_db=Path(
+            os.environ.get("ORCA_DOCTOR_CLEANNEST_DB")
+            or (home / "Library" / "Application Support" / "CleanNest" / "metrics.sqlite3")
+        ),
+    )
+
+
+def _run_cmd(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tuple[bool, Any, str]:
+    rc, out, err = _run_cmd([paths.orca_bin, *args], timeout=timeout)
+    if rc != 0 or not out.strip():
+        return False, None, (err or out or f"exit={rc}").strip()[:300]
+    try:
+        parsed = json.loads(out)
+        return bool(parsed.get("ok", True)), parsed.get("result", parsed), ""
+    except ValueError as exc:
+        return False, None, f"invalid json: {exc}"
+
+
+def _open_sqlite_ro(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.is_file() or is_protected_path(db_path):
+        return None
+    try:
+        return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+
+
+def _parse_cron_minutes(expr: str) -> set[int] | None:
+    """Parse standard 5-field cron minute expression into explicit minute integers."""
+    if not isinstance(expr, str):
+        return None
+    parts = expr.strip().split()
+    if len(parts) != 5:
+        return None
+    field = parts[0]
+    mins: set[int] = set()
+    for token in field.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        step = 1
+        if "/" in token:
+            base, step_s = token.split("/", 1)
+            if not step_s.isdigit() or int(step_s) <= 0:
+                return None
+            step = int(step_s)
+        else:
+            base = token
+        if base == "*":
+            start, end = 0, 59
+        elif "-" in base:
+            a, b = base.split("-", 1)
+            if not (a.isdigit() and b.isdigit()):
+                return None
+            start, end = int(a), int(b)
+        elif base.isdigit():
+            val = int(base)
+            if 0 <= val <= 59:
+                mins.add(val)
+                continue
+            return None
+        else:
+            return None
+        for m in range(max(0, start), min(59, end) + 1, step):
+            mins.add(m)
+    return mins if mins else None
+
+
+def _parse_cron_schedule(expr: str) -> dict[str, Any] | None:
+    """Parse 5-field cron expression into sorted trigger minutes and hourly cadence."""
+    if not isinstance(expr, str):
+        return None
+    parts = expr.strip().split()
+    if len(parts) != 5:
+        return None
+    mins = _parse_cron_minutes(expr)
+    if mins is None:
+        return None
+    hour_spec = parts[1].strip()
+    hourly = hour_spec == "*" or hour_spec.startswith("*/")
+    return {
+        "minutes": sorted(mins),
+        "hourly": hourly,
+        "hourSpec": hour_spec,
+    }
+
+
+def find_duplicate_triggers(on_list: Any) -> list[dict[str, Any]]:
+    """Return duplicate trigger specs sharing (source, event, sorted(in))."""
+    if not isinstance(on_list, list) or len(on_list) < 2:
+        return []
+    seen: dict[tuple[str, str, tuple[str, ...]], int] = {}
+    dups: list[dict[str, Any]] = []
+    for item in on_list:
+        if not isinstance(item, dict):
+            continue
+        key = (
+            str(item.get("source") or ""),
+            str(item.get("event") or ""),
+            tuple(sorted(str(x) for x in (item.get("in") or []))),
+        )
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] == 2:
+            dups.append({"source": key[0], "event": key[1], "in": list(key[2])})
+    return dups
+
+
+def parse_codex_mcp_sections(text: str) -> dict[str, dict[str, Any]]:
+    """Safely parse top-level [mcp_servers.<name>] headers and only their enabled flag."""
+    result: dict[str, dict[str, Any]] = {}
+    cur_name: str | None = None
+    in_subtable = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("[") and not line.startswith("[["):
+            if line.startswith("[mcp_servers.") and line.endswith("]"):
+                inner = line[len("[mcp_servers.") : -1].strip()
+                if "." in inner:
+                    # Skip sub-tables such as [mcp_servers.foo.env] and never inspect their values
+                    cur_name = None
+                    in_subtable = True
+                else:
+                    cur_name = inner.strip('"').strip("'")
+                    in_subtable = False
+                    result.setdefault(cur_name, {"enabled": None})
+            else:
+                cur_name = None
+                in_subtable = False
+            continue
+        if cur_name and not in_subtable and line and not line.startswith("#"):
+            m = re.match(r"^enabled\s*=\s*(true|false)\b", line, re.IGNORECASE)
+            if m:
+                result[cur_name]["enabled"] = m.group(1).lower() == "true"
+    return result
+
+
+def decompress_output_blob(blob: bytes, max_chars: int = 500) -> str:
+    """Decompress Orca tool output_blob (optional 0x01 prefix + zstd) and redact."""
+    if not blob:
+        return ""
+    payload = blob
+    if len(blob) >= 5 and blob[0] == 0x01 and blob[1:5] == b"\x28\xb5\x2f\xfd":
+        payload = blob[1:]
+    if payload[:4] == b"\x28\xb5\x2f\xfd":
+        zstd_bin = shutil.which("zstd") or "zstd"
+        try:
+            p = subprocess.run([zstd_bin, "-d", "-c"], input=payload, capture_output=True, timeout=5, check=False)
+            if p.returncode == 0:
+                text = p.stdout.decode("utf-8", errors="replace")
+            else:
+                text = f"<zstd decompress error: {p.returncode}>"
+        except (OSError, subprocess.SubprocessError) as exc:
+            text = f"<zstd unavailable: {exc}>"
+    else:
+        text = payload.decode("utf-8", errors="replace")
+    return redact_text(text)[:max_chars]
+
+
+def _parse_iso_utc_ms(iso_str: str | None) -> int | None:
+    """Parse ISO-8601 UTC/offset timestamp (Python 3.9 compatible) to epoch milliseconds."""
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    s = iso_str.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def find_stuck_automation_runs(runs: list[dict[str, Any]], now_ms: int) -> list[dict[str, Any]]:
+    """Detect automation runs stuck in dispatched >90m or superseded by newer settled runs."""
+    newest_settled_num = 0
+    for r in runs:
+        if not isinstance(r, dict):
+            continue
+        if r.get("status") in ("completed", "failed", "dispatch_failed"):
+            rn = r.get("runNumber")
+            if isinstance(rn, int) and rn > newest_settled_num:
+                newest_settled_num = rn
+    stuck: list[dict[str, Any]] = []
+    for r in runs:
+        if not isinstance(r, dict) or r.get("status") != "dispatched":
+            continue
+        started_ms = r.get("startedAt") or r.get("createdAt")
+        rn = r.get("runNumber")
+        over_90m = isinstance(started_ms, (int, float)) and (now_ms - int(started_ms)) > 90 * 60 * 1000
+        superseded = isinstance(rn, int) and newest_settled_num > rn
+        if over_90m or superseded:
+            stuck.append(r)
+    return stuck
+
+
+def _check_external_stuck_workers(
+    paths: DoctorPaths, now_ms: int, lang: str = "zh"
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Inspect external-terminal Codex/TUI workers stalled >30m in Reconnecting or long active spinner."""
+    orch_db = paths.orca_support_dir / "orchestration.db"
+    conn = _open_sqlite_ro(orch_db)
+    if conn is None:
+        return [], []
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    try:
+        rows = conn.execute(
+            "SELECT d.dispatch_id, d.agent_terminal_handle, d.updated_at "
+            "FROM worker_dispatches d "
+            "JOIN worker_terminal_resources r ON d.dispatch_id = r.owner_dispatch_id "
+            "WHERE d.state = 'ready' AND r.ownership_state = 'external' "
+            "AND d.agent_terminal_handle LIKE 'term_%'"
+        ).fetchall()
+        for did, handle, upd in rows:
+            upd_ms = _parse_iso_utc_ms(upd)
+            if upd_ms is None or (now_ms - upd_ms) <= 30 * 60 * 1000:
+                continue
+            rc_t, txt_t, _ = _run_cmd(
+                [paths.orca_bin, "terminal", "read", "--environment", "local", "--terminal", str(handle)],
+                timeout=6,
+            )
+            if rc_t == 0 and RE_STUCK_CODEX_SCREEN.search(txt_t):
+                age_min = int((now_ms - upd_ms) / 60000)
+                findings.append(
+                    {
+                        "id": f"external-worker-stuck-{str(did)[:12]}",
+                        "dimension": "runtime_watchdog",
+                        "severity": "warning",
+                        "title": tr(
+                            lang,
+                            f"外部借壳终端 Worker {did} 疑死锁 ({age_min}m)",
+                            f"External-terminal Worker {did} appears stalled ({age_min}m)",
+                        ),
+                        "evidence": tr(
+                            lang,
+                            f"terminal={handle} (external)，终端画面命中重连或超长卡死信号；仅停 Dispatch 无法销毁其 PTY。",
+                            f"terminal={handle} (external) shows Reconnecting/stalled state; stopping Dispatch alone leaves the PTY alive.",
+                        ),
+                        "fixable": True,
+                        "fixAction": f"stop_external_worker:{did}:{handle}",
+                        "fixLabel": tr(lang, "强关死锁终端", "Force-Close Worker"),
+                    }
+                )
+                details.append(
+                    tr(
+                        lang,
+                        f"external worker 卡死告警: {did} ({handle}, {age_min}m)",
+                        f"External worker stalled: {did} ({handle}, {age_min}m)",
+                    )
+                )
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return findings, details
+
+
+def _check_runtime_watchdog(
+    paths: DoctorPaths, lang: str = "zh", extra_launch_agents: list[str] | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    ok_status, st_res, st_err = _run_orca_json(paths, ["status", "--json"], timeout=8)
+    app_running = False
+    runtime_reachable = False
+    graph_ready = False
+    pid: int | None = None
+    if ok_status and isinstance(st_res, dict):
+        app = st_res.get("app") or {}
+        rt = st_res.get("runtime") or {}
+        gr = st_res.get("graph") or {}
+        app_running = bool(app.get("running"))
+        pid = app.get("pid") if isinstance(app.get("pid"), int) else None
+        runtime_reachable = bool(rt.get("reachable")) and rt.get("state") == "ready"
+        graph_ready = gr.get("state") == "ready"
+
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    dim_status = "ok"
+
+    if not (app_running and runtime_reachable and graph_ready):
+        dim_status = "error"
+        findings.append(
+            {
+                "id": "runtime-unhealthy",
+                "dimension": "runtime_watchdog",
+                "severity": "error",
+                "title": tr(lang, "Orca Runtime 未就绪", "Orca Runtime Not Ready"),
+                "evidence": redact_text(
+                    st_err or f"appRunning={app_running}, runtimeReady={runtime_reachable}, graphReady={graph_ready}"
+                ),
+                "fixable": False,
+                "fixAction": None,
+                "fixLabel": None,
+            }
+        )
+        details.append(
+            tr(
+                lang,
+                f"Orca status 异常: app={app_running} runtime={runtime_reachable} graph={graph_ready}",
+                f"Orca status unhealthy: app={app_running} runtime={runtime_reachable} graph={graph_ready}",
+            )
+        )
+    else:
+        details.append(f"Orca ready (PID {pid})")
+
+    daemons: list[dict[str, Any]] = []
+    explicit_labels = [x.strip() for x in (extra_launch_agents or []) if x.strip()]
+    explicit_set = set(explicit_labels)
+
+    if sys.platform == "darwin":
+        rc_lc, lc_out, lc_err = _run_cmd(["launchctl", "list"], timeout=6)
+        lc_map: dict[str, tuple[int | None, int | None]] = {}
+        if rc_lc == 0:
+            for ln in lc_out.splitlines():
+                cols = ln.split("\t")
+                if len(cols) >= 3:
+                    p_str, s_str, lbl = cols[0].strip(), cols[1].strip(), cols[2].strip()
+                    d_pid = int(p_str) if p_str.isdigit() else None
+                    try:
+                        d_code: int | None = int(s_str)
+                    except ValueError:
+                        d_code = None
+                    lc_map[lbl] = (d_pid, d_code)
+
+        discovered: list[str] = list(explicit_labels)
+        seen_lbl = set(discovered)
+        for lbl in sorted(lc_map.keys()):
+            if lbl in seen_lbl or lbl.startswith("com.apple."):
+                continue
+            low_lbl = lbl.lower()
+            if any(kw in low_lbl for kw in AUTO_DAEMON_KEYWORDS):
+                discovered.append(lbl)
+                seen_lbl.add(lbl)
+
+        for lbl in discovered[:8]:
+            entry = lc_map.get(lbl)
+            loaded = entry is not None
+            d_pid = entry[0] if entry else None
+            d_code = entry[1] if entry else None
+            # An active LaunchAgent has status 0 or None with live PID
+            is_ok = loaded and (d_code == 0 or (d_code is None and d_pid is not None))
+            daemons.append({"label": lbl, "pid": d_pid, "status": d_code, "ok": is_ok})
+            if not is_ok and (lbl in explicit_set or loaded):
+                if dim_status == "ok":
+                    dim_status = "warning"
+                findings.append(
+                    {
+                        "id": f"launchagent-{re.sub(r'[^A-Za-z0-9_-]+', '-', lbl)}",
+                        "dimension": "runtime_watchdog",
+                        "severity": "warning",
+                        "title": tr(lang, f"常驻守护 {lbl} 异常", f"Daemon {lbl} unhealthy"),
+                        "evidence": f"loaded={loaded}, pid={d_pid}, exitCode={d_code}"
+                        + (f", err={lc_err}" if lc_err else ""),
+                        "fixable": False,
+                        "fixAction": None,
+                        "fixLabel": None,
+                    }
+                )
+                details.append(f"{lbl}: loaded={loaded}, status={d_code}")
+            elif loaded:
+                details.append(
+                    tr(
+                        lang,
+                        f"{lbl}: 正常 (PID {d_pid or '-'}, status={d_code})",
+                        f"{lbl}: healthy (PID {d_pid or '-'}, status={d_code})",
+                    )
+                )
+
+    ext_findings, ext_details = _check_external_stuck_workers(paths, int(time.time() * 1000), lang=lang)
+    if ext_findings:
+        if dim_status == "ok":
+            dim_status = "warning"
+        findings.extend(ext_findings)
+    details.extend(ext_details)
+
+    if dim_status == "ok":
+        if daemons:
+            summary = tr(
+                lang,
+                f"Orca ready (PID {pid}) · {len(daemons)} 项用户守护正常",
+                f"Orca ready (PID {pid}) · {len(daemons)} daemons healthy",
+            )
+        else:
+            summary = tr(
+                lang,
+                f"Orca ready (PID {pid}) · 无僵尸借壳终端",
+                f"Orca ready (PID {pid}) · No stalled external workers",
+            )
+    else:
+        summary = tr(
+            lang,
+            f"发现 {len(findings)} 项 Runtime / 守护异常",
+            f"{len(findings)} runtime/daemon issue(s) detected",
+        )
+
+    runtime_vitals: dict[str, Any] = {
+        "appRunning": app_running,
+        "runtimeReachable": runtime_reachable,
+        "graphReady": graph_ready,
+        "pid": pid,
+        "daemons": daemons,
+    }
+
+    dim = {
+        "id": "runtime_watchdog",
+        "title": tr(lang, "Runtime 与守护", "Runtime & Daemons"),
+        "status": dim_status,
+        "summary": summary,
+        "details": details,
+    }
+    return dim, findings, runtime_vitals
+
+
+def _extract_unified_tabs(profile_conn: sqlite3.Connection, folder_ws_id: str) -> list[dict[str, Any]]:
+    tabs: list[dict[str, Any]] = []
+    if not folder_ws_id:
+        return tabs
+    ws_key = f"folder:{folder_ws_id}"
+    part_key = json.dumps(["unifiedTabs", ws_key], ensure_ascii=False, separators=(",", ":"))
+    row_part = profile_conn.execute(
+        "SELECT payload FROM profile_state_document_parts WHERE domain='workspaceSession' AND part_key=?",
+        (part_key,),
+    ).fetchone()
+    if not row_part:
+        part_key_alt = json.dumps(["unifiedTabs", ws_key])
+        row_part = profile_conn.execute(
+            "SELECT payload FROM profile_state_document_parts WHERE domain='workspaceSession' AND part_key=?",
+            (part_key_alt,),
+        ).fetchone()
+    if row_part:
+        try:
+            parsed = json.loads(row_part[0])
+            if isinstance(parsed, list):
+                tabs.extend(t for t in parsed if isinstance(t, dict))
+        except ValueError:
+            pass
+    if not tabs:
+        row_doc = profile_conn.execute(
+            "SELECT payload FROM profile_state_documents WHERE domain='workspaceSession'"
+        ).fetchone()
+        if row_doc:
+            try:
+                ws_doc = json.loads(row_doc[0])
+                ut = ws_doc.get("unifiedTabs") or {}
+                if isinstance(ut, dict) and isinstance(ut.get(ws_key), list):
+                    tabs.extend(t for t in ut[ws_key] if isinstance(t, dict))
+            except ValueError:
+                pass
+    return tabs
+
+
+def _load_profile_bots(profile_conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    bots: list[dict[str, Any]] = []
+    for dom in ("bots", "botsNewerAgents"):
+        row = profile_conn.execute(
+            "SELECT payload FROM profile_state_documents WHERE domain=?", (dom,)
+        ).fetchone()
+        if row:
+            try:
+                data = json.loads(row[0])
+                if isinstance(data, list):
+                    bots.extend(b for b in data if isinstance(b, dict))
+            except ValueError:
+                pass
+    return bots
+
+
+def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    profile_db = paths.orca_support_dir / "profiles" / "local-default" / "profile-state.db"
+    session_db = paths.orca_support_dir / "agent-session-domain.db"
+    p_conn = _open_sqlite_ro(profile_db)
+    s_conn = _open_sqlite_ro(session_db)
+
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    bot_chats: list[dict[str, Any]] = []
+    bot_count = 0
+    doctor_bot_name: str | None = None
+    fallback_bot_name: str | None = None
+
+    if p_conn is None or s_conn is None:
+        if p_conn:
+            p_conn.close()
+        if s_conn:
+            s_conn.close()
+        return (
+            {
+                "id": "home_chat_bloat",
+                "title": tr(lang, "Bot 主聊天与分叉标签", "Bot Home Chats & Fork Tabs"),
+                "status": "warning",
+                "summary": tr(lang, "未能只读打开 Orca 本地会话库", "Unable to open Orca session DB (read-only)"),
+                "details": [f"profile_db={profile_db.is_file()}, session_db={session_db.is_file()}"],
+            },
+            [],
+            {
+                "botCount": 0,
+                "doctorBotExists": False,
+                "doctorBotName": None,
+                "fallbackBotName": None,
+                "botChats": [],
+            },
+        )
+
+    try:
+        bots = _load_profile_bots(p_conn)
+        bot_count = len(bots)
+        first_regular_name: str | None = None
+        max_kb = 0.0
+        for b in bots:
+            bname = str(b.get("name") or b.get("folder") or b.get("id") or "")
+            bfolder = str(b.get("folder") or "")
+            if bname.lower() in ("orca-doctor", "doctor"):
+                doctor_bot_name = bname
+            elif bname:
+                if bfolder.lower() == "bot" and fallback_bot_name is None:
+                    fallback_bot_name = bname
+                if first_regular_name is None:
+                    first_regular_name = bname
+
+            agent = str(b.get("agent") or "")
+            home_sid = str(b.get("chatSessionId") or "")
+            folder_ws_id = str(b.get("folderWorkspaceId") or "")
+            if not home_sid:
+                continue
+
+            cnt_row = s_conn.execute(
+                "SELECT count(*), coalesce(sum(length(payload_json)), 0) FROM journal_items WHERE session_id=?",
+                (home_sid,),
+            ).fetchone()
+            item_cnt = int(cnt_row[0] or 0) if cnt_row else 0
+            total_bytes = int(cnt_row[1] or 0) if cnt_row else 0
+            kb = round(total_bytes / 1024.0, 1)
+            if kb > max_kb:
+                max_kb = kb
+
+            warn_kb = 350.0 if agent == "pi" else 450.0
+            err_kb = 700.0 if agent == "pi" else 900.0
+            if kb >= err_kb:
+                findings.append(
+                    {
+                        "id": f"chat-bloat-{bfolder or bname}",
+                        "dimension": "home_chat_bloat",
+                        "severity": "error",
+                        "title": tr(
+                            lang,
+                            f"{bname} 主聊天严重膨胀 ({kb} KB)",
+                            f"{bname} Home Chat critically bloated ({kb} KB)",
+                        ),
+                        "evidence": tr(
+                            lang,
+                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (阈值 {int(err_kb)} KB)",
+                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (limit {int(err_kb)} KB)",
+                        ),
+                        "fixable": False,
+                        "fixAction": None,
+                        "fixLabel": None,
+                    }
+                )
+            elif kb >= warn_kb:
+                findings.append(
+                    {
+                        "id": f"chat-bloat-{bfolder or bname}",
+                        "dimension": "home_chat_bloat",
+                        "severity": "warning",
+                        "title": tr(
+                            lang,
+                            f"{bname} 主聊天体积偏高 ({kb} KB)",
+                            f"{bname} Home Chat growing large ({kb} KB)",
+                        ),
+                        "evidence": tr(
+                            lang,
+                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (建议 < {int(warn_kb)} KB)",
+                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (target < {int(warn_kb)} KB)",
+                        ),
+                        "fixable": False,
+                        "fixAction": None,
+                        "fixLabel": None,
+                    }
+                )
+
+            details.append(
+                tr(
+                    lang,
+                    f"{bname} ({agent}): Home {item_cnt} 条 / {kb} KB",
+                    f"{bname} ({agent}): Home {item_cnt} items / {kb} KB",
+                )
+            )
+
+            tabs = _extract_unified_tabs(p_conn, folder_ws_id)
+            fork_homes: list[str] = []
+            for t in tabs:
+                if t.get("closed") or t.get("hidden"):
+                    continue
+                tid = str(t.get("id") or "")
+                prefix = "structured-agent-session-"
+                sid = str(t.get("entityId") or "")
+                if not sid and tid.startswith(prefix):
+                    sid = tid[len(prefix) :]
+                if not sid or sid == home_sid:
+                    continue
+                if str(t.get("label") or "") == "Home":
+                    fork_homes.append(sid[:8])
+                    continue
+                r_rec = s_conn.execute(
+                    "SELECT record_json FROM agent_session_records WHERE session_id=?", (sid,)
+                ).fetchone()
+                if r_rec:
+                    try:
+                        rec = json.loads(r_rec[0])
+                        if str(rec.get("conversationName") or "") == "Home":
+                            fork_homes.append(sid[:8])
+                    except ValueError:
+                        pass
+            if fork_homes:
+                findings.append(
+                    {
+                        "id": f"fork-home-{bfolder or bname}",
+                        "dimension": "home_chat_bloat",
+                        "severity": "warning",
+                        "title": tr(
+                            lang,
+                            f"{bname} 存在分叉 Home 标签 ({', '.join(fork_homes)})",
+                            f"{bname} has forked Home tab(s) ({', '.join(fork_homes)})",
+                        ),
+                        "evidence": tr(
+                            lang,
+                            "该标签并非 Bot 当前真主聊天，而是分叉支线，可在顶部标签栏点 × 或按 ⌘W 关闭。",
+                            "Stale forked tab rather than active Home Chat; close via × or ⌘W in the bot tab bar.",
+                        ),
+                        "fixable": False,
+                        "fixAction": None,
+                        "fixLabel": None,
+                    }
+                )
+                details.append(
+                    tr(
+                        lang,
+                        f"  ↳ 分叉 Home 标签: {', '.join(fork_homes)}",
+                        f"  ↳ Forked Home tab(s): {', '.join(fork_homes)}",
+                    )
+                )
+
+            chat_status = "error" if kb >= err_kb else ("warning" if kb >= warn_kb else "ok")
+            bot_chats.append(
+                {
+                    "name": bname,
+                    "agent": agent or "unknown",
+                    "items": item_cnt,
+                    "kb": kb,
+                    "warnKb": warn_kb,
+                    "errKb": err_kb,
+                    "status": chat_status,
+                    "forkCount": len(fork_homes),
+                }
+            )
+        bot_chats.sort(key=lambda x: (-float(x["kb"]), -int(x["items"]), str(x["name"])))
+        if fallback_bot_name is None:
+            fallback_bot_name = first_regular_name
+    finally:
+        p_conn.close()
+        s_conn.close()
+
+    dim_status = "ok"
+    if any(f["severity"] == "error" for f in findings):
+        dim_status = "error"
+    elif findings:
+        dim_status = "warning"
+    summary = (
+        tr(
+            lang,
+            f"已巡检 {bot_count} 个 Bot 主聊天（最大 {round(max_kb, 1)} KB），无膨胀",
+            f"Audited {bot_count} bot Home Chats (max {round(max_kb, 1)} KB), healthy",
+        )
+        if dim_status == "ok"
+        else tr(
+            lang,
+            f"{bot_count} 个 Bot 中检出 {len(findings)} 项主聊天/标签提醒",
+            f"{len(findings)} Home Chat / tab alert(s) across {bot_count} bots",
+        )
+    )
+    return (
+        {
+            "id": "home_chat_bloat",
+            "title": tr(lang, "Bot 主聊天与分叉标签", "Bot Home Chats & Fork Tabs"),
+            "status": dim_status,
+            "summary": summary,
+            "details": details,
+        },
+        findings,
+        {
+            "botCount": bot_count,
+            "doctorBotExists": doctor_bot_name is not None,
+            "doctorBotName": doctor_bot_name,
+            "fallbackBotName": fallback_bot_name,
+            "botChats": bot_chats,
+        },
+    )
+
+
+def _check_automation_health(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    empty_telemetry = {
+        "enabledCount": 0,
+        "cronCount": 0,
+        "eventCount": 0,
+        "onceCount": 0,
+        "cronJobs": [],
+        "collidingMinutes": [],
+    }
+    ok_list, res, err = _run_orca_json(paths, ["automations", "list", "--json"], timeout=10)
+    if not ok_list or not isinstance(res, dict):
+        return (
+            {
+                "id": "automation_health",
+                "title": tr(lang, "自动化触发与调度", "Automation Triggers & Schedule"),
+                "status": "warning",
+                "summary": tr(lang, "无法获取自动化列表", "Unable to list automations"),
+                "details": [redact_text(err)],
+            },
+            [],
+            empty_telemetry,
+        )
+
+    autos = [a for a in (res.get("automations") or []) if isinstance(a, dict) and a.get("enabled")]
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+
+    pi_schedules: list[tuple[str, str, set[int]]] = []
+    cron_jobs: list[dict[str, Any]] = []
+    colliding_set: set[int] = set()
+    cron_count = 0
+    event_count = 0
+    once_count = 0
+    to_check_runs: list[dict[str, Any]] = []
+
+    for a in autos:
+        aid = str(a.get("id") or "")
+        name = str(a.get("name") or aid[:8])
+        on_list = a.get("on")
+        dups = find_duplicate_triggers(on_list)
+        if dups:
+            findings.append(
+                {
+                    "id": f"auto-dup-on-{aid[:8]}",
+                    "dimension": "automation_health",
+                    "severity": "warning",
+                    "title": tr(
+                        lang,
+                        f"自动化「{name}」存在重复触发器",
+                        f"Duplicate trigger in automation \"{name}\"",
+                    ),
+                    "evidence": tr(
+                        lang,
+                        f"相同触发事件出现多次: {dups[0].get('source')}.{dups[0].get('event')}",
+                        f"Repeated trigger event: {dups[0].get('source')}.{dups[0].get('event')}",
+                    ),
+                    "fixable": True,
+                    "fixAction": f"dedupe_automation_triggers:{aid}",
+                    "fixLabel": tr(lang, "去重触发器", "Dedupe Triggers"),
+                }
+            )
+
+        once = a.get("once")
+        if isinstance(on_list, list) and len(on_list) > 0:
+            event_count += 1
+        if isinstance(once, dict):
+            once_count += 1
+            if "by" not in once:
+                findings.append(
+                    {
+                        "id": f"auto-once-no-by-{aid[:8]}",
+                        "dimension": "automation_health",
+                        "severity": "warning",
+                        "title": tr(
+                            lang,
+                            f"一次性监听「{name}」缺少截止期限",
+                            f"One-shot watch \"{name}\" missing deadline",
+                        ),
+                        "evidence": tr(
+                            lang,
+                            f"once={once} 无 --by 截止时间戳，存在长期悬空风险。",
+                            f"once={once} has no --by deadline and may remain dangling.",
+                        ),
+                        "fixable": True,
+                        "fixAction": f"add_once_deadline:{aid}",
+                        "fixLabel": tr(lang, "补 7 天截止期", "Set 7d Deadline"),
+                    }
+                )
+
+        rrule = a.get("rrule")
+        if isinstance(rrule, str) and rrule.strip():
+            cron_count += 1
+            sched = _parse_cron_schedule(rrule)
+            if sched is not None:
+                cron_jobs.append(
+                    {
+                        "name": name,
+                        "agent": str(a.get("agentId") or "unknown"),
+                        "rrule": rrule.strip(),
+                        "minutes": sched["minutes"][:24],
+                        "hourly": sched["hourly"],
+                        "hourSpec": sched["hourSpec"],
+                    }
+                )
+        if a.get("agentId") == "pi" and isinstance(rrule, str):
+            mins = _parse_cron_minutes(rrule)
+            if mins is not None:
+                pi_schedules.append((aid, name, mins))
+
+        if a.get("lastRunAt"):
+            to_check_runs.append(a)
+
+    for idx in range(len(pi_schedules)):
+        aid1, name1, m1 = pi_schedules[idx]
+        for jdx in range(idx + 1, len(pi_schedules)):
+            aid2, name2, m2 = pi_schedules[jdx]
+            overlap = sorted(m1 & m2)
+            if overlap:
+                colliding_set.update(overlap)
+                findings.append(
+                    {
+                        "id": f"auto-pi-collide-{aid2[:8]}",
+                        "dimension": "automation_health",
+                        "severity": "warning",
+                        "title": tr(
+                            lang,
+                            f"本地 pi 任务撞车：{name1} vs {name2}",
+                            f"Local pi cron collision: {name1} vs {name2}",
+                        ),
+                        "evidence": tr(
+                            lang,
+                            f"共同触发分钟 {overlap[:6]}，单槽本地模型会排队互卡。",
+                            f"Overlapping trigger minutes {overlap[:6]} contend on local single-slot runtime.",
+                        ),
+                        "fixable": True,
+                        "fixAction": f"stagger_pi_schedule:{aid2}",
+                        "fixLabel": tr(lang, "自动错峰调度", "Stagger Schedule"),
+                    }
+                )
+
+    def _fetch_recent_runs(a: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        aid = str(a.get("id") or "")
+        ok_r, r_res, _ = _run_orca_json(paths, ["automations", "runs", "--id", aid, "--limit", "5", "--json"], timeout=8)
+        if not ok_r or not isinstance(r_res, dict):
+            return a, []
+        runs = [x for x in (r_res.get("runs") or []) if isinstance(x, dict)]
+        return a, runs
+
+    if to_check_runs:
+        now_ms = int(time.time() * 1000)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for a, runs in pool.map(_fetch_recent_runs, to_check_runs):
+                if not runs:
+                    continue
+                latest = runs[0]
+                st = str(latest.get("status") or "")
+                aid = str(a.get("id") or "")
+                name = str(a.get("name") or aid[:8])
+                if st in ("failed", "dispatch_failed"):
+                    err_msg = redact_text(str(latest.get("error") or st))[:160]
+                    findings.append(
+                        {
+                            "id": f"auto-fail-{aid[:8]}",
+                            "dimension": "automation_health",
+                            "severity": "warning",
+                            "title": tr(
+                                lang,
+                                f"自动化「{name}」最新一次运行失败",
+                                f"Latest run failed for \"{name}\"",
+                            ),
+                            "evidence": f"run #{latest.get('runNumber')} status={st}: {err_msg}",
+                            "fixable": False,
+                            "fixAction": None,
+                            "fixLabel": None,
+                        }
+                    )
+                for sr in find_stuck_automation_runs(runs, now_ms):
+                    rid = str(sr.get("id") or "")
+                    rnum = sr.get("runNumber")
+                    if not rid:
+                        continue
+                    findings.append(
+                        {
+                            "id": f"auto-stuck-{aid[:8]}-{rid[:8]}",
+                            "dimension": "automation_health",
+                            "severity": "warning",
+                            "title": tr(
+                                lang,
+                                f"自动化「{name}」run #{rnum} 悬空卡死",
+                                f"Automation \"{name}\" run #{rnum} stuck dispatched",
+                            ),
+                            "evidence": tr(
+                                lang,
+                                f"run={rid[:12]} 长期处于 dispatched 未结算（或已被后续 run 越过）。",
+                                f"run={rid[:12]} remained dispatched past 90m or was superseded by newer runs.",
+                            ),
+                            "fixable": True,
+                            "fixAction": f"cancel_stuck_automation_run:{aid}:{rid}",
+                            "fixLabel": tr(lang, "清理僵尸运行", "Cancel Stuck Run"),
+                        }
+                    )
+
+    details.append(
+        tr(
+            lang,
+            f"已扫描 {len(autos)} 条启用自动化（其中 pi 定时 {len(pi_schedules)} 条，核对历史 {len(to_check_runs)} 条）",
+            f"Scanned {len(autos)} enabled automations ({len(pi_schedules)} pi cron, {len(to_check_runs)} with runs)",
+        )
+    )
+    for aid, name, mins in pi_schedules:
+        details.append(f"pi cron {name}: minutes={sorted(mins)[:6]}")
+
+    dim_status = "ok" if not findings else "warning"
+    summary = (
+        tr(
+            lang,
+            f"{len(autos)} 条启用自动化全部健康（无撞车、无重复触发、无最近失败）",
+            f"{len(autos)} enabled automations healthy (no collisions, dupes, or recent failures)",
+        )
+        if dim_status == "ok"
+        else tr(
+            lang,
+            f"{len(autos)} 条自动化检出 {len(findings)} 项调度或运行告警",
+            f"{len(findings)} scheduling/run alert(s) across {len(autos)} automations",
+        )
+    )
+    return (
+        {
+            "id": "automation_health",
+            "title": tr(lang, "自动化触发与调度", "Automation Triggers & Schedule"),
+            "status": dim_status,
+            "summary": summary,
+            "details": details,
+        },
+        findings,
+        {
+            "enabledCount": len(autos),
+            "cronCount": cron_count,
+            "eventCount": event_count,
+            "onceCount": once_count,
+            "cronJobs": cron_jobs,
+            "collidingMinutes": sorted(colliding_set),
+        },
+    )
+
+
+def _plugin_install_mtime_ms(paths: DoctorPaths, plugin_key: str) -> int:
+    pdir = paths.orca_support_dir / "plugins" / plugin_key
+    if not pdir.exists():
+        return 0
+    best = int(pdir.stat().st_mtime * 1000)
+    cur = pdir / "current"
+    if cur.is_file():
+        best = max(best, int(cur.stat().st_mtime * 1000))
+        try:
+            h = cur.read_text(encoding="utf-8").strip()
+            hdir = pdir / h
+            if hdir.exists():
+                best = max(best, int(hdir.stat().st_mtime * 1000))
+        except OSError:
+            pass
+    return best
+
+
+def _check_plugin_health(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    ok_list, res, err = _run_orca_json(paths, ["plugin", "list", "--json"], timeout=8)
+    if not ok_list or not isinstance(res, dict):
+        return (
+            {
+                "id": "plugin_health",
+                "title": tr(lang, "插件状态与错误日志", "Plugins & Error Logs"),
+                "status": "warning",
+                "summary": tr(lang, "无法获取插件列表", "Unable to list installed plugins"),
+                "details": [redact_text(err)],
+            },
+            [],
+        )
+
+    plugins = [p for p in (res.get("plugins") or []) if isinstance(p, dict)]
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    active_to_check: list[dict[str, Any]] = []
+
+    for pl in plugins:
+        key = str(pl.get("pluginKey") or "")
+        st = str(pl.get("status") or "")
+        restarts = int(pl.get("restarts") or 0)
+        details.append(f"{key} (v{pl.get('version')}): {st}, restarts={restarts}")
+        if st == "disabled" or key in ("local.doctor", "n9896027.doctor"):
+            continue
+        if restarts > 0:
+            can_disable = key not in PROTECTED_PLUGINS
+            findings.append(
+                {
+                    "id": f"plugin-restart-{key}",
+                    "dimension": "plugin_health",
+                    "severity": "warning",
+                    "title": tr(
+                        lang,
+                        f"插件 {key} 发生过异常重启 ({restarts} 次)",
+                        f"Plugin {key} restarted abnormally ({restarts}x)",
+                    ),
+                    "evidence": tr(lang, f"当前状态 {st}，restarts={restarts}", f"status={st}, restarts={restarts}"),
+                    "fixable": can_disable,
+                    "fixAction": f"disable_faulty_plugin:{key}" if can_disable else None,
+                    "fixLabel": tr(lang, "停用异常插件", "Disable Plugin") if can_disable else None,
+                }
+            )
+        if pl.get("hasWorker"):
+            active_to_check.append(pl)
+
+    def _fetch_logs(pl: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        key = str(pl.get("pluginKey") or "")
+        ok_l, l_res, _ = _run_orca_json(paths, ["plugin", "logs", key, "--json"], timeout=8)
+        if not ok_l or not isinstance(l_res, dict):
+            return pl, []
+        return pl, [x for x in (l_res.get("lines") or []) if isinstance(x, dict)]
+
+    if active_to_check:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for pl, lines in pool.map(_fetch_logs, active_to_check):
+                key = str(pl.get("pluginKey") or "")
+                install_ms = _plugin_install_mtime_ms(paths, key)
+                recent_errs: list[str] = []
+                for item in lines:
+                    ts = int(item.get("ts") or 0)
+                    msg = str(item.get("line") or "")
+                    lvl = str(item.get("level") or "").lower()
+                    if install_ms and ts and ts <= install_ms:
+                        continue
+                    if RE_BENIGN_ZERO_ERR.search(msg):
+                        continue
+                    if lvl == "error" or RE_ERROR_LOG.search(msg):
+                        recent_errs.append(redact_text(msg)[:180])
+                if recent_errs:
+                    can_disable = key not in PROTECTED_PLUGINS
+                    findings.append(
+                        {
+                            "id": f"plugin-err-{key}",
+                            "dimension": "plugin_health",
+                            "severity": "warning",
+                            "title": tr(
+                                lang,
+                                f"插件 {key} 安装后存在 {len(recent_errs)} 条报错日志",
+                                f"Plugin {key} logged {len(recent_errs)} error(s) since install",
+                            ),
+                            "evidence": recent_errs[-1],
+                            "fixable": can_disable,
+                            "fixAction": f"disable_faulty_plugin:{key}" if can_disable else None,
+                            "fixLabel": tr(lang, "停用异常插件", "Disable Plugin") if can_disable else None,
+                        }
+                    )
+
+    dim_status = "ok" if not findings else "warning"
+    summary = (
+        tr(
+            lang,
+            f"已检查 {len(plugins)} 个插件，活跃插件无新增错误日志",
+            f"Checked {len(plugins)} plugins, no post-install worker errors",
+        )
+        if dim_status == "ok"
+        else tr(
+            lang,
+            f"检出 {len(findings)} 项插件异常",
+            f"{len(findings)} plugin alert(s) detected",
+        )
+    )
+    return (
+        {
+            "id": "plugin_health",
+            "title": tr(lang, "插件状态与错误日志", "Plugins & Error Logs"),
+            "status": dim_status,
+            "summary": summary,
+            "details": details,
+        },
+        findings,
+    )
+
+
+def _check_soul_and_groups(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+
+    id_to_folder: dict[str, str] = {}
+    profile_db = paths.orca_support_dir / "profiles" / "local-default" / "profile-state.db"
+    p_conn = _open_sqlite_ro(profile_db)
+    if p_conn is not None:
+        try:
+            for b in _load_profile_bots(p_conn):
+                bid = str(b.get("id") or "")
+                bfolder = str(b.get("folder") or "")
+                if bid and bfolder and VALID_BOT_FOLDER_RE.match(bfolder):
+                    id_to_folder[bid] = bfolder
+        finally:
+            p_conn.close()
+
+    group_member_folders: list[str] = []
+    seen_folders: set[str] = set()
+    orch_db = paths.orca_support_dir / "orchestration.db"
+    conn = _open_sqlite_ro(orch_db)
+    group_count = 0
+    if conn is not None:
+        try:
+            rows = conn.execute("SELECT id, record FROM bot_groups").fetchall()
+            group_count = len(rows)
+            for gid, rec_s in rows:
+                try:
+                    rec = json.loads(rec_s)
+                except ValueError:
+                    continue
+                gname = str(rec.get("name") or gid[:8])
+                reply_mode = rec.get("replyMode")
+                threads = rec.get("threads") or []
+                for mem in rec.get("members") or []:
+                    if not isinstance(mem, dict):
+                        continue
+                    bid = str(mem.get("botId") or "")
+                    bfolder = id_to_folder.get(bid, "")
+                    if bfolder and bfolder not in seen_folders:
+                        seen_folders.add(bfolder)
+                        group_member_folders.append(bfolder)
+                details.append(
+                    tr(
+                        lang,
+                        f"群聊「{gname}」: replyMode={reply_mode}, 子话题={len(threads)}",
+                        f"Group \"{gname}\": replyMode={reply_mode}, threads={len(threads)}",
+                    )
+                )
+                if not reply_mode:
+                    findings.append(
+                        {
+                            "id": f"group-replymode-{gid[:8]}",
+                            "dimension": "soul_and_group_hygiene",
+                            "severity": "warning",
+                            "title": tr(
+                                lang,
+                                f"群聊「{gname}」未设定默认回复模式",
+                                f"Group \"{gname}\" missing default replyMode",
+                            ),
+                            "evidence": tr(
+                                lang,
+                                "replyMode 为空可能导致多人抢答或静默失败。",
+                                "Empty replyMode can trigger competing replies or silent drops.",
+                            ),
+                            "fixable": False,
+                            "fixAction": None,
+                            "fixLabel": None,
+                        }
+                    )
+        finally:
+            conn.close()
+
+    checked_souls = 0
+    for folder in group_member_folders:
+        soul_path = paths.orca_bots_dir / folder / "SOUL.md"
+        if is_protected_path(soul_path) or soul_path.is_symlink() or not soul_path.is_file():
+            continue
+        checked_souls += 1
+        txt = soul_path.read_text(encoding="utf-8", errors="ignore")
+        if "NO_REPLY" not in txt:
+            findings.append(
+                {
+                    "id": f"soul-no-reply-{folder}",
+                    "dimension": "soul_and_group_hygiene",
+                    "severity": "warning",
+                    "title": tr(
+                        lang,
+                        f"群成员 {folder} 缺少 NO_REPLY 静默纪律",
+                        f"Group bot {folder} missing NO_REPLY silence rule",
+                    ),
+                    "evidence": tr(
+                        lang,
+                        f"{folder}/SOUL.md 未包含精确 NO_REPLY 约束（可能泄漏内部推理片段）。",
+                        f"{folder}/SOUL.md lacks explicit NO_REPLY guard for silent group turns.",
+                    ),
+                    "fixable": True,
+                    "fixAction": f"append_soul_no_reply_rule:{folder}",
+                    "fixLabel": tr(lang, "补全 SOUL 规则", "Add NO_REPLY Rule"),
+                }
+            )
+        else:
+            details.append(f"{folder}/SOUL.md: NO_REPLY ok")
+
+    dim_status = "ok" if not findings else "warning"
+    summary = (
+        tr(
+            lang,
+            f"{checked_souls} 份群成员 SOUL 与 {group_count} 个群聊全部合规",
+            f"{checked_souls} group-bot SOUL(s) & {group_count} group(s) compliant",
+        )
+        if dim_status == "ok"
+        else tr(
+            lang,
+            f"检出 {len(findings)} 项 SOUL/群聊规范缺口",
+            f"{len(findings)} SOUL/group hygiene gap(s)",
+        )
+    )
+    return (
+        {
+            "id": "soul_and_group_hygiene",
+            "title": tr(lang, "Bot SOUL 与群聊守则", "Bot SOUL & Group Rules"),
+            "status": dim_status,
+            "summary": summary,
+            "details": details,
+        },
+        findings,
+    )
+
+
+def _check_mcp_privilege_boundary(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+
+    offline_checked = 0
+    if paths.orca_bots_dir.is_dir():
+        for entry in sorted(paths.orca_bots_dir.iterdir(), key=lambda x: x.name.lower()):
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            low = entry.name.lower()
+            if not any(kw in low for kw in ("vault", "offline", "private")):
+                continue
+            offline_checked += 1
+            tpath = entry / ".orca" / "bot-tools.json"
+            if tpath.is_file():
+                try:
+                    raw = json.loads(tpath.read_text(encoding="utf-8", errors="ignore"))
+                    servers = raw.get("mcpServers") if isinstance(raw, dict) else raw
+                    if servers:
+                        findings.append(
+                            {
+                                "id": f"offline-bot-tools-{entry.name}",
+                                "dimension": "mcp_privilege_boundary",
+                                "severity": "error",
+                                "title": tr(
+                                    lang,
+                                    f"离线隐私 Bot「{entry.name}」意外挂载外部工具",
+                                    f"Offline privacy bot \"{entry.name}\" has external tools mounted",
+                                ),
+                                "evidence": tr(
+                                    lang,
+                                    "bot-tools.json 非空，违反纯离线沙箱隔离。",
+                                    "Non-empty bot-tools.json breaks offline sandbox isolation.",
+                                ),
+                                "fixable": False,
+                                "fixAction": None,
+                                "fixLabel": None,
+                            }
+                        )
+                        continue
+                except ValueError:
+                    pass
+            details.append(
+                tr(
+                    lang,
+                    f"离线 Bot {entry.name}: 0 外部工具 (合规)",
+                    f"Offline bot {entry.name}: 0 external tools (isolated)",
+                )
+            )
+
+    if paths.codex_config_path.is_file():
+        txt = paths.codex_config_path.read_text(encoding="utf-8", errors="ignore")
+        secs = parse_codex_mcp_sections(txt)
+        for name in sorted(HIGH_PRIV_CODEX_MCP):
+            if name not in secs:
+                continue
+            enabled = secs[name].get("enabled")
+            if enabled is not False:
+                findings.append(
+                    {
+                        "id": f"codex-mcp-open-{name}",
+                        "dimension": "mcp_privilege_boundary",
+                        "severity": "warning",
+                        "title": tr(
+                            lang,
+                            f"Codex 全局高权限 MCP「{name}」未禁用",
+                            f"High-privilege Codex global MCP \"{name}\" enabled",
+                        ),
+                        "evidence": tr(
+                            lang,
+                            f"config.toml [mcp_servers.{name}] enabled={enabled}，会被 Codex Bot 继承。",
+                            f"config.toml [mcp_servers.{name}] enabled={enabled}; inherited by Codex workers.",
+                        ),
+                        "fixable": True,
+                        "fixAction": f"tighten_codex_global_mcp:{name}",
+                        "fixLabel": tr(lang, "禁用高权限 MCP", "Disable High-Priv MCP"),
+                    }
+                )
+        details.append(
+            tr(
+                lang,
+                f"Codex config.toml 已扫描 {len(secs)} 个 MCP 节头（已脱敏仅读 enabled）",
+                f"Scanned {len(secs)} Codex config.toml MCP sections (enabled flags only)",
+            )
+        )
+    else:
+        details.append(tr(lang, "未发现 ~/.codex/config.toml", "~/.codex/config.toml not present"))
+
+    dim_status = "ok"
+    if any(f["severity"] == "error" for f in findings):
+        dim_status = "error"
+    elif findings:
+        dim_status = "warning"
+    summary = (
+        tr(
+            lang,
+            f"隔离区检查 ({offline_checked}) · Codex 全局高权限 MCP 已全部收紧",
+            f"Sandbox check ({offline_checked}) · High-privilege Codex MCPs disabled",
+        )
+        if dim_status == "ok"
+        else tr(
+            lang,
+            f"检出 {len(findings)} 项 MCP 越权边界告警",
+            f"{len(findings)} MCP boundary alert(s)",
+        )
+    )
+    return (
+        {
+            "id": "mcp_privilege_boundary",
+            "title": tr(lang, "MCP 最小权限与离线边界", "MCP Least-Privilege & Sandbox"),
+            "status": dim_status,
+            "summary": summary,
+            "details": details,
+        },
+        findings,
+    )
+
+
+def _read_posix_system_baseline(mac_vitals: dict[str, Any]) -> None:
+    """Populate lightweight read-only system metrics when CleanNest CLI is absent."""
+    try:
+        du = shutil.disk_usage(str(Path.home()))
+        if du.total > 0:
+            mac_vitals["diskFreeGb"] = round(du.free / 1e9, 1)
+            mac_vitals["diskTotalGb"] = round(du.total / 1e9, 1)
+            mac_vitals["diskUsedPercent"] = round(du.used * 100.0 / du.total, 1)
+    except OSError:
+        pass
+
+    if hasattr(os, "getloadavg"):
+        try:
+            load1 = os.getloadavg()[0]
+            cpus = max(1, os.cpu_count() or 1)
+            mac_vitals["cpuPercent"] = round(min(100.0, (load1 / cpus) * 100.0), 1)
+        except OSError:
+            pass
+
+    if sys.platform == "darwin":
+        rc_vm, vm_out, _ = _run_cmd(["vm_stat"], timeout=3)
+        if rc_vm == 0 and vm_out:
+            m_ps = re.search(r"page size of (\d+) bytes", vm_out)
+            page_sz = int(m_ps.group(1)) if m_ps else 16384
+            free_pages = 0
+            for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                m_k = re.search(rf"{re.escape(key)}:\s+(\d+)", vm_out)
+                if m_k:
+                    free_pages += int(m_k.group(1))
+            if free_pages > 0:
+                mac_vitals["freeReclaimableGb"] = round((free_pages * page_sz) / 1e9, 1)
+        rc_mp, mp_out, _ = _run_cmd(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], timeout=2)
+        if rc_mp == 0 and mp_out.strip().isdigit():
+            lvl = int(mp_out.strip())
+            mac_vitals["memoryPressure"] = "normal" if lvl <= 1 else ("warn" if lvl == 2 else "critical")
+        else:
+            mac_vitals["memoryPressure"] = "normal"
+    else:
+        mac_vitals["memoryPressure"] = "normal"
+
+    mac_vitals["available"] = True
+
+
+def _check_mac_vitals_and_orphans(
+    paths: DoctorPaths, lang: str = "zh"
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    cleannest_installed = os.path.isfile(paths.cleannest_bin)
+    mac_vitals: dict[str, Any] = {
+        "available": False,
+        "cleannestInstalled": cleannest_installed,
+        "tempNowC": None,
+        "temp5mAvgC": None,
+        "temp5mMinC": None,
+        "temp5mMaxC": None,
+        "thermalState": "unknown",
+        "fanRpm": None,
+        "cpuPercent": None,
+        "memoryPressure": "unknown",
+        "localModelGb": None,
+        "freeReclaimableGb": None,
+        "diskFreeGb": None,
+        "diskTotalGb": None,
+        "diskUsedPercent": None,
+        "orphanMcpCount": None,
+        "history30m": [],
+        "memoryBuckets": [],
+    }
+
+    if not cleannest_installed:
+        _read_posix_system_baseline(mac_vitals)
+        mem_p = mac_vitals["memoryPressure"]
+        if mem_p not in ("normal", "nominal", "unknown"):
+            findings.append(
+                {
+                    "id": "mac-memory-pressure",
+                    "dimension": "mac_vitals_and_orphans",
+                    "severity": "warning",
+                    "title": tr(lang, f"系统内存压力偏高 ({mem_p})", f"High memory pressure ({mem_p})"),
+                    "evidence": tr(
+                        lang,
+                        f"可回收内存约 {mac_vitals['freeReclaimableGb']} GB · 磁盘余 {mac_vitals['diskFreeGb']} GB",
+                        f"Free/reclaimable ~{mac_vitals['freeReclaimableGb']} GB · Disk free {mac_vitals['diskFreeGb']} GB",
+                    ),
+                    "fixable": False,
+                    "fixAction": None,
+                    "fixLabel": None,
+                }
+            )
+        details.append(
+            tr(
+                lang,
+                f"系统基线: CPU 估算={mac_vitals['cpuPercent']}% · 可回收={mac_vitals['freeReclaimableGb']} GB · 磁盘余={mac_vitals['diskFreeGb']} GB",
+                f"System baseline: CPU load={mac_vitals['cpuPercent']}% · Reclaimable={mac_vitals['freeReclaimableGb']} GB · Disk free={mac_vitals['diskFreeGb']} GB",
+            )
+        )
+        details.append(
+            tr(
+                lang,
+                "未检测到 CleanNest（brew install --cask n9896027/tap/cleannest）：安装后可解锁 Apple Silicon 30m 温度波形、内存光谱与孤儿 MCP 审计",
+                "CleanNest not installed (brew install --cask n9896027/tap/cleannest): install to unlock 30m thermal curve, memory spectrum & orphan MCP audit",
+            )
+        )
+        dim_status = "ok" if not findings else "warning"
+        summary = (
+            tr(
+                lang,
+                "基础系统指标正常 · 安装 CleanNest 可解锁硬件温度与孤儿审计",
+                "System baseline OK · Install CleanNest for thermal telemetry & orphan audit",
+            )
+            if dim_status == "ok"
+            else tr(lang, f"检出 {len(findings)} 项系统资源告警", f"{len(findings)} system resource alert(s)")
+        )
+        return (
+            {
+                "id": "mac_vitals_and_orphans",
+                "title": tr(lang, "系统散热与孤儿进程", "System Vitals & Orphans"),
+                "status": dim_status,
+                "summary": summary,
+                "details": details,
+            },
+            findings,
+            mac_vitals,
+        )
+
+    def _run_cn(sub: str) -> tuple[int, dict[str, Any] | None]:
+        rc, out, _ = _run_cmd([paths.cleannest_bin, sub, "--json"], timeout=10)
+        if rc != 0 or not out.strip():
+            return rc, None
+        try:
+            return rc, json.loads(out)
+        except ValueError:
+            return 1, None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_st = pool.submit(_run_cn, "status")
+        f_or = pool.submit(_run_cn, "orphans")
+        _, st_data = f_st.result()
+        _, or_data = f_or.result()
+
+    history_30m: list[dict[str, Any]] = []
+    memory_buckets: list[dict[str, Any]] = []
+
+    if st_data:
+        mac_vitals["available"] = True
+        sys_i = st_data.get("system") or {}
+        apfs = st_data.get("apfs") or {}
+        buckets = (st_data.get("memory_sandbox") or {}).get("buckets") or []
+        bmap = {b.get("kind"): round(float(b.get("bytes", 0)) / 1e9, 1) for b in buckets if isinstance(b, dict)}
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            b_bytes = float(b.get("bytes") or 0)
+            if b_bytes <= 0:
+                continue
+            kind = str(b.get("kind") or "")
+            raw_lbl = str(b.get("display_name") or kind)
+            b_pair = BUCKET_LABELS.get(kind)
+            lbl = tr(lang, b_pair[0], b_pair[1]) if b_pair else raw_lbl
+            memory_buckets.append(
+                {
+                    "kind": kind,
+                    "label": lbl,
+                    "gb": round(b_bytes / 1e9, 1),
+                    "share": round(float(b.get("share_of_total") or 0), 4),
+                }
+            )
+        if sys_i.get("temperature_celsius") is not None:
+            mac_vitals["tempNowC"] = round(float(sys_i["temperature_celsius"]), 1)
+        mac_vitals["thermalState"] = str(sys_i.get("thermal_state") or "unknown")
+        if sys_i.get("fan_rpm") is not None:
+            mac_vitals["fanRpm"] = int(round(float(sys_i["fan_rpm"])))
+        if sys_i.get("cpu_usage_percent") is not None:
+            mac_vitals["cpuPercent"] = round(float(sys_i["cpu_usage_percent"]), 1)
+        mac_vitals["memoryPressure"] = str(sys_i.get("memory_pressure") or "unknown")
+        mac_vitals["localModelGb"] = bmap.get("localModelRuntime")
+        mac_vitals["freeReclaimableGb"] = bmap.get("freeAndReclaimable")
+        if apfs.get("available_bytes") is not None:
+            mac_vitals["diskFreeGb"] = round(float(apfs["available_bytes"]) / 1e9, 1)
+        if apfs.get("total_bytes"):
+            total_b = float(apfs["total_bytes"])
+            mac_vitals["diskTotalGb"] = round(total_b / 1e9, 1)
+            if apfs.get("used_bytes") is not None and total_b > 0:
+                mac_vitals["diskUsedPercent"] = round(float(apfs["used_bytes"]) * 100.0 / total_b, 1)
+
+    m_conn = _open_sqlite_ro(paths.cleannest_metrics_db)
+    if m_conn is not None:
+        try:
+            now_epoch = time.time()
+            cutoff = now_epoch - 300.0
+            temps = [
+                float(r[0])
+                for r in m_conn.execute(
+                    "SELECT temperature_celsius FROM metric_samples WHERE sampled_at >= ? AND temperature_celsius IS NOT NULL",
+                    (cutoff,),
+                ).fetchall()
+            ]
+            if temps:
+                mac_vitals["temp5mAvgC"] = round(sum(temps) / len(temps), 1)
+                mac_vitals["temp5mMinC"] = round(min(temps), 1)
+                mac_vitals["temp5mMaxC"] = round(max(temps), 1)
+
+            rows_30m = m_conn.execute(
+                "SELECT sampled_at, temperature_celsius, cpu_usage FROM metric_samples "
+                "WHERE sampled_at >= ? AND temperature_celsius IS NOT NULL ORDER BY sampled_at ASC",
+                (now_epoch - 1800.0,),
+            ).fetchall()
+            if rows_30m:
+                if len(rows_30m) > 36:
+                    step = len(rows_30m) / 36.0
+                    sampled_rows = [rows_30m[int(i * step)] for i in range(35)]
+                    sampled_rows.append(rows_30m[-1])
+                else:
+                    sampled_rows = list(rows_30m)
+                history_30m = [
+                    {
+                        "ts": int(r[0]),
+                        "tempC": round(float(r[1]), 1),
+                        "cpuPct": round(float(r[2]), 1) if r[2] is not None else None,
+                    }
+                    for r in sampled_rows
+                ]
+        except sqlite3.Error:
+            pass
+        finally:
+            m_conn.close()
+
+    mac_vitals["history30m"] = history_30m
+    mac_vitals["memoryBuckets"] = memory_buckets
+
+    if or_data:
+        mac_vitals["orphanMcpCount"] = int(or_data.get("orphan_count") or 0)
+
+    t_now = mac_vitals["tempNowC"]
+    t_avg = mac_vitals["temp5mAvgC"]
+    thermal = mac_vitals["thermalState"]
+    mem_p = mac_vitals["memoryPressure"]
+    orphans = mac_vitals["orphanMcpCount"]
+
+    if thermal not in ("nominal", "unknown") or (t_avg is not None and t_avg >= 75.0):
+        findings.append(
+            {
+                "id": "mac-thermal-sustained",
+                "dimension": "mac_vitals_and_orphans",
+                "severity": "warning",
+                "title": tr(
+                    lang,
+                    f"Mac 持续偏热（5 分钟均温 {t_avg}°C / {thermal}）",
+                    f"Sustained high Mac temperature (5m avg {t_avg}°C / {thermal})",
+                ),
+                "evidence": f"TempNow={t_now}°C, Temp5mAvg={t_avg}°C, Fan={mac_vitals['fanRpm']} RPM",
+                "fixable": False,
+                "fixAction": None,
+                "fixLabel": None,
+            }
+        )
+    if mem_p not in ("normal", "nominal", "unknown"):
+        findings.append(
+            {
+                "id": "mac-memory-pressure",
+                "dimension": "mac_vitals_and_orphans",
+                "severity": "warning",
+                "title": tr(lang, f"Mac 内存压力偏高 ({mem_p})", f"Elevated Mac memory pressure ({mem_p})"),
+                "evidence": tr(
+                    lang,
+                    f"本地模型占 {mac_vitals['localModelGb']} GB, 可回收 {mac_vitals['freeReclaimableGb']} GB",
+                    f"Local models {mac_vitals['localModelGb']} GB, reclaimable {mac_vitals['freeReclaimableGb']} GB",
+                ),
+                "fixable": False,
+                "fixAction": None,
+                "fixLabel": None,
+            }
+        )
+    if isinstance(orphans, int) and orphans > 0:
+        findings.append(
+            {
+                "id": "mac-orphan-mcp",
+                "dimension": "mac_vitals_and_orphans",
+                "severity": "warning",
+                "title": tr(
+                    lang,
+                    f"发现 {orphans} 个孤儿 Agent/MCP 进程",
+                    f"{orphans} orphan Agent/MCP process(es) detected",
+                ),
+                "evidence": tr(
+                    lang,
+                    "可通过 cleannest orphans --json 查看详情并按证据链安全清理。",
+                    "Run `cleannest orphans --json` to inspect PIDs and parent worktrees.",
+                ),
+                "fixable": False,
+                "fixAction": None,
+                "fixLabel": None,
+            }
+        )
+
+    pulse_note = ""
+    if t_now is not None and t_now >= 75.0 and (t_avg is None or t_avg < 75.0):
+        pulse_note = tr(lang, "（推理/编译瞬时脉冲，5m 稳态正常）", " (transient spike, 5m baseline nominal)")
+    details.append(
+        tr(
+            lang,
+            f"温度: Now={t_now}°C · 5mAvg={t_avg}°C{pulse_note} · Thermal={thermal} · Fan={mac_vitals['fanRpm']} RPM",
+            f"Thermal: Now={t_now}°C · 5mAvg={t_avg}°C{pulse_note} · State={thermal} · Fan={mac_vitals['fanRpm']} RPM",
+        )
+    )
+    details.append(
+        tr(
+            lang,
+            f"内存与磁盘: 压力={mem_p} · 模型={mac_vitals['localModelGb']} GB · 可回收={mac_vitals['freeReclaimableGb']} GB · 磁盘余={mac_vitals['diskFreeGb']} GB",
+            f"Memory & Disk: pressure={mem_p} · models={mac_vitals['localModelGb']} GB · free={mac_vitals['freeReclaimableGb']} GB · disk={mac_vitals['diskFreeGb']} GB",
+        )
+    )
+    details.append(
+        tr(
+            lang,
+            f"孤儿进程: {orphans if orphans is not None else 'N/A'}",
+            f"Orphan processes: {orphans if orphans is not None else 'N/A'}",
+        )
+    )
+
+    dim_status = "ok" if not findings else "warning"
+    summary = (
+        tr(
+            lang,
+            f"Now {t_now}°C / 5m 均值 {t_avg}°C{pulse_note} · 孤儿进程 {orphans}",
+            f"Now {t_now}°C / 5m avg {t_avg}°C{pulse_note} · Orphans {orphans}",
+        )
+        if dim_status == "ok"
+        else tr(
+            lang,
+            f"检出 {len(findings)} 项 Mac 散热/内存/孤儿告警",
+            f"{len(findings)} Mac thermal/memory/orphan alert(s)",
+        )
+    )
+    return (
+        {
+            "id": "mac_vitals_and_orphans",
+            "title": tr(lang, "Mac 稳态散热与孤儿进程", "Mac Thermal & Orphans"),
+            "status": dim_status,
+            "summary": summary,
+            "details": details,
+        },
+        findings,
+        mac_vitals,
+    )
+
+
+def run_audit(
+    paths: DoctorPaths, lang: str = "zh", watch_agents: list[str] | None = None
+) -> dict[str, Any]:
+    """Execute read-only 7-dimension Orca ecosystem health check."""
+    now_ms = int(time.time() * 1000)
+    now_text = datetime.datetime.now(tz=local_tz()).strftime("%Y-%m-%d %H:%M:%S")
+
+    active_wt_count = 0
+    ok_wt, wt_res, _ = _run_orca_json(paths, ["worktree", "ps", "--since", "2h", "--json"], timeout=8)
+    if ok_wt and isinstance(wt_res, dict):
+        for w in wt_res.get("worktrees") or []:
+            if not isinstance(w, dict):
+                continue
+            live_terms = w.get("liveTerminalCount")
+            if w.get("status") == "working" or (isinstance(live_terms, int) and live_terms > 0):
+                active_wt_count += 1
+            else:
+                agents = w.get("agents") or w.get("agentSessions") or []
+                if any(isinstance(ag, dict) and ag.get("status") in ("working", "running", "active") for ag in agents):
+                    active_wt_count += 1
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+        f_rt = pool.submit(_check_runtime_watchdog, paths, lang, watch_agents)
+        f_chat = pool.submit(_check_home_chat_bloat, paths, lang)
+        f_auto = pool.submit(_check_automation_health, paths, lang)
+        f_plug = pool.submit(_check_plugin_health, paths, lang)
+        f_soul = pool.submit(_check_soul_and_groups, paths, lang)
+        f_mcp = pool.submit(_check_mcp_privilege_boundary, paths, lang)
+        f_mac = pool.submit(_check_mac_vitals_and_orphans, paths, lang)
+
+        dim_rt, find_rt, rt_vitals = f_rt.result()
+        dim_chat, find_chat, bot_vitals = f_chat.result()
+        dim_auto, find_auto, auto_telemetry = f_auto.result()
+        dim_plug, find_plug = f_plug.result()
+        dim_soul, find_soul = f_soul.result()
+        dim_mcp, find_mcp = f_mcp.result()
+        dim_mac, find_mac, mac_vitals = f_mac.result()
+
+    bot_chats = bot_vitals.pop("botChats", [])
+    mac_history = mac_vitals.pop("history30m", [])
+    memory_buckets = mac_vitals.pop("memoryBuckets", [])
+
+    dimensions = [dim_rt, dim_chat, dim_auto, dim_plug, dim_soul, dim_mcp, dim_mac]
+    findings = find_rt + find_chat + find_auto + find_plug + find_soul + find_mcp + find_mac
+    findings.sort(key=lambda f: (0 if f.get("severity") == "error" else 1, 0 if f.get("fixable") else 1))
+
+    err_count = sum(1 for f in findings if f.get("severity") == "error")
+    warn_count = sum(1 for f in findings if f.get("severity") == "warning")
+    fixable_count = sum(1 for f in findings if f.get("fixable"))
+    passed_dims = sum(1 for d in dimensions if d.get("status") == "ok")
+
+    overall = "healthy"
+    if err_count > 0 or any(d.get("status") == "error" for d in dimensions):
+        overall = "error"
+    elif warn_count > 0 or any(d.get("status") == "warning" for d in dimensions):
+        overall = "warning"
+
+    return {
+        "schemaVersion": 1,
+        "language": "en" if lang == "en" else "zh",
+        "generatedAt": now_ms,
+        "generatedAtText": now_text,
+        "status": overall,
+        "summary": {
+            "passedDimensions": passed_dims,
+            "totalDimensions": len(dimensions),
+            "errorCount": err_count,
+            "warningCount": warn_count,
+            "fixableCount": fixable_count,
+        },
+        "vitals": {
+            "runtime": rt_vitals,
+            "workers": {
+                "botCount": bot_vitals["botCount"],
+                "activeWorktreeCount": active_wt_count,
+                "doctorBotExists": bot_vitals["doctorBotExists"],
+                "doctorBotName": bot_vitals["doctorBotName"],
+                "fallbackBotName": bot_vitals["fallbackBotName"],
+            },
+            "mac": mac_vitals,
+        },
+        "telemetry": {
+            "macHistory": mac_history,
+            "memoryBuckets": memory_buckets,
+            "botChats": bot_chats,
+            "automations": auto_telemetry,
+        },
+        "findings": findings,
+        "dimensions": dimensions,
+    }
+
+
+def _resolve_session_id(paths: DoctorPaths, bot_name: str | None, session_id: str | None) -> tuple[str | None, str]:
+    if session_id:
+        return session_id.strip(), ""
+    if not bot_name:
+        return None, "Must provide --bot or --session"
+    profile_db = paths.orca_support_dir / "profiles" / "local-default" / "profile-state.db"
+    p_conn = _open_sqlite_ro(profile_db)
+    if p_conn is None:
+        return None, f"Unable to open {profile_db} read-only"
+    try:
+        target = bot_name.strip().lower()
+        for b in _load_profile_bots(p_conn):
+            if str(b.get("name") or "").lower() == target or str(b.get("folder") or "").lower() == target:
+                return str(b.get("chatSessionId") or ""), ""
+        return None, f"Bot not found: {bot_name}"
+    finally:
+        p_conn.close()
+
+
+def run_inspect_chat(
+    paths: DoctorPaths,
+    bot_name: str | None,
+    session_id: str | None,
+    limit: int = 15,
+    decompress_tools: int = 3,
+) -> dict[str, Any]:
+    """Read-only deep inspection of a bot Home Chat or explicit session ID."""
+    sid, err = _resolve_session_id(paths, bot_name, session_id)
+    if not sid:
+        return {"ok": False, "error": err}
+    session_db = paths.orca_support_dir / "agent-session-domain.db"
+    conn = _open_sqlite_ro(session_db)
+    if conn is None:
+        return {"ok": False, "error": f"Unable to open {session_db} read-only"}
+    try:
+        rec_row = conn.execute("SELECT record_json FROM agent_session_records WHERE session_id=?", (sid,)).fetchone()
+        record_meta: dict[str, Any] = {}
+        if rec_row:
+            raw_rec = json.loads(rec_row[0])
+            record_meta = {
+                "conversationName": raw_rec.get("conversationName"),
+                "createdAt": raw_rec.get("createdAt"),
+                "updatedAt": raw_rec.get("updatedAt"),
+                "lastTurn": raw_rec.get("lastTurn"),
+            }
+            if isinstance(record_meta.get("lastTurn"), dict):
+                lt = dict(record_meta["lastTurn"])
+                for fk in ("prompt", "reply"):
+                    if isinstance(lt.get(fk), str):
+                        lt[fk] = redact_text(lt[fk])[:240]
+                record_meta["lastTurn"] = lt
+
+        breakdown = [
+            {"kind": r[0], "role": r[1], "count": int(r[2]), "bytes": int(r[3] or 0)}
+            for r in conn.execute(
+                "SELECT kind, message_role, count(*), sum(length(payload_json)) "
+                "FROM journal_items WHERE session_id=? GROUP BY kind, message_role",
+                (sid,),
+            ).fetchall()
+        ]
+        total_items = sum(x["count"] for x in breakdown)
+        total_bytes = sum(x["bytes"] for x in breakdown)
+
+        recent_rows = conn.execute(
+            "SELECT ordinal, kind, message_role, length(payload_json), payload_json, output_blob "
+            "FROM journal_items WHERE session_id=? ORDER BY ordinal DESC LIMIT ?",
+            (sid, max(1, limit)),
+        ).fetchall()
+
+        recent_items: list[dict[str, Any]] = []
+        decompressed_left = max(0, decompress_tools)
+        for ord_, kind, role, sz, pjson, blob in recent_rows:
+            preview = ""
+            if pjson:
+                try:
+                    pj = json.loads(pjson)
+                    body = pj.get("body") or {}
+                    if kind == "tool-call":
+                        preview = f"tool={body.get('name')} state={body.get('state')}"
+                    elif isinstance(body.get("text"), str):
+                        preview = redact_text(body["text"])[:200]
+                    elif isinstance(body.get("blocks"), list) and body["blocks"]:
+                        preview = redact_text(str(body["blocks"][0].get("text") or ""))[:200]
+                    else:
+                        preview = redact_text(str(body))[:160]
+                except ValueError:
+                    preview = redact_text(pjson)[:160]
+            blob_text: str | None = None
+            if blob and kind == "tool-call" and decompressed_left > 0:
+                blob_text = decompress_output_blob(blob, max_chars=500)
+                decompressed_left -= 1
+            entry: dict[str, Any] = {
+                "ordinal": int(ord_),
+                "kind": kind,
+                "role": role,
+                "bytes": int(sz or 0),
+                "preview": preview,
+            }
+            if blob_text is not None:
+                entry["decompressedOutput"] = blob_text
+            recent_items.append(entry)
+
+        return {
+            "ok": True,
+            "sessionId": sid,
+            "record": record_meta,
+            "totalItems": total_items,
+            "totalBytes": total_bytes,
+            "breakdown": breakdown,
+            "recentItems": list(reversed(recent_items)),
+        }
+    finally:
+        conn.close()
+
+
+def _format_on_spec(item: dict[str, Any]) -> str:
+    src = str(item.get("source") or "")
+    evt = str(item.get("event") or "")
+    parts = [f"{src}.{evt}"]
+    names = item.get("names") or {}
+    in_list = item.get("in") or []
+    if in_list:
+        places = [str(names.get(x) or x) for x in in_list]
+        parts.append("in=" + ",".join(places))
+    if item.get("subject"):
+        parts.append(f"subject={item['subject']}")
+    if item.get("from"):
+        from_vals = [str(names.get(x) or x) for x in item["from"]]
+        parts.append("from=" + ",".join(from_vals))
+    if item.get("contains"):
+        c_val = str(item["contains"]).replace('"', "'")
+        parts.append(f'contains="{c_val}"')
+    return " ".join(parts)
+
+
+def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]:
+    """Execute strict allowlisted self-healing fixes only."""
+    if ":" not in action:
+        return {
+            "ok": False,
+            "action": action,
+            "message": tr(lang, f"非法修复动作格式: {action}", f"Invalid fix action format: {action}"),
+        }
+    kind, target = action.split(":", 1)
+    kind, target = kind.strip(), target.strip()
+    if not target:
+        return {"ok": False, "action": action, "message": tr(lang, "修复目标不能为空", "Fix target cannot be empty")}
+
+    if kind == "dedupe_automation_triggers":
+        ok_a, a_res, err = _run_orca_json(paths, ["automations", "show", "--id", target, "--json"], timeout=8)
+        if not ok_a or not isinstance(a_res, dict):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"读取自动化失败: {err}", f"Failed to read automation: {err}"),
+            }
+        auto = a_res.get("automation") or {}
+        on_list = auto.get("on") or []
+        grouped: dict[tuple[str, str, tuple[str, ...]], list[dict[str, Any]]] = {}
+        order_keys: list[tuple[str, str, tuple[str, ...]]] = []
+        for item in on_list:
+            if not isinstance(item, dict):
+                continue
+            k = (
+                str(item.get("source") or ""),
+                str(item.get("event") or ""),
+                tuple(sorted(str(x) for x in (item.get("in") or []))),
+            )
+            if k not in grouped:
+                grouped[k] = []
+                order_keys.append(k)
+            grouped[k].append(item)
+        kept = []
+        for k in order_keys:
+            cands = grouped[k]
+            preferred = [c for c in cands if not c.get("fromOwner") and not c.get("from")]
+            kept.append(preferred[0] if preferred else cands[0])
+        if len(kept) == len(on_list):
+            return {
+                "ok": True,
+                "action": action,
+                "message": tr(lang, "未发现需要去重的重复触发器", "No duplicate triggers found"),
+            }
+        cmd = [paths.orca_bin, "automations", "edit", target]
+        for item in kept:
+            cmd.extend(["--on", _format_on_spec(item)])
+        cmd.append("--json")
+        rc, _, ed_err = _run_cmd(cmd, timeout=12)
+        if rc != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"去重执行失败: {redact_text(ed_err)}", f"Deduplication failed: {redact_text(ed_err)}"),
+            }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(
+                lang,
+                f"已去重触发器 ({len(on_list)} -> {len(kept)})",
+                f"Deduplicated triggers ({len(on_list)} -> {len(kept)})",
+            ),
+        }
+
+    if kind == "add_once_deadline":
+        ok_a, a_res, err = _run_orca_json(paths, ["automations", "show", "--id", target, "--json"], timeout=8)
+        if not ok_a or not isinstance(a_res, dict):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"读取自动化失败: {err}", f"Failed to read automation: {err}"),
+            }
+        auto = a_res.get("automation") or {}
+        cmd = [paths.orca_bin, "automations", "edit", target]
+        for item in auto.get("on") or []:
+            if isinstance(item, dict):
+                cmd.extend(["--on", _format_on_spec(item)])
+        deadline_dt = datetime.datetime.now(tz=local_tz()) + datetime.timedelta(days=7)
+        deadline = deadline_dt.isoformat(timespec="seconds")
+        cmd.extend(["--once", "--by", deadline, "--json"])
+        rc, _, ed_err = _run_cmd(cmd, timeout=12)
+        if rc != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(
+                    lang, f"补齐截止期限失败: {redact_text(ed_err)}", f"Failed to set deadline: {redact_text(ed_err)}"
+                ),
+            }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(lang, f"已补齐 7 天截止时间 ({deadline})", f"Added 7-day deadline ({deadline})"),
+        }
+
+    if kind == "stagger_pi_schedule":
+        ok_l, l_res, err = _run_orca_json(paths, ["automations", "list", "--json"], timeout=8)
+        if not ok_l or not isinstance(l_res, dict):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"读取自动化失败: {err}", f"Failed to list automations: {err}"),
+            }
+        autos = l_res.get("automations") or []
+        target_auto = None
+        used_mins: set[int] = set()
+        for a in autos:
+            if not isinstance(a, dict) or not a.get("enabled"):
+                continue
+            if a.get("id") == target:
+                target_auto = a
+                continue
+            if a.get("agentId") == "pi" and isinstance(a.get("rrule"), str):
+                ms = _parse_cron_minutes(a["rrule"])
+                if ms:
+                    used_mins |= ms
+        if not target_auto or not isinstance(target_auto.get("rrule"), str):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, "未找到目标 pi 定时任务", "Target pi cron automation not found"),
+            }
+        parts = target_auto["rrule"].strip().split()
+        if len(parts) != 5:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(
+                    lang,
+                    f"暂不支持自动错峰非 5 段 cron: {target_auto['rrule']}",
+                    f"Unsupported non-5-field cron: {target_auto['rrule']}",
+                ),
+            }
+        cur_ms = _parse_cron_minutes(target_auto["rrule"]) or {0}
+        new_min_field: str | None = None
+        if len(cur_ms) == 2 and sorted(cur_ms)[1] - sorted(cur_ms)[0] == 30:
+            for m in range(5, 30, 5):
+                if m not in used_mins and (m + 30) not in used_mins:
+                    new_min_field = f"{m},{m + 30}"
+                    break
+        else:
+            for m in range(5, 60, 5):
+                if m not in used_mins:
+                    new_min_field = str(m)
+                    break
+        if new_min_field is None:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, "无空闲 5 分钟错峰槽位", "No free 5-minute stagger slot available"),
+            }
+        new_cron = " ".join([new_min_field, *parts[1:]])
+        rc, _, ed_err = _run_cmd([paths.orca_bin, "automations", "edit", target, "--trigger", new_cron, "--json"], timeout=12)
+        if rc != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"错峰更新失败: {redact_text(ed_err)}", f"Stagger update failed: {redact_text(ed_err)}"),
+            }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(lang, f"已将触发时间错峰为 {new_cron}", f"Staggered schedule to {new_cron}"),
+        }
+
+    if kind == "disable_faulty_plugin":
+        if target in PROTECTED_PLUGINS:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"保护策略禁止停用核心插件 {target}", f"Protected plugin cannot be disabled: {target}"),
+            }
+        rc, _, err = _run_cmd([paths.orca_bin, "plugin", "disable", target], timeout=10)
+        if rc != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"停用插件失败: {redact_text(err)}", f"Failed to disable plugin: {redact_text(err)}"),
+            }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(lang, f"已停用故障插件 {target}", f"Disabled faulty plugin {target}"),
+        }
+
+    if kind == "append_soul_no_reply_rule":
+        if not VALID_BOT_FOLDER_RE.match(target) or target in (".", ".."):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法 Bot 目录名: {target}", f"Invalid bot folder name: {target}"),
+            }
+        bots_root = paths.orca_bots_dir.resolve()
+        bot_dir = paths.orca_bots_dir / target
+        if not bot_dir.is_dir() or bot_dir.is_symlink() or bot_dir.resolve().parent != bots_root:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"Bot 目录不可用: {target}", f"Bot folder unavailable: {target}"),
+            }
+        soul_path = bot_dir / "SOUL.md"
+        if not soul_path.is_file() or soul_path.is_symlink() or is_protected_path(soul_path):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"SOUL 文件不可用: {soul_path}", f"SOUL file unavailable: {soul_path}"),
+            }
+        txt = soul_path.read_text(encoding="utf-8")
+        if "NO_REPLY" in txt:
+            return {
+                "ok": True,
+                "action": action,
+                "message": tr(lang, f"{target}/SOUL.md 已包含所需条款", f"{target}/SOUL.md already has NO_REPLY rule"),
+            }
+        rule_line = tr(
+            lang,
+            "- 群聊静默纪律（防思考链泄漏）：在群聊被唤醒但无需发言时，最终回复必须且只能输出精确字符串 NO_REPLY；"
+            "严禁把内部推理或思考过程写入响应正文。",
+            "- Group silence discipline (prevent reasoning leaks): When woken in a group chat without needing to speak, "
+            "output the exact string NO_REPLY only; never include internal reasoning in the message body.",
+        )
+        marker = "\n## Never"
+        if marker in txt:
+            new_txt = txt.replace(marker, f"\n{rule_line}\n{marker}", 1)
+        else:
+            new_txt = txt.rstrip() + "\n" + rule_line + "\n"
+        soul_path.write_text(new_txt, encoding="utf-8")
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(
+                lang,
+                f"已向 {target}/SOUL.md 追加群聊 NO_REPLY 约束",
+                f"Added group NO_REPLY rule to {target}/SOUL.md",
+            ),
+        }
+
+    if kind == "tighten_codex_global_mcp":
+        if target not in HIGH_PRIV_CODEX_MCP:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非高权限白名单 MCP: {target}", f"Not an allowlisted high-priv MCP: {target}"),
+            }
+        cfg = paths.codex_config_path
+        if not cfg.is_file():
+            return {"ok": False, "action": action, "message": tr(lang, f"未找到 {cfg}", f"Not found: {cfg}")}
+        day_tag = datetime.datetime.now(tz=local_tz()).strftime("%Y%m%d")
+        bak = cfg.with_name(f"{cfg.name}.bak.{day_tag}")
+        shutil.copy2(cfg, bak)
+        st = os.stat(cfg)
+        lines = cfg.read_text(encoding="utf-8").splitlines(keepends=True)
+        header_match = f"[mcp_servers.{target}]"
+        out_lines: list[str] = []
+        i = 0
+        found = False
+        while i < len(lines):
+            cur = lines[i]
+            s = cur.strip()
+            if s == header_match or s == f'[mcp_servers."{target}"]':
+                found = True
+                out_lines.append(cur)
+                i += 1
+                sec_body: list[str] = []
+                while i < len(lines) and not (lines[i].strip().startswith("[") and not lines[i].strip().startswith("[[")):
+                    sec_body.append(lines[i])
+                    i += 1
+                replaced = False
+                new_body: list[str] = []
+                for bl in sec_body:
+                    if re.match(r"^\s*enabled\s*=", bl):
+                        new_body.append("enabled = false\n")
+                        replaced = True
+                    else:
+                        new_body.append(bl)
+                if not replaced:
+                    new_body.insert(0, "enabled = false\n")
+                out_lines.extend(new_body)
+            else:
+                out_lines.append(cur)
+                i += 1
+        if not found:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"未在 config.toml 中找到节 {header_match}", f"Section {header_match} not found in config.toml"),
+            }
+        fd, tmp = tempfile.mkstemp(prefix=".config.toml.", dir=str(cfg.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.writelines(out_lines)
+            os.chmod(tmp, stat.S_IMODE(st.st_mode))
+            os.replace(tmp, cfg)
+        except Exception as exc:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            shutil.copy2(bak, cfg)
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"写入失败已回滚: {exc}", f"Write failed, rolled back: {exc}"),
+            }
+
+        codex_bin = shutil.which("codex")
+        if codex_bin and os.environ.get("ORCA_DOCTOR_SKIP_CODEX_VERIFY") != "1":
+            rc_c, _, err_c = _run_cmd([codex_bin, "mcp", "list", "--json"], timeout=10)
+            if rc_c != 0:
+                shutil.copy2(bak, cfg)
+                return {
+                    "ok": False,
+                    "action": action,
+                    "message": tr(
+                        lang,
+                        f"codex 校验失败已从备份回滚: {redact_text(err_c)}",
+                        f"codex verification failed, rolled back: {redact_text(err_c)}",
+                    ),
+                }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(
+                lang,
+                f"已将全局 MCP [{target}] 设为 enabled = false（已备份）",
+                f"Disabled global MCP [{target}] (backup saved)",
+            ),
+        }
+
+    if kind == "cancel_stuck_automation_run":
+        if ":" not in target:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, "缺少自动化 ID 或 Run ID", "Missing automation ID or run ID"),
+            }
+        aid, rid = target.split(":", 1)
+        if not (re.match(r"^[A-Za-z0-9_-]{8,80}$", aid) and re.match(r"^[A-Za-z0-9_-]{8,80}$", rid)):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, "非法的自动化或 Run ID 格式", "Invalid automation or run ID format"),
+            }
+        rc, _, err = _run_cmd([paths.orca_bin, "automations", "cancel-run", aid, "--run", rid, "--json"], timeout=10)
+        if rc != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"清理僵尸运行失败: {redact_text(err)}", f"Cancel stuck run failed: {redact_text(err)}"),
+            }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(lang, f"已清理僵尸运行 {rid[:8]}", f"Cancelled stuck run {rid[:8]}"),
+        }
+
+    if kind == "stop_external_worker":
+        if ":" not in target:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, "缺少 Dispatch ID 或 Terminal Handle", "Missing Dispatch ID or Terminal Handle"),
+            }
+        did, handle = target.split(":", 1)
+        if not (did.startswith("ctx_") and re.match(r"^ctx_[A-Za-z0-9_-]{4,64}$", did)):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法 Dispatch ID: {did}", f"Invalid Dispatch ID: {did}"),
+            }
+        if not (handle.startswith("term_") and re.match(r"^term_[A-Za-z0-9_-]{4,80}$", handle)):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法 Terminal Handle: {handle}", f"Invalid Terminal Handle: {handle}"),
+            }
+        rc_ws, _, err_ws = _run_cmd(
+            [paths.orca_bin, "orchestration", "worker-stop", "--environment", "local", "--dispatch", did, "--json"],
+            timeout=10,
+        )
+        rc_tc, _, err_tc = _run_cmd(
+            [paths.orca_bin, "terminal", "close", "--environment", "local", "--terminal", handle, "--tab", "--json"],
+            timeout=10,
+        )
+        if rc_tc != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(
+                    lang,
+                    f"关闭外部终端 {handle} 失败 (worker-stop rc={rc_ws}): {redact_text(err_tc or err_ws)}",
+                    f"Failed to close external terminal {handle} (worker-stop rc={rc_ws}): {redact_text(err_tc or err_ws)}",
+                ),
+            }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(
+                lang,
+                f"已双步强关借壳 Worker {did} 与终端 {handle}",
+                f"Stopped external worker {did} and closed terminal {handle}",
+            ),
+        }
+
+    return {
+        "ok": False,
+        "action": action,
+        "message": tr(lang, f"未在白名单内的修复动作: {kind}", f"Fix action not in allowlist: {kind}"),
+    }
+
+
+def _print_human_audit(res: dict[str, Any]) -> None:
+    s = res["summary"]
+    v = res["vitals"]
+    mac = v["mac"]
+    rt = v["runtime"]
+    print(
+        f"[Orca Doctor @ {res['generatedAtText']}] status={res['status']} "
+        f"passed={s['passedDimensions']}/{s['totalDimensions']} err={s['errorCount']} "
+        f"warn={s['warningCount']} fixable={s['fixableCount']}"
+    )
+    print(
+        f"Vitals: app={rt['appRunning']} runtime={rt['runtimeReachable']} graph={rt['graphReady']} "
+        f"activeWT={v['workers']['activeWorktreeCount']} bots={v['workers']['botCount']} "
+        f"TempNow={mac['tempNowC']}C Temp5mAvg={mac['temp5mAvgC']}C orphans={mac['orphanMcpCount']}"
+    )
+    for d in res["dimensions"]:
+        print(f"  - [{d['status'].upper():7s}] {d['title']}: {d['summary']}")
+    if res["findings"]:
+        print("Findings:")
+        for f in res["findings"]:
+            fix_hint = f" [fix={f['fixAction']}]" if f.get("fixable") else ""
+            print(f"  * ({f['severity'].upper()}) {f['title']}{fix_hint} :: {f['evidence']}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Orca Doctor: ecosystem auditor, inspector, and allowlisted fixer.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_audit = sub.add_parser("audit", help="Run read-only 7-dimension Orca ecosystem health check.")
+    p_audit.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_audit.add_argument("--lang", choices=["zh", "en"], default="zh", help="Output language (zh or en).")
+    p_audit.add_argument("--watch-agents", default="", help="Comma-separated custom LaunchAgent labels to watch.")
+
+    p_ins = sub.add_parser("inspect-chat", help="Read-only deep inspection of a bot Home Chat or session.")
+    grp = p_ins.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--bot", help="Bot name or folder")
+    grp.add_argument("--session", help="Explicit Orca session UUID")
+    p_ins.add_argument("--limit", type=int, default=15)
+    p_ins.add_argument("--decompress-tools", type=int, default=3)
+    p_ins.add_argument("--json", action="store_true")
+
+    p_fix = sub.add_parser("fix", help="Apply an allowlisted safe self-healing fix.")
+    p_fix.add_argument("--action", required=True, help="Allowlisted <kind>:<target> action.")
+    p_fix.add_argument("--lang", choices=["zh", "en"], default="zh", help="Output language (zh or en).")
+    p_fix.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    paths = get_paths()
+
+    if args.cmd == "audit":
+        watch_list = [x.strip() for x in str(args.watch_agents or "").split(",") if x.strip()]
+        res = run_audit(paths, lang=args.lang, watch_agents=watch_list)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            _print_human_audit(res)
+        return 0 if res["status"] == "healthy" else (2 if res["status"] == "error" else 1)
+
+    if args.cmd == "inspect-chat":
+        res = run_inspect_chat(paths, args.bot, args.session, limit=args.limit, decompress_tools=args.decompress_tools)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "fix":
+        res = run_fix(paths, args.action, lang=args.lang)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

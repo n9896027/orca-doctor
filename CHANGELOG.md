@@ -1,0 +1,12 @@
+# Changelog
+
+## [1.0.0] - 2026-12-08
+
+### Added
+- **Bilingual Support (`en` / `zh`)**: Live `EN / 中` toggle pill in the panel header, automatic Orca/browser locale detection on first launch, persistent `language` setting (`auto` / `en` / `zh`), and matching `--lang` output across Python CLI, status bar, notifications, and diagnostic handoffs.
+- **Orca Community Marketplace Readiness**: Manifest v2 metadata (`orca-plugin.json`), MIT `LICENSE`, `SECURITY.md`, GitHub Actions CI, `1600x1000` cover artwork, and bilingual panel screenshots.
+- **CleanNest Ecosystem Integration**:
+  - When [CleanNest](https://github.com/n9896027/CleanNest) is installed, displays a 30m thermal curve, unified memory spectrum, fan RPM, and orphan MCP audit with a quick launch link.
+  - When CleanNest is not installed, gracefully falls back to native POSIX baseline metrics (load, reclaimable RAM, free disk) and displays a compact companion install card (`brew install --cask n9896027/tap/cleannest`).
+- **Zero-Hardcoding Environment Discovery**: Auto-discovers Orca launchd agents alongside optional `watchedLaunchAgents` configuration, dynamically discovers group-member `SOUL.md` files via SQLite mapping, and automatically selects an available fallback coordinator bot when `consultBot` is left empty.
+- **Expanded Verification**: Added Python tests for English POSIX fallback and `NO_REPLY` path-traversal rejection plus TypeScript worker tests for live language switching and dynamic bot fallback.

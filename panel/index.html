@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orca Doctor</title>
+    <link rel="stylesheet" href="./doctor.css" />
+  </head>
+  <body>
+    <div class="sheet">
+      <div class="topbar-wrap">
+        <header class="topbar">
+          <div class="title-group">
+            <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
+            <h1>Orca Doctor</h1>
+            <span class="badge" id="statusBadge" data-state="neutral">--</span>
+          </div>
+          <div class="top-actions">
+            <span class="stamp" id="scanStamp">--:--:--</span>
+            <button type="button" class="btn btn-lang" id="langBtn" title="Switch Language / 切换语言">中</button>
+            <button type="button" class="btn btn-primary" id="rescanBtn">Scan</button>
+          </div>
+        </header>
+        <nav class="matrix-strip" id="matrixStrip" aria-label="7-Dimension Health Matrix"></nav>
+      </div>
+
+      <div class="banner" id="feedbackBanner" role="status" hidden></div>
+
+      <main class="content">
+        <section class="section" id="findingsSection" aria-labelledby="findingsTitle">
+          <div class="section-head">
+            <h2 id="findingsTitle">Action Queue</h2>
+            <span class="count-meta" id="findingsMeta">--</span>
+          </div>
+          <div id="findingsBody" class="findings-list">
+            <p class="empty-note" id="loadingFindingsNote">Collecting 7-dimension runtime baseline…</p>
+          </div>
+        </section>
+
+        <section class="telemetry-deck" aria-label="Live Runtime Telemetry">
+          <article class="tele-card" id="thermalCard">
+            <header class="tele-head">
+              <div class="tele-title-row">
+                <h2 id="thermalTitle">Thermal &amp; CPU Waveform</h2>
+                <span class="tele-legend">
+                  <span class="leg-item"><i class="leg-line is-temp"></i><span id="legTempLbl">Temp °C</span></span>
+                  <span class="leg-item"><i class="leg-dash is-cpu"></i><span id="legCpuLbl">CPU %</span></span>
+                </span>
+              </div>
+              <div class="tele-kpis">
+                <div class="kpi-main" id="thermalHeadline">--°C</div>
+                <div class="kpi-sub" id="cpuHeadline">CPU --%</div>
+              </div>
+            </header>
+            <div class="chart-wrap" id="thermalChartWrap">
+              <p class="empty-inline">Waiting for samples…</p>
+            </div>
+          </article>
+
+          <article class="tele-card" id="memoryCard">
+            <header class="tele-head">
+              <div class="tele-title-row">
+                <h2 id="memoryTitle">Unified Memory &amp; Guards</h2>
+                <div class="mem-head-right">
+                  <span class="count-meta" id="memPressureMeta">--</span>
+                  <button type="button" class="cn-pill" id="cnBadgeBtn" hidden title="Powered by CleanNest">⚡ CleanNest ↗</button>
+                </div>
+              </div>
+            </header>
+            <div class="mem-wrap" id="memoryBarWrap">
+              <p class="empty-inline">Waiting for memory telemetry…</p>
+            </div>
+            <div class="cn-promo" id="cnPromoBox" hidden></div>
+            <div class="guards-bar" id="runtimeGuardsBar"></div>
+          </article>
+
+          <article class="tele-card" id="botChatsCard">
+            <header class="tele-head">
+              <div class="tele-title-row">
+                <h2 id="botChatsTitle">Bot Context Gauges</h2>
+                <span class="count-meta" id="botChatsMeta">--</span>
+              </div>
+            </header>
+            <div class="bot-bars" id="botChatsList">
+              <p class="empty-inline">Waiting for bot sessions…</p>
+            </div>
+            <div class="tele-foot" id="botChatsFoot" hidden>
+              <button type="button" class="btn-link" id="toggleAllBotsBtn">Show all</button>
+            </div>
+          </article>
+
+          <article class="tele-card" id="autoRulerCard">
+            <header class="tele-head">
+              <div class="tele-title-row">
+                <h2 id="autoRulerTitle">60m Cron Distribution</h2>
+                <span class="count-meta" id="autoMeta">--</span>
+              </div>
+            </header>
+            <div class="ruler-wrap" id="autoRulerWrap">
+              <p class="empty-inline">Waiting for schedules…</p>
+            </div>
+          </article>
+        </section>
+
+        <section class="section consult-panel" aria-labelledby="consultTitle">
+          <div class="section-head">
+            <h2 id="consultTitle">Diagnosis &amp; External Rescue</h2>
+            <span class="bot-route-pill" id="botStateMeta">On-demand</span>
+          </div>
+          <form class="consult-form" id="consultForm">
+            <label class="sr-only" for="symptomInput" id="symptomLabel">Describe an unknown symptom</label>
+            <input
+              id="symptomInput"
+              type="text"
+              maxlength="240"
+              placeholder="Describe issue (e.g., stuck bot, stalled session)…"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn btn-primary" id="consultBtn">Diagnose</button>
+          </form>
+          <div class="helper-actions">
+            <button type="button" class="btn btn-secondary" id="proposeBotBtn">
+              Create Dedicated orca-doctor Bot
+            </button>
+            <button type="button" class="btn btn-ghost" id="copyCliBtn">
+              Copy External Rescue CLI
+            </button>
+          </div>
+        </section>
+
+        <section class="section" id="dimsSection" aria-labelledby="dimsTitle">
+          <div class="section-head">
+            <h2 id="dimsTitle">7-Dimension Clinical Report</h2>
+            <span class="count-meta" id="dimsMeta">- / 7</span>
+          </div>
+          <div id="dimsList" class="dims-list"></div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="./doctor.js"></script>
+  </body>
+</html>
