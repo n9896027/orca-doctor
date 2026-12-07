@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1] - 2026-12-08
+
+### Changed
+- Renamed marketplace display name from `Orca Doctor` to **Doctor for Orca** (`id: "doctor"`) to comply with Orca Community Plugins reserved-name rules (`name` cannot start with `Orca`).
+- Streamlined sidebar panel header and command titles (`Doctor`, `Doctor: Open Clinical Panel`, `Doctor: Run Ecosystem Health Scan`) and regenerated `1600x1000` cover artwork & bilingual screenshots.
+- Added automated reserved-name checks to GitHub Actions CI.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

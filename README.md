@@ -1,21 +1,21 @@
-# Orca Doctor
+# Doctor for Orca
 
 **Zero-token 7-dimension clinical health diagnostics, allowlisted 1-click self-healing, and live telemetry for [Orca](https://www.onorca.dev).**  
 **Orca 零 Token 常驻 7 维生态体检、白名单一键自愈与实时健康遥测面板。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.0.0-60a5fa.svg)](orca-plugin.json)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.0.1-60a5fa.svg)](orca-plugin.json)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ---
 
 ## English Overview
 
-### Why Orca Doctor?
+### Why Doctor for Orca?
 
 When local AI workspaces, cron automations, and background MCP servers run around the clock, failures often happen silently—home chats bloat past context limits, `dispatched` automation runs stall, stale `external` worker terminals stay locked, or duplicate event triggers fire twice. Asking an LLM to inspect all SQLite databases on every check wastes tokens and fails completely when the runtime itself hangs.
 
-**Orca Doctor** monitors all 7 ecosystem dimensions locally in Python with **zero LLM tokens**, renders a compact dark clinical telemetry sidebar inside Orca, and fixes common faults atomically with one click.
+**Doctor for Orca** monitors all 7 ecosystem dimensions locally in Python with **zero LLM tokens**, renders a compact dark clinical telemetry sidebar inside Orca, and fixes common faults atomically with one click.
 
 ### 7 Diagnostic Dimensions & Allowlisted Self-Healing
 
@@ -33,7 +33,7 @@ When local AI workspaces, cron automations, and background MCP servers run aroun
 
 ### CleanNest Companion Integration (Optional, Highly Recommended)
 
-Orca Doctor automatically detects **[CleanNest](https://github.com/n9896027/CleanNest)** ([cleannest.si](https://cleannest.si/)) on your Mac:
+Doctor for Orca automatically detects **[CleanNest](https://github.com/n9896027/CleanNest)** ([cleannest.si](https://cleannest.si/)) on your Mac:
 
 - **With CleanNest installed**: Unlocks a 30-minute thermal temperature spline, unified memory breakdown bar (Active / Wired / Local Model / Free Reclaimable), fan RPM, thermal state badge, and orphan MCP process counting right in your Orca sidebar.
 - **Without CleanNest**: Gracefully falls back to native POSIX/macOS baseline metrics (`os.getloadavg`, `vm_stat`, `shutil.disk_usage`) with zero errors, and displays a compact companion install card:
@@ -58,7 +58,7 @@ brew install --cask n9896027/tap/cleannest
 ### Installation
 
 #### From Orca Plugin Marketplace
-Search for **Orca Doctor** inside Orca's **Plugins** tab (`onorca.dev/plugins`) and click **Review & Install**.
+Search for **Doctor for Orca** inside Orca's **Plugins** tab (`onorca.dev/plugins`) and click **Review & Install**.
 
 #### From Source (Local Dev)
 ```bash

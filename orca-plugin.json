@@ -1,8 +1,8 @@
 {
   "manifestVersion": 2,
   "id": "doctor",
-  "name": "Orca Doctor",
-  "version": "1.0.0",
+  "name": "Doctor for Orca",
+  "version": "1.0.1",
   "description": "Zero-token clinical diagnostics, 1-click self-healing & live telemetry for Orca (with CleanNest hardware integration). 零 Token 常驻生态体检、一键自愈与实时遥测面板。",
   "author": {
     "name": "n9896027",
@@ -14,18 +14,18 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Orca Doctor 7-dimension clinical health strip, CleanNest 30m thermal waveform, unified memory spectrum, and one-click self-healing inside Orca"
+    "alt": "Doctor for Orca 7-dimension clinical health strip, CleanNest 30m thermal waveform, unified memory spectrum, and one-click self-healing inside Orca"
   },
   "screenshots": [
     {
       "path": "assets/screenshot-en.png",
-      "alt": "Orca Doctor English telemetry sidebar panel inside Orca",
+      "alt": "Doctor for Orca English telemetry sidebar panel inside Orca",
       "caption": "English UI · 7-dimension health matrix, CleanNest 30m thermal curve, unified memory spectrum & bot context gauges",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-zh.png",
-      "alt": "Orca Doctor Simplified Chinese telemetry sidebar panel inside Orca",
+      "alt": "Doctor for Orca Simplified Chinese telemetry sidebar panel inside Orca",
       "caption": "简体中文模式 · 7 维健康灯带、CleanNest 30m 热力波形、统一内存光谱与自动化错峰刻度",
       "theme": "dark"
     }
@@ -40,7 +40,7 @@
     "panels": [
       {
         "id": "doctor",
-        "title": "Orca Doctor",
+        "title": "Doctor",
         "icon": "activity",
         "entry": "panel/index.html",
         "ui": "html"
@@ -49,12 +49,12 @@
     "commands": [
       {
         "id": "show",
-        "title": "Orca Doctor: Open Clinical Panel",
+        "title": "Doctor: Open Clinical Panel",
         "when": "global"
       },
       {
         "id": "scan",
-        "title": "Orca Doctor: Run Ecosystem Health Scan",
+        "title": "Doctor: Run Ecosystem Health Scan",
         "when": "global"
       }
     ],
@@ -64,7 +64,7 @@
         "text": "Doctor",
         "icon": "activity",
         "tone": "neutral",
-        "tooltip": "Orca Doctor: Live ecosystem health & 1-click self-healing",
+        "tooltip": "Doctor for Orca: Live ecosystem health & 1-click self-healing",
         "command": "show"
       }
     ],

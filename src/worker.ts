@@ -170,8 +170,8 @@ function statusBarPayload(snap: DoctorSnapshot, lang: DoctorLang) {
       text: tr(lang, `Doctor ${errorCount}故障`, `Doctor ${errorCount} err`),
       tooltip: tr(
         lang,
-        `Orca Doctor：${errorCount} 项故障、${warningCount} 项预警（${passedDimensions}/${totalDimensions} 通过），点击查看`,
-        `Orca Doctor: ${errorCount} error(s), ${warningCount} warning(s) (${passedDimensions}/${totalDimensions} passed)`,
+        `Doctor for Orca：${errorCount} 项故障、${warningCount} 项预警（${passedDimensions}/${totalDimensions} 通过），点击查看`,
+        `Doctor for Orca: ${errorCount} error(s), ${warningCount} warning(s) (${passedDimensions}/${totalDimensions} passed)`,
       ),
     }
   }
@@ -183,8 +183,8 @@ function statusBarPayload(snap: DoctorSnapshot, lang: DoctorLang) {
       text: tr(lang, `Doctor ${warningCount}预警`, `Doctor ${warningCount} warn`),
       tooltip: tr(
         lang,
-        `Orca Doctor：${warningCount} 项预警（${passedDimensions}/${totalDimensions} 通过），点击查看`,
-        `Orca Doctor: ${warningCount} warning(s) (${passedDimensions}/${totalDimensions} passed)`,
+        `Doctor for Orca：${warningCount} 项预警（${passedDimensions}/${totalDimensions} 通过），点击查看`,
+        `Doctor for Orca: ${warningCount} warning(s) (${passedDimensions}/${totalDimensions} passed)`,
       ),
     }
   }
@@ -197,8 +197,8 @@ function statusBarPayload(snap: DoctorSnapshot, lang: DoctorLang) {
     text: tr(lang, `Doctor 正常${tempSuffix}`, `Doctor OK${tempSuffix}`),
     tooltip: tr(
       lang,
-      `Orca Doctor：${passedDimensions}/${totalDimensions} 维度全绿（最近体检 ${snap.generatedAtText}）`,
-      `Orca Doctor: ${passedDimensions}/${totalDimensions} passed (checked ${snap.generatedAtText})`,
+      `Doctor for Orca：${passedDimensions}/${totalDimensions} 维度全绿（最近体检 ${snap.generatedAtText}）`,
+      `Doctor for Orca: ${passedDimensions}/${totalDimensions} passed (checked ${snap.generatedAtText})`,
     ),
   }
 }
@@ -292,8 +292,8 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         await orca.host.call('notifications.show', {
           title: tr(
             lang,
-            `Orca Doctor：发现 ${fresh.length} 项故障级异常`,
-            `Orca Doctor: ${fresh.length} critical issue(s) detected`,
+            `Doctor for Orca：发现 ${fresh.length} 项故障级异常`,
+            `Doctor for Orca: ${fresh.length} critical issue(s) detected`,
           ),
           body: fresh.map((f) => f.title).join('; '),
         })
@@ -542,7 +542,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         '--type',
         'handoff',
         '--subject',
-        tr(lang, `Orca Doctor 深度会诊：${symptom.slice(0, 40)}`, `Orca Doctor Diagnosis: ${symptom.slice(0, 40)}`),
+        tr(lang, `Doctor for Orca 深度会诊：${symptom.slice(0, 40)}`, `Doctor for Orca Diagnosis: ${symptom.slice(0, 40)}`),
         '--body-file',
         '-',
         '--json',
@@ -615,12 +615,12 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     const body =
       lang === 'en'
         ? [
-            'The user requested creating a dedicated diagnostics bot `orca-doctor` from the Orca Doctor sidebar panel.',
+            'The user requested creating a dedicated diagnostics bot `orca-doctor` from the Doctor for Orca sidebar panel.',
             'Please run the following command now to present a Create bot confirmation card in your Home Chat:',
             '`orca bot create --offer --name orca-doctor --agent antigravity --purpose "Dedicated read-only Orca diagnostics & allowlisted self-healing bot using $orca-doctor" --watches "Orca runtime, bot Home Chats, automations, plugin error logs, SOUL & MCP hygiene" --does "Run orca_doctor_cli.py audit/inspect-chat read-only and apply allowlisted fixes only after user confirmation" --reports "Lead with root cause, file/log evidence, and lowest-risk fix options"`',
           ].join('\n')
         : [
-            '主人在 Orca Doctor 插件面板请求创建专职站内排障 Bot `orca-doctor`。',
+            '主人在 Doctor for Orca 插件面板请求创建专职站内排障 Bot `orca-doctor`。',
             '请立即调用以下命令向主人生成一张 Create bot 确认卡：',
             '`orca bot create --offer --name orca-doctor --agent antigravity --purpose "Orca 生态常驻排障与只读诊断 Bot，加载 orca-doctor Skill 定位异常并经主人确认后执行白名单修复" --watches "Orca runtime、各 Bot 主聊天、自动化运行历史、插件日志与全局 MCP 边界" --does "严格只读运行 orca_doctor_cli.py audit/inspect-chat 定位根因；仅按主人确认执行白名单修复" --reports "在本对话以结论先行输出根因、证据行号与风险最低修复选项"`',
           ].join('\n')
@@ -689,7 +689,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     const lang = await resolveLang()
     try {
       await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
-      return tr(lang, 'Orca Doctor 体检面板位于右侧边栏。', 'Orca Doctor telemetry panel toggled in right sidebar.')
+      return tr(lang, 'Doctor for Orca 体检面板位于右侧边栏。', 'Doctor for Orca telemetry panel toggled in right sidebar.')
     } catch (e: any) {
       return tr(
         lang,
@@ -704,8 +704,8 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     const lang = snap.language ?? (await resolveLang())
     return tr(
       lang,
-      `Orca Doctor：${snap.status}（${snap.summary.passedDimensions}/${snap.summary.totalDimensions} 通过，故障 ${snap.summary.errorCount} / 预警 ${snap.summary.warningCount}）`,
-      `Orca Doctor: ${snap.status} (${snap.summary.passedDimensions}/${snap.summary.totalDimensions} passed, ${snap.summary.errorCount} error / ${snap.summary.warningCount} warn)`,
+      `Doctor for Orca：${snap.status}（${snap.summary.passedDimensions}/${snap.summary.totalDimensions} 通过，故障 ${snap.summary.errorCount} / 预警 ${snap.summary.warningCount}）`,
+      `Doctor for Orca: ${snap.status} (${snap.summary.passedDimensions}/${snap.summary.totalDimensions} passed, ${snap.summary.errorCount} error / ${snap.summary.warningCount} warn)`,
     )
   })
 

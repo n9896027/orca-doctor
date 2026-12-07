@@ -39,6 +39,9 @@ jobs:
           assert manifest["manifestVersion"] == 2, "manifestVersion must be 2"
           assert "publisher" not in manifest, "Deprecated publisher key must stay omitted"
           assert manifest["license"] == "MIT"
+          assert not re.match(r"^(?:orca|official|anthropic|openai|github|stablyai)\b", manifest["name"].strip(), re.I), "Display name cannot start with a reserved prefix"
+          assert "official orca" not in manifest["name"].lower(), "Display name cannot claim Official Orca"
+          assert not re.match(r"^(?:orca|official|anthropic|openai|github|stablyai)", manifest["id"].strip(), re.I), "Plugin id cannot start with a reserved prefix"
           assert (root / "LICENSE").is_file(), "LICENSE missing"
 
           total_img_bytes = 0
