@@ -7,6 +7,8 @@
 [![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.0.1-60a5fa.svg)](orca-plugin.json)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
+![Doctor for Orca](assets/cover.png)
+
 ---
 
 ## English Overview
@@ -16,6 +18,8 @@
 When local AI workspaces, cron automations, and background MCP servers run around the clock, failures often happen silently—home chats bloat past context limits, `dispatched` automation runs stall, stale `external` worker terminals stay locked, or duplicate event triggers fire twice. Asking an LLM to inspect all SQLite databases on every check wastes tokens and fails completely when the runtime itself hangs.
 
 **Doctor for Orca** monitors all 7 ecosystem dimensions locally in Python with **zero LLM tokens**, renders a compact dark clinical telemetry sidebar inside Orca, and fixes common faults atomically with one click.
+
+![English Clinical Telemetry](assets/screenshot-en.png)
 
 ### 7 Diagnostic Dimensions & Allowlisted Self-Healing
 
@@ -74,6 +78,8 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py audit --lang en --json
 ---
 
 ## 简体中文说明
+
+![简体中文实时遥测面板](assets/screenshot-zh.png)
 
 ### 核心能力
 
