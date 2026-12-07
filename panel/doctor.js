@@ -21,6 +21,7 @@ let scanning = false
 let switchingLang = false
 let consulting = false
 let proposingBot = false
+let testingAlert = false
 let showAllBots = false
 const fixingActions = new Set()
 const failedFixMessages = new Map()
@@ -84,6 +85,24 @@ const I18N = {
     orcaOffline: '离线',
     orphansLabel: (v) => `孤儿 ${v ?? '--'}`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `磁盘余 ${v} GB` : '磁盘 --'),
+    fleetWsTitle: '编队节点与工作区负载',
+    fleetWsSingle: (wt) => `单机本机 · ${wt} 活跃工作区`,
+    fleetWsMulti: (on, tot, wt) => `${on}/${tot} 节点在线 · ${wt} 活跃工作区`,
+    fleetLocalTag: '本机',
+    fleetRemoteTag: '配对',
+    fleetStates: { online: '在线', strained: '承压', offline: '离线' },
+    orcaAppLbl: 'Orca 客户端',
+    mainLbl: 'Main',
+    rendererLbl: '渲染',
+    helpersLbl: 'Helpers',
+    wsEmpty: '暂未探测到重度工作区内存记录',
+    loadingWs: '正在读取 Orca 进程与配对节点负载…',
+    wsSessLbl: (n) => `${n} 会话`,
+    testAlertBtn: '发送测试通知',
+    testAlertBusy: '发送中…',
+    testAlertCallErr: (e) => `测试通知异常：${e}`,
+    pollLive: (s) => `${s}s 实时`,
+    pollBg: (s) => `${s}s 后台`,
     botChatsTitle: 'Bot 主聊天水位',
     botChatsMeta: (wt, bots) => `${wt} 活跃工作区 · ${bots} Bot`,
     botChatsEmpty: '暂无 Bot 主聊天采样明细',
@@ -180,6 +199,24 @@ const I18N = {
     orcaOffline: 'offline',
     orphansLabel: (v) => `Orphans ${v ?? '--'}`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `Disk ${v} GB` : 'Disk --'),
+    fleetWsTitle: 'Fleet & Active Workspaces',
+    fleetWsSingle: (wt) => `Local host · ${wt} active`,
+    fleetWsMulti: (on, tot, wt) => `${on}/${tot} online · ${wt} active`,
+    fleetLocalTag: 'Local',
+    fleetRemoteTag: 'Paired',
+    fleetStates: { online: 'Online', strained: 'Strained', offline: 'Offline' },
+    orcaAppLbl: 'Orca App',
+    mainLbl: 'Main',
+    rendererLbl: 'Renderer',
+    helpersLbl: 'Helpers',
+    wsEmpty: 'No heavy workspace load detected',
+    loadingWs: 'Reading Orca & workspace telemetry…',
+    wsSessLbl: (n) => `${n} sess`,
+    testAlertBtn: 'Test Alert',
+    testAlertBusy: 'Sending…',
+    testAlertCallErr: (e) => `Test alert failed: ${e}`,
+    pollLive: (s) => `${s}s live`,
+    pollBg: (s) => `${s}s bg`,
     botChatsTitle: 'Bot Context Gauges',
     botChatsMeta: (wt, bots) => `${wt} active · ${bots} bots`,
     botChatsEmpty: 'No bot Home Chat samples found',
@@ -272,11 +309,14 @@ function applyStaticLabels() {
   $('legTempLbl').textContent = dict.legTemp
   $('legCpuLbl').textContent = dict.legCpu
   $('memoryTitle').textContent = dict.memoryTitle
+  if ($('fleetWsTitle')) $('fleetWsTitle').textContent = dict.fleetWsTitle
+  if ($('loadingWsNote')) $('loadingWsNote').textContent = dict.loadingWs
   $('botChatsTitle').textContent = dict.botChatsTitle
   $('autoRulerTitle').textContent = dict.autoTitle
   $('consultTitle').textContent = dict.consultTitle
   $('symptomInput').placeholder = dict.symptomPlaceholder
   $('consultBtn').textContent = consulting ? dict.consultBusy : dict.consultBtn
+  if ($('testAlertBtn')) $('testAlertBtn').textContent = testingAlert ? dict.testAlertBusy : dict.testAlertBtn
   $('copyCliBtn').textContent = dict.copyCliBtn
   $('dimsTitle').textContent = dict.dimsTitle
   if ($('loadingFindingsNote')) {
@@ -943,16 +983,128 @@ function renderDimensions(snap) {
   list.scrollTop = prevScroll
 }
 
+function formatMbCompact(mb) {
+  const n = Number(mb) || 0
+  if (n >= 1024) return `${(n / 1024).toFixed(2)} GB`
+  return `${Math.round(n)} MB`
+}
+
+function renderFleetAndWorkspaces(snap) {
+  const dict = t()
+  const metaEl = $('fleetWsMeta')
+  const nodesEl = $('fleetNodesWrap')
+  const appEl = $('orcaAppBarWrap')
+  const listEl = $('workspacesList')
+  if (!metaEl || !nodesEl || !appEl || !listEl) return
+
+  const nodes = snap.telemetry?.fleetNodes || []
+  const appProc = snap.telemetry?.orcaProcess || null
+  const workspaces = snap.telemetry?.busiestWorkspaces || []
+  const onlineCount = nodes.filter((n) => n.status === 'online' || n.status === 'strained').length
+  const totalActiveWt = nodes.reduce((acc, n) => acc + (Number(n.activeWorktrees) || 0), 0)
+
+  if (nodes.length > 1) {
+    metaEl.textContent = dict.fleetWsMulti(onlineCount, nodes.length, totalActiveWt)
+    nodesEl.hidden = false
+    nodesEl.innerHTML = nodes
+      .map((n) => {
+        const cls = n.status === 'offline' ? 'is-offline' : n.status === 'strained' ? 'is-strained' : 'is-online'
+        const stTone = n.status === 'offline' ? 'is-err' : n.status === 'strained' ? 'is-warn' : 'is-ok'
+        const roleTxt = n.isLocal ? dict.fleetLocalTag : dict.fleetRemoteTag
+        const stTxt = dict.fleetStates[n.status] || n.status
+        const metricsHtml =
+          n.status === 'offline'
+            ? `<div class="fleet-last">${escapeHtml(n.lastReadingText || n.note || '--')}</div>`
+            : `<div class="fleet-node-metrics">CPU ${n.cpuPercent ?? '--'}% · RAM ${n.memoryUsagePercent ?? '--'}% · ${n.activeWorktrees || 0} WT</div>`
+        return `
+          <div class="fleet-node-card ${cls}" title="${escapeHtml(n.name)}">
+            <div class="fleet-node-head">
+              <span class="fleet-node-id">
+                <i class="guard-dot ${stTone}" aria-hidden="true"></i>
+                <span class="fleet-node-name">${escapeHtml(n.name)}</span>
+                <span class="fleet-role-tag">${escapeHtml(roleTxt)}</span>
+              </span>
+              <span class="fleet-state-txt ${stTone}">${escapeHtml(stTxt)}</span>
+            </div>
+            ${metricsHtml}
+          </div>
+        `
+      })
+      .join('')
+  } else {
+    nodesEl.hidden = true
+    nodesEl.innerHTML = ''
+    const localActive = nodes[0]?.activeWorktrees ?? workspaces.length
+    metaEl.textContent = dict.fleetWsSingle(localActive)
+  }
+
+  if (appProc && appProc.totalMb > 0) {
+    appEl.hidden = false
+    const rendWarn = appProc.rendererMb >= 2200
+    appEl.innerHTML = `
+      <span class="app-proc-pill is-total">${escapeHtml(dict.orcaAppLbl)} ${formatMbCompact(appProc.totalMb)}</span>
+      <span class="app-proc-pill">${escapeHtml(dict.mainLbl)} ${Math.round(appProc.mainMb)}M</span>
+      <span class="app-proc-pill ${rendWarn ? 'is-warn' : ''}">${escapeHtml(dict.rendererLbl)} ${Math.round(appProc.rendererMb)}M</span>
+      <span class="app-proc-pill">${escapeHtml(dict.helpersLbl)} ${Math.round(appProc.otherMb)}M</span>
+    `
+  } else {
+    appEl.hidden = true
+    appEl.innerHTML = ''
+  }
+
+  if (!workspaces.length) {
+    listEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.wsEmpty)}</p>`
+    return
+  }
+
+  const maxMem = Math.max(512, ...workspaces.map((w) => Number(w.memoryMb) || 0))
+  listEl.innerHTML = workspaces
+    .slice(0, 5)
+    .map((w) => {
+      const pct = Math.min(100, Math.max(2, Number((((w.memoryMb || 0) / maxMem) * 100).toFixed(1))))
+      const isHot = w.memoryMb >= 2048 || w.cpuPct >= 80
+      const agentTag = w.topAgent ? `<span class="bot-agent-tag">${escapeHtml(w.topAgent)}</span>` : ''
+      const cpuTag = w.cpuPct >= 1 ? `${Number(w.cpuPct).toFixed(0)}% CPU · ` : ''
+      return `
+        <div class="bot-row">
+          <div class="bot-row-top">
+            <span class="bot-ident">
+              <span class="bot-name">${escapeHtml(w.worktreeName)}</span>
+              ${agentTag}
+            </span>
+            <span class="bot-metric"><strong>${formatMbCompact(w.memoryMb)}</strong> · ${cpuTag}${escapeHtml(dict.wsSessLbl(w.sessionCount || 0))}</span>
+          </div>
+          <div class="bot-track">
+            <div class="ws-fill ${isHot ? 'is-warn' : ''}" style="width:${pct}%"></div>
+          </div>
+        </div>
+      `
+    })
+    .join('')
+}
+
 function renderAll(snap) {
   snapshot = snap
   if (snap.language === 'zh' || snap.language === 'en') {
     currentLang = snap.language
   }
   applyStaticLabels()
+  const verEl = $('versionPill')
+  if (verEl) {
+    const dict = t()
+    const ver = snap.pluginVersion || '1.1.1'
+    const isFast = snap.pollMode === 'fast'
+    const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
+    const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
+    verEl.textContent = `${interval}s`
+    verEl.classList.toggle('is-slow', !isFast)
+    verEl.title = `Doctor for Orca v${ver} · ${rateTxt}`
+  }
   renderHeaderAndMatrix(snap)
   renderFindings(snap)
   renderThermalChart(snap)
   renderMemoryAndGuards(snap)
+  renderFleetAndWorkspaces(snap)
   renderBotChatsChart(snap)
   renderAutomationRuler(snap)
   renderConsultSection(snap)
@@ -1107,9 +1259,33 @@ async function copyEmergencyCmd() {
   await copyTextWithFeedback(cmd, dict.cliCopied, dict.cliFallback)
 }
 
+async function doTestAlert() {
+  if (testingAlert || !api?.plugin) return
+  const btn = $('testAlertBtn')
+  const dict = t()
+  testingAlert = true
+  if (btn) {
+    btn.disabled = true
+    btn.textContent = dict.testAlertBusy
+  }
+  try {
+    const res = await api.plugin.request('doctor.testAlert')
+    showBanner(res?.ok ? 'ok' : 'err', res?.message || 'OK')
+  } catch (err) {
+    showBanner('err', t().testAlertCallErr(err?.message || err))
+  } finally {
+    testingAlert = false
+    if (btn) {
+      btn.disabled = false
+      btn.textContent = t().testAlertBtn
+    }
+  }
+}
+
 $('langBtn').addEventListener('click', () => void doToggleLanguage())
 $('rescanBtn').addEventListener('click', () => void doRescan())
 $('proposeBotBtn').addEventListener('click', () => void doProposeBot())
+if ($('testAlertBtn')) $('testAlertBtn').addEventListener('click', () => void doTestAlert())
 $('copyCliBtn').addEventListener('click', () => void copyEmergencyCmd())
 $('cnBadgeBtn').addEventListener('click', () => void openCleanNestRepo())
 $('cnPromoBox').addEventListener('click', (e) => {
@@ -1181,12 +1357,26 @@ $('dimsList').addEventListener(
 applyStaticLabels()
 
 if (api?.plugin) {
+  const sendHeartbeat = (visible) => {
+    void api.plugin.request('doctor.heartbeat', { visible }).catch(() => undefined)
+  }
   api.plugin.on('doctor.updated', (payload) => {
     if (payload?.snapshot) renderAll(payload.snapshot)
   })
+  document.addEventListener('visibilitychange', () => {
+    sendHeartbeat(document.visibilityState !== 'hidden')
+  })
+  setInterval(() => {
+    if (document.visibilityState !== 'hidden') {
+      sendHeartbeat(true)
+    }
+  }, 10000)
   void api.plugin
     .request('doctor.snapshot', { locale: api?.locale || navigator.language || 'en' })
-    .then((snap) => renderAll(snap))
+    .then((snap) => {
+      renderAll(snap)
+      sendHeartbeat(document.visibilityState !== 'hidden')
+    })
     .catch((err) => {
       $('findingsBody').innerHTML = `<p class="empty-note">${escapeHtml(t().snapshotErr(err?.message || err))}</p>`
     })

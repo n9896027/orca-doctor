@@ -1,19 +1,30 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   DoctorConsultResponse,
   DoctorFixResponse,
+  DoctorFleetNode,
   DoctorLang,
   DoctorProposeBotResponse,
   DoctorSnapshot,
+  DoctorTestAlertResponse,
 } from './protocol'
 
 const DEFAULT_REFRESH_SECONDS = 60
 const MIN_REFRESH_SECONDS = 30
 const MAX_REFRESH_SECONDS = 600
+const DEFAULT_FAST_REFRESH_SECONDS = 15
+const MIN_FAST_REFRESH_SECONDS = 10
+const MAX_FAST_REFRESH_SECONDS = 60
+const FAST_LINGER_MS = 25_000
+const SLEEP_WAKE_GRACE_MS = 45_000
+const WALL_JUMP_MS = 15_000
+const MAX_ALERTS_PER_HOUR = 6
+const MAX_POST_BYTES = 200_000
 const STORAGE_NOTIFIED_ERRORS = 'doctor.notifiedErrorIds'
 const STORAGE_BOT_PROPOSED_AT = 'doctor.proposeBotRequestedAt'
 const STORAGE_LANGUAGE = 'doctor.language'
@@ -25,7 +36,10 @@ export interface DoctorDeps {
     stdinText?: string,
   ) => Promise<{ stdout: string; stderr: string; exitCode: number }>
   cliScriptPath?: string
+  orcaBin?: string
+  pluginVersion?: string
   now?: () => number
+  monoNow?: () => number
 }
 
 function tr(lang: DoctorLang, zh: string, en: string): string {
@@ -81,9 +95,82 @@ function resolveCliScriptPath(custom?: string): string {
   return candidates[0]
 }
 
-function resolveOrcaBin(): string {
-  const appOrca = '/Applications/Orca.app/Contents/Resources/bin/orca'
-  return existsSync(appOrca) ? appOrca : 'orca'
+function readManifestVersion(custom?: string): string {
+  if (custom) return custom
+  for (const rel of ['../orca-plugin.json', '../../orca-plugin.json']) {
+    try {
+      const txt = readFileSync(new URL(rel, import.meta.url), 'utf8')
+      const parsed = JSON.parse(txt) as { version?: unknown }
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim()
+      }
+    } catch {
+      // try next path
+    }
+  }
+  return '1.1.1'
+}
+
+export function resolveOrcaBin(custom?: string): string {
+  if (custom) return custom
+  const plat = process.platform
+  const p = plat === 'win32' ? path.win32 : path.posix
+  const names = plat === 'win32' ? ['orca.exe'] : plat === 'linux' ? ['orca-ide', 'orca'] : ['orca']
+  const candidates: string[] = []
+
+  const resourcesPath = (process as any).resourcesPath
+  if (typeof resourcesPath === 'string' && resourcesPath) {
+    for (const n of names) candidates.push(p.join(resourcesPath, 'bin', n))
+  }
+
+  try {
+    const entry = fileURLToPath(import.meta.url)
+    const parts = entry.split(/[\\/]+/)
+    const idx = parts.lastIndexOf('app.asar.unpacked')
+    if (idx > 0) {
+      const base = parts.slice(0, idx).join(p.sep) || p.sep
+      for (const n of names) candidates.push(p.join(base, 'bin', n))
+    }
+  } catch {
+    // ignore URL conversion errors
+  }
+
+  if (process.execPath) {
+    if (plat === 'darwin') {
+      const macos = p.dirname(process.execPath)
+      if (p.basename(macos) === 'MacOS') {
+        for (const n of names) candidates.push(p.join(p.dirname(macos), 'Resources', 'bin', n))
+      }
+    } else {
+      for (const n of names) candidates.push(p.join(p.dirname(process.execPath), 'resources', 'bin', n))
+    }
+  }
+
+  if (plat === 'darwin') {
+    candidates.push('/Applications/Orca.app/Contents/Resources/bin/orca')
+  }
+
+  for (const c of candidates) {
+    if (existsSync(c)) return c
+  }
+  return plat === 'linux' ? 'orca-ide' : plat === 'win32' ? 'orca.exe' : 'orca'
+}
+
+export function pluginKeyFromPath(file: string, pluginId = 'doctor'): string | null {
+  const parts = file.split(/[\\/]+/)
+  for (let i = parts.length - 2; i >= 1; i -= 1) {
+    const segment = parts[i]!
+    const next = parts[i + 1] ?? ''
+    if (parts[i - 1] === 'plugins' && segment.endsWith(`.${pluginId}`) && /^([0-9a-f]{16,}|current)$/i.test(next)) {
+      return segment
+    }
+  }
+  return null
+}
+
+function unrefTimer<T extends ReturnType<typeof setTimeout>>(handle: T): T {
+  ;(handle as any)?.unref?.()
+  return handle
 }
 
 async function defaultRunCli(
@@ -153,11 +240,32 @@ function extractOrcaCliError(res: { stdout: string; stderr: string; exitCode: nu
   return null
 }
 
-function parseRefreshMs(raw: unknown): number {
+function parseRefreshMs(raw: unknown, minSec = MIN_REFRESH_SECONDS, maxSec = MAX_REFRESH_SECONDS, defSec = DEFAULT_REFRESH_SECONDS): number {
   const n = typeof raw === 'number' ? raw : Number(raw)
-  if (!Number.isFinite(n)) return DEFAULT_REFRESH_SECONDS * 1000
-  const clamped = Math.max(MIN_REFRESH_SECONDS, Math.min(MAX_REFRESH_SECONDS, Math.round(n)))
+  if (!Number.isFinite(n)) return defSec * 1000
+  const clamped = Math.max(minSec, Math.min(maxSec, Math.round(n)))
   return clamped * 1000
+}
+
+function trimSnapshotForPost(snap: DoctorSnapshot): DoctorSnapshot {
+  try {
+    if (JSON.stringify(snap).length <= MAX_POST_BYTES) return snap
+  } catch {
+    return snap
+  }
+  return {
+    ...snap,
+    telemetry: snap.telemetry
+      ? {
+          ...snap.telemetry,
+          botChats: (snap.telemetry.botChats || []).slice(0, 12),
+        }
+      : undefined,
+    dimensions: (snap.dimensions || []).map((d) => ({
+      ...d,
+      details: (d.details || []).slice(0, 2),
+    })),
+  }
 }
 
 function statusBarPayload(snap: DoctorSnapshot, lang: DoctorLang) {
@@ -208,7 +316,10 @@ let stopActiveWorker: (() => void) | null = null
 export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   const runCli = deps.runCli ?? defaultRunCli
   const now = deps.now ?? (() => Date.now())
+  const monoNow = deps.monoNow ?? (() => Math.floor(performance.now()))
   const scriptPath = resolveCliScriptPath(deps.cliScriptPath)
+  const orcaBin = resolveOrcaBin(deps.orcaBin)
+  const pluginVersion = readManifestVersion(deps.pluginVersion)
   const emergencyCmd = `python3 "${scriptPath}" audit`
 
   let alive = true
@@ -218,13 +329,43 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   let timer: ReturnType<typeof setTimeout> | null = null
   let eventDebounce: ReturnType<typeof setTimeout> | null = null
   let panelLocaleHint: string | null = null
+  let lastPanelHeartbeatMono = -1
+  let lastWallClock = now()
+  let lastMonoClock = monoNow()
+  let lastWakeMono = -SLEEP_WAKE_GRACE_MS
+  const alertTimestamps: number[] = []
+  const lastKnownOnlineFleet = new Map<string, { node: DoctorFleetNode; seenWallMs: number }>()
+
+  function detectSleepWake(): boolean {
+    const w = now()
+    const m = monoNow()
+    const dWall = w - lastWallClock
+    const dMono = Math.max(0, m - lastMonoClock)
+    lastWallClock = w
+    lastMonoClock = m
+    if (dWall - dMono > WALL_JUMP_MS || dWall < -WALL_JUMP_MS) {
+      lastWakeMono = m
+    }
+    return m - lastWakeMono < SLEEP_WAKE_GRACE_MS
+  }
+
+  function isFastMode(): boolean {
+    return lastPanelHeartbeatMono >= 0 && monoNow() - lastPanelHeartbeatMono <= FAST_LINGER_MS
+  }
 
   async function readSettings() {
     try {
       const all = await orca.settings.get()
       return {
         language: typeof all?.language === 'string' ? all.language : 'auto',
-        refreshMs: parseRefreshMs(all?.refreshSeconds),
+        refreshMs: parseRefreshMs(all?.refreshSeconds, MIN_REFRESH_SECONDS, MAX_REFRESH_SECONDS, DEFAULT_REFRESH_SECONDS),
+        fastRefreshMs: parseRefreshMs(
+          all?.fastRefreshSeconds,
+          MIN_FAST_REFRESH_SECONDS,
+          MAX_FAST_REFRESH_SECONDS,
+          DEFAULT_FAST_REFRESH_SECONDS,
+        ),
+        monitorPairedServers: all?.monitorPairedServers !== false,
         consultBot: typeof all?.consultBot === 'string' && all.consultBot.trim() ? all.consultBot.trim() : '',
         watchedLaunchAgents:
           typeof all?.watchedLaunchAgents === 'string' ? all.watchedLaunchAgents.trim() : '',
@@ -234,6 +375,8 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       return {
         language: 'auto',
         refreshMs: DEFAULT_REFRESH_SECONDS * 1000,
+        fastRefreshMs: DEFAULT_FAST_REFRESH_SECONDS * 1000,
+        monitorPairedServers: true,
         consultBot: '',
         watchedLaunchAgents: '',
         notifications: true,
@@ -268,6 +411,10 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
 
   async function maybeNotifyErrors(snap: DoctorSnapshot, enabled: boolean, lang: DoctorLang): Promise<void> {
     if (!enabled) return
+    if (detectSleepWake()) {
+      orca.log('notifications suppressed during post-wake grace window')
+      return
+    }
     const errFindings = snap.findings.filter((f) => f.severity === 'error')
     if (!errFindings.length) {
       try {
@@ -287,7 +434,11 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       seenIds = []
     }
     const fresh = errFindings.filter((f) => !seenIds.includes(f.id))
-    if (fresh.length > 0) {
+    const ts = now()
+    while (alertTimestamps.length > 0 && ts - alertTimestamps[0]! > 3600_000) {
+      alertTimestamps.shift()
+    }
+    if (fresh.length > 0 && alertTimestamps.length < MAX_ALERTS_PER_HOUR) {
       try {
         await orca.host.call('notifications.show', {
           title: tr(
@@ -297,6 +448,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
           ),
           body: fresh.map((f) => f.title).join('; '),
         })
+        alertTimestamps.push(ts)
       } catch (e: any) {
         orca.log(`notifications.show skipped: ${redactError(e?.message || e)}`)
       }
@@ -319,10 +471,56 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
   }
 
-  async function executeAudit(lang: DoctorLang, watchedLaunchAgents: string): Promise<DoctorSnapshot> {
+  function mergeFleetCache(snap: DoctorSnapshot, lang: DoctorLang): DoctorSnapshot {
+    const rawNodes = snap.telemetry?.fleetNodes
+    if (!Array.isArray(rawNodes) || !rawNodes.length || !snap.telemetry) return snap
+    const ts = now()
+    const merged: DoctorFleetNode[] = rawNodes.map((n) => {
+      if (n.status === 'online' || n.status === 'strained') {
+        lastKnownOnlineFleet.set(n.id, { node: { ...n }, seenWallMs: ts })
+        return n
+      }
+      const prev = lastKnownOnlineFleet.get(n.id)
+      if (!prev) return n
+      const ageSec = Math.max(1, Math.round((ts - prev.seenWallMs) / 1000))
+      const ageLabel =
+        ageSec < 60
+          ? tr(lang, `${ageSec}秒前`, `${ageSec}s ago`)
+          : tr(lang, `${Math.round(ageSec / 60)}分钟前`, `${Math.round(ageSec / 60)}m ago`)
+      const prevMem =
+        typeof prev.node.memoryUsagePercent === 'number'
+          ? `RAM ${prev.node.memoryUsagePercent}%`
+          : ''
+      const prevCpu =
+        typeof prev.node.cpuPercent === 'number' ? `CPU ${prev.node.cpuPercent}%` : ''
+      const parts = [prevMem, prevCpu].filter(Boolean).join(' · ')
+      const reading = parts
+        ? tr(lang, `失联前读数(${ageLabel}): ${parts}`, `Last reading (${ageLabel}): ${parts}`)
+        : tr(lang, `失联于 ${ageLabel}`, `Last seen ${ageLabel}`)
+      return { ...n, lastReadingText: reading }
+    })
+    return {
+      ...snap,
+      telemetry: {
+        ...snap.telemetry,
+        fleetNodes: merged,
+      },
+    }
+  }
+
+  async function executeAudit(
+    lang: DoctorLang,
+    watchedLaunchAgents: string,
+    monitorPairedServers: boolean,
+    pollMode: 'fast' | 'slow',
+    pollIntervalSeconds: number,
+  ): Promise<DoctorSnapshot> {
     const args = ['python3', scriptPath, 'audit', '--lang', lang]
     if (watchedLaunchAgents) {
       args.push('--watch-agents', watchedLaunchAgents)
+    }
+    if (!monitorPairedServers) {
+      args.push('--no-fleet')
     }
     args.push('--json')
     const res = await runCli(args, 25000)
@@ -332,9 +530,12 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     const parsed = JSON.parse(res.stdout) as DoctorSnapshot
     const proposedAt = await readProposedAt()
     parsed.language = lang
+    parsed.pluginVersion = pluginVersion
+    parsed.pollMode = pollMode
+    parsed.pollIntervalSeconds = pollIntervalSeconds
     parsed.proposeBotRequestedAt = proposedAt
     parsed.cliCommand = emergencyCmd
-    return parsed
+    return mergeFleetCache(parsed, lang)
   }
 
   async function performScan(): Promise<DoctorSnapshot> {
@@ -343,12 +544,20 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       try {
         const cfg = await readSettings()
         const lang = await resolveLang()
-        const snap = await executeAudit(lang, cfg.watchedLaunchAgents)
+        const fast = isFastMode()
+        const intervalSec = Math.round((fast ? cfg.fastRefreshMs : cfg.refreshMs) / 1000)
+        const snap = await executeAudit(
+          lang,
+          cfg.watchedLaunchAgents,
+          cfg.monitorPairedServers,
+          fast ? 'fast' : 'slow',
+          intervalSec,
+        )
         latest = snap
         await updateStatusBar(snap, lang)
         await maybeNotifyErrors(snap, cfg.notifications, lang)
         try {
-          orca.panels.post('doctor.updated', { snapshot: snap })
+          orca.panels.post('doctor.updated', { snapshot: trimSnapshotForPost(snap) })
         } catch {
           // no open panel
         }
@@ -368,27 +577,33 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     if (timer) clearTimeout(timer)
     const cfg = await readSettings()
     if (!alive) return
-    timer = setTimeout(async () => {
-      if (!alive) return
-      try {
-        await performScan()
-      } catch {
-        // logged in performScan
-      }
-      void scheduleNext()
-    }, cfg.refreshMs)
+    const delayMs = isFastMode() ? cfg.fastRefreshMs : cfg.refreshMs
+    timer = unrefTimer(
+      setTimeout(async () => {
+        if (!alive) return
+        try {
+          await performScan()
+        } catch {
+          // logged in performScan
+        }
+        void scheduleNext()
+      }, delayMs),
+    )
   }
 
   function triggerDebouncedScan(): void {
     if (!alive || eventDebounce) return
-    eventDebounce = setTimeout(() => {
-      eventDebounce = null
-      if (!alive) return
-      void performScan().catch(() => undefined)
-    }, 2500)
+    eventDebounce = unrefTimer(
+      setTimeout(() => {
+        eventDebounce = null
+        if (!alive) return
+        void performScan().catch(() => undefined)
+      }, 2500),
+    )
   }
 
   orca.panels.handle('doctor.snapshot', async (input) => {
+    lastPanelHeartbeatMono = monoNow()
     const incomingLocale = typeof input?.locale === 'string' ? input.locale.trim() : ''
     if (incomingLocale && !panelLocaleHint) {
       panelLocaleHint = incomingLocale
@@ -401,7 +616,31 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     return performScan()
   })
 
-  orca.panels.handle('doctor.rescan', async () => performScan())
+  orca.panels.handle('doctor.rescan', async () => {
+    lastPanelHeartbeatMono = monoNow()
+    return performScan()
+  })
+
+  orca.panels.handle('doctor.heartbeat', async (input) => {
+    const visible = input?.visible !== false
+    const wasFast = isFastMode()
+    if (visible) {
+      lastPanelHeartbeatMono = monoNow()
+    } else {
+      lastPanelHeartbeatMono = -1
+    }
+    const cfg = await readSettings()
+    const fast = isFastMode()
+    const intervalSec = Math.round((fast ? cfg.fastRefreshMs : cfg.refreshMs) / 1000)
+    if (fast && !wasFast) {
+      void scheduleNext()
+      const ageMs = latest ? Math.max(0, now() - latest.generatedAt) : Infinity
+      if (ageMs >= cfg.fastRefreshMs) {
+        void performScan().catch(() => undefined)
+      }
+    }
+    return { ok: true, pollMode: fast ? 'fast' : 'slow', intervalSeconds: intervalSec }
+  })
 
   orca.panels.handle('doctor.setLanguage', async (input): Promise<DoctorSnapshot> => {
     const nextLang: DoctorLang = input?.language === 'en' ? 'en' : 'zh'
@@ -527,7 +766,6 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
             .filter(Boolean)
             .join('\n')
 
-    const orcaBin = resolveOrcaBin()
     const sendRes = await runCli(
       [
         orcaBin,
@@ -611,7 +849,6 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       }
     }
     const ts = now()
-    const orcaBin = resolveOrcaBin()
     const body =
       lang === 'en'
         ? [
@@ -685,8 +922,80 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
   })
 
+  async function sendTestAlert(): Promise<DoctorTestAlertResponse> {
+    const lang = await resolveLang()
+    const title = tr(lang, 'Doctor for Orca · 测试通知', 'Doctor for Orca · Test Alert')
+    const body = tr(
+      lang,
+      '系统桌面通知通道正常。如果未弹出横幅，请检查系统专注模式或 Orca 通知权限。',
+      'Desktop notification channel responded. If no banner appears, check Focus or OS notification settings.',
+    )
+    try {
+      const res: any = await orca.host.call('notifications.show', { title, body })
+      const delivered = res?.delivered !== false
+      orca.log(`testAlert delivered=${delivered}`)
+      return {
+        ok: true,
+        delivered,
+        message: delivered
+          ? tr(lang, '已向系统投递测试通知（详情见插件日志）。', 'Test notification handed to OS (recorded in plugin log).')
+          : tr(lang, '通知调用已完成，但系统未确认送达横幅。', 'Notification called, though delivery confirmation was false.'),
+      }
+    } catch (e: any) {
+      const msg = redactError(e?.message || e)
+      orca.log(`testAlert failed: ${msg}`)
+      return {
+        ok: false,
+        delivered: false,
+        message: tr(lang, `发送测试通知失败：${msg}`, `Failed to send test alert: ${msg}`),
+      }
+    }
+  }
+
+  async function openOwnPanel(): Promise<boolean> {
+    try {
+      let ownFile = ''
+      try {
+        ownFile = fileURLToPath(import.meta.url)
+      } catch {
+        ownFile = ''
+      }
+      const pathKey = ownFile ? pluginKeyFromPath(ownFile, 'doctor') : null
+      const listRes = await runCli([orcaBin, 'plugin', 'list', '--json'], 8000)
+      if (listRes.exitCode === 0 && listRes.stdout.trim()) {
+        const parsed = JSON.parse(listRes.stdout)
+        const entries: any[] = Array.isArray(parsed?.result?.plugins) ? parsed.result.plugins : []
+        const usable = entries.filter(
+          (p) =>
+            typeof p?.pluginKey === 'string' &&
+            p.pluginKey.endsWith('.doctor') &&
+            (p.status === 'running' || p.status === 'idle') &&
+            (!Array.isArray(p.panels) || p.panels.length > 0),
+        )
+        const target =
+          (pathKey && usable.find((c) => c.pluginKey === pathKey)) ||
+          (usable.length === 1 ? usable[0] : usable.find((c) => c.isDev || c.pluginKey === 'local.doctor') || usable[0])
+        const key = target?.pluginKey || pathKey
+        if (key) {
+          const openRes = await runCli([orcaBin, 'plugin', 'open', key, '--panel', 'doctor', '--json'], 8000)
+          const errMsg = extractOrcaCliError(openRes, 'en')
+          if (!errMsg) return true
+        }
+      }
+    } catch {
+      // fall through to sidebar toggle fallback
+    }
+    return false
+  }
+
+  orca.panels.handle('doctor.testAlert', async () => sendTestAlert())
+
   orca.commands.register('show', async () => {
     const lang = await resolveLang()
+    const opened = await openOwnPanel()
+    if (opened) {
+      return tr(lang, '已在右侧边栏打开 Doctor for Orca 面板。', 'Opened Doctor for Orca panel in right sidebar.')
+    }
     try {
       await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
       return tr(lang, 'Doctor for Orca 体检面板位于右侧边栏。', 'Doctor for Orca telemetry panel toggled in right sidebar.')
@@ -707,6 +1016,11 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       `Doctor for Orca：${snap.status}（${snap.summary.passedDimensions}/${snap.summary.totalDimensions} 通过，故障 ${snap.summary.errorCount} / 预警 ${snap.summary.warningCount}）`,
       `Doctor for Orca: ${snap.status} (${snap.summary.passedDimensions}/${snap.summary.totalDimensions} passed, ${snap.summary.errorCount} error / ${snap.summary.warningCount} warn)`,
     )
+  })
+
+  orca.commands.register('testAlert', async () => {
+    const res = await sendTestAlert()
+    return res.message
   })
 
   orca.events.on('agent.status.changed', () => triggerDebouncedScan())
@@ -730,14 +1044,16 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     eventDebounce = null
   }
 
-  setTimeout(() => {
-    if (!alive) return
-    void performScan()
-      .catch(() => undefined)
-      .finally(() => {
-        void scheduleNext()
-      })
-  }, 150)
+  unrefTimer(
+    setTimeout(() => {
+      if (!alive) return
+      void performScan()
+        .catch(() => undefined)
+        .finally(() => {
+          void scheduleNext()
+        })
+    }, 150),
+  )
 }
 
 export default function activate(orca: OrcaWorkerApi): void {

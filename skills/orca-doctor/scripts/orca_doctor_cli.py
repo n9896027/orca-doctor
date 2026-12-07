@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -155,15 +156,33 @@ def _run_cmd(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
         return 1, "", str(exc)
 
 
-def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tuple[bool, Any, str]:
+def _run_orca_envelope(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tuple[bool, Any, str | None, str]:
     rc, out, err = _run_cmd([paths.orca_bin, *args], timeout=timeout)
     if rc != 0 or not out.strip():
-        return False, None, (err or out or f"exit={rc}").strip()[:300]
+        return False, None, None, redact_text((err or out or f"exit={rc}").strip())[:300]
     try:
         parsed = json.loads(out)
-        return bool(parsed.get("ok", True)), parsed.get("result", parsed), ""
     except ValueError as exc:
-        return False, None, f"invalid json: {exc}"
+        return False, None, None, f"invalid json: {exc}"
+    if not isinstance(parsed, dict):
+        return True, parsed, None, ""
+    meta = parsed.get("_meta")
+    rt_id = str(meta.get("runtimeId")).strip() if isinstance(meta, dict) and meta.get("runtimeId") else None
+    ok = bool(parsed.get("ok", True))
+    if not ok:
+        err_obj = parsed.get("error")
+        err_msg = (
+            str(err_obj.get("message") or err_obj.get("code") or "")
+            if isinstance(err_obj, dict)
+            else str(err_obj or "")
+        )
+        return False, parsed.get("result"), rt_id, redact_text(err_msg)[:200]
+    return True, parsed.get("result", parsed), rt_id, ""
+
+
+def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tuple[bool, Any, str]:
+    ok, res, _, err = _run_orca_envelope(paths, args, timeout=timeout)
+    return ok, res, err
 
 
 def _open_sqlite_ro(db_path: Path) -> sqlite3.Connection | None:
@@ -1821,8 +1840,254 @@ def _check_mac_vitals_and_orphans(
     )
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_diagnostics_payload(res: Any) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], int]:
+    if not isinstance(res, dict):
+        return (
+            {"mainMb": 0.0, "rendererMb": 0.0, "otherMb": 0.0, "totalMb": 0.0, "cpuPct": 0.0},
+            {"cpuPercent": None, "memoryUsagePercent": None, "usedMemoryGb": None, "totalMemoryGb": None},
+            [],
+            0,
+        )
+    app = res.get("app") if isinstance(res.get("app"), dict) else {}
+    main_d = app.get("main") if isinstance(app.get("main"), dict) else {}
+    rend_d = app.get("renderer") if isinstance(app.get("renderer"), dict) else {}
+    oth_d = app.get("other") if isinstance(app.get("other"), dict) else {}
+    app_info = {
+        "mainMb": round(_safe_float(main_d.get("memory")) / 1048576.0, 1),
+        "rendererMb": round(_safe_float(rend_d.get("memory")) / 1048576.0, 1),
+        "otherMb": round(_safe_float(oth_d.get("memory")) / 1048576.0, 1),
+        "totalMb": round(_safe_float(app.get("memory")) / 1048576.0, 1),
+        "cpuPct": round(_safe_float(app.get("cpu")), 1),
+    }
+
+    host = res.get("host") if isinstance(res.get("host"), dict) else {}
+    total_b = _safe_float(host.get("totalMemory"))
+    used_b = _safe_float(host.get("usedMemory"))
+    mem_pct_raw = host.get("memoryUsagePercent")
+    mem_pct = (
+        round(_safe_float(mem_pct_raw), 1)
+        if mem_pct_raw is not None
+        else (round(used_b / total_b * 100.0, 1) if total_b > 0 else None)
+    )
+    cores = max(1, int(_safe_float(host.get("cpuCoreCount"), 1.0)))
+    load_1m = _safe_float(host.get("loadAverage1m"))
+    cpu_pct = min(100.0, round((load_1m / cores) * 100.0, 1)) if host.get("loadAverage1m") is not None else None
+    host_info = {
+        "cpuPercent": cpu_pct,
+        "memoryUsagePercent": mem_pct,
+        "usedMemoryGb": round(used_b / (1024**3), 1) if total_b > 0 else None,
+        "totalMemoryGb": round(total_b / (1024**3), 1) if total_b > 0 else None,
+    }
+
+    ws_rows: list[dict[str, Any]] = []
+    active_count = 0
+    for wt in res.get("worktrees") or []:
+        if not isinstance(wt, dict):
+            continue
+        mem_mb = round(_safe_float(wt.get("memory")) / 1048576.0, 1)
+        wt_cpu = round(_safe_float(wt.get("cpu")), 1)
+        sessions = wt.get("sessions") if isinstance(wt.get("sessions"), list) else []
+        chats = wt.get("chats") if isinstance(wt.get("chats"), list) else []
+        sess_cnt = len(sessions) + len(chats)
+        if mem_mb > 0 or sess_cnt > 0:
+            active_count += 1
+        if mem_mb <= 0 and sess_cnt == 0:
+            continue
+        top_agent = ""
+        top_chat_mem = -1.0
+        for ch in chats:
+            if not isinstance(ch, dict):
+                continue
+            ch_mem = _safe_float(ch.get("memory"))
+            if ch_mem >= top_chat_mem:
+                top_chat_mem = ch_mem
+                top_agent = redact_text(str(ch.get("agent") or ""))[:24]
+        ws_id = redact_text(str(wt.get("worktreeId") or ""))[:64]
+        ws_name = redact_text(str(wt.get("worktreeName") or ws_id or "workspace"))[:48]
+        repo_name = redact_text(str(wt.get("repoName") or ""))[:32]
+        ws_rows.append(
+            {
+                "worktreeId": ws_id,
+                "worktreeName": ws_name,
+                "repoName": repo_name,
+                "cpuPct": wt_cpu,
+                "memoryMb": mem_mb,
+                "sessionCount": sess_cnt,
+                "topAgent": top_agent,
+            }
+        )
+    ws_rows.sort(key=lambda x: (x["memoryMb"], x["cpuPct"]), reverse=True)
+    return app_info, host_info, ws_rows[:6], active_count
+
+
+def _collect_orca_runtime_and_fleet(
+    paths: DoctorPaths, lang: str, include_fleet: bool = True
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    extra_findings: list[dict[str, Any]] = []
+    ok_local, local_res, local_rt_id, local_err = _run_orca_envelope(
+        paths, ["diagnostics", "memory", "--json"], timeout=10
+    )
+    app_info, host_info, busiest_ws, active_wt = _parse_diagnostics_payload(local_res if ok_local else None)
+
+    if ok_local and app_info["rendererMb"] >= 2200.0:
+        extra_findings.append(
+            {
+                "id": "orca-renderer-bloat",
+                "dimension": "runtime_watchdog",
+                "severity": "warning",
+                "title": tr(
+                    lang,
+                    f"Orca 渲染进程内存偏高 ({app_info['rendererMb']:.0f} MB)",
+                    f"High Orca renderer memory ({app_info['rendererMb']:.0f} MB)",
+                ),
+                "evidence": tr(
+                    lang,
+                    f"Main={app_info['mainMb']:.0f} MB, Renderer={app_info['rendererMb']:.0f} MB, Total={app_info['totalMb']:.0f} MB",
+                    f"Main={app_info['mainMb']:.0f} MB, Renderer={app_info['rendererMb']:.0f} MB, Total={app_info['totalMb']:.0f} MB",
+                ),
+                "fixable": False,
+                "fixAction": None,
+                "fixLabel": None,
+            }
+        )
+
+    try:
+        local_name = socket.gethostname().split(".")[0][:32] or tr(lang, "本机", "This Computer")
+    except OSError:
+        local_name = tr(lang, "本机", "This Computer")
+
+    local_mem_pct = host_info["memoryUsagePercent"]
+    local_cpu_pct = host_info["cpuPercent"]
+    if not ok_local:
+        local_status = "offline"
+    elif (isinstance(local_mem_pct, float) and local_mem_pct >= 88.0) or (
+        isinstance(local_cpu_pct, float) and local_cpu_pct >= 85.0
+    ):
+        local_status = "strained"
+    else:
+        local_status = "online"
+
+    fleet_nodes: list[dict[str, Any]] = [
+        {
+            "id": "local",
+            "name": local_name,
+            "isLocal": True,
+            "status": local_status,
+            "cpuPercent": local_cpu_pct,
+            "memoryUsagePercent": local_mem_pct,
+            "usedMemoryGb": host_info["usedMemoryGb"],
+            "totalMemoryGb": host_info["totalMemoryGb"],
+            "activeWorktrees": active_wt,
+            "orcaAppMb": app_info["totalMb"] if ok_local else None,
+            "note": "" if ok_local else redact_text(local_err)[:120],
+        }
+    ]
+
+    if include_fleet:
+        ok_env, env_res, _, _ = _run_orca_envelope(paths, ["environment", "list", "--json"], timeout=8)
+        raw_envs = env_res.get("environments") if isinstance(env_res, dict) else []
+        candidates: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
+        for env_item in raw_envs if isinstance(raw_envs, list) else []:
+            if not isinstance(env_item, dict):
+                continue
+            eid = str(env_item.get("id") or "").strip()
+            if not eid:
+                continue
+            rt_id = str(env_item.get("runtimeId") or "").strip()
+            if local_rt_id and rt_id and rt_id == local_rt_id:
+                continue
+            dedup_key = rt_id or eid
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            ename = redact_text(str(env_item.get("name") or eid))[:32]
+            candidates.append((eid, ename))
+            if len(candidates) >= 6:
+                break
+
+        def _probe_remote(item: tuple[str, str]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+            eid, ename = item
+            ok_r, r_res, _, r_err = _run_orca_envelope(
+                paths, ["--environment", eid, "diagnostics", "memory", "--json"], timeout=6
+            )
+            if not ok_r:
+                return (
+                    {
+                        "id": eid,
+                        "name": ename,
+                        "isLocal": False,
+                        "status": "offline",
+                        "cpuPercent": None,
+                        "memoryUsagePercent": None,
+                        "usedMemoryGb": None,
+                        "totalMemoryGb": None,
+                        "activeWorktrees": 0,
+                        "orcaAppMb": None,
+                        "note": redact_text(r_err)[:120],
+                    },
+                    None,
+                )
+            r_app, r_host, _, r_active = _parse_diagnostics_payload(r_res)
+            r_mem_pct = r_host["memoryUsagePercent"]
+            r_cpu_pct = r_host["cpuPercent"]
+            r_strained = (isinstance(r_mem_pct, float) and r_mem_pct >= 88.0) or (
+                isinstance(r_cpu_pct, float) and r_cpu_pct >= 85.0
+            )
+            fnd = None
+            if isinstance(r_mem_pct, float) and r_mem_pct >= 90.0:
+                fnd = {
+                    "id": f"fleet-strained-{eid[:8]}",
+                    "dimension": "mac_vitals_and_orphans",
+                    "severity": "warning",
+                    "title": tr(
+                        lang,
+                        f"配对节点 {ename} 内存紧张 ({r_mem_pct:.1f}%)",
+                        f"Paired node {ename} memory strained ({r_mem_pct:.1f}%)",
+                    ),
+                    "evidence": (
+                        f"RAM {r_host['usedMemoryGb']}/{r_host['totalMemoryGb']} GB, activeWT={r_active}"
+                    ),
+                    "fixable": False,
+                    "fixAction": None,
+                    "fixLabel": None,
+                }
+            return (
+                {
+                    "id": eid,
+                    "name": ename,
+                    "isLocal": False,
+                    "status": "strained" if r_strained else "online",
+                    "cpuPercent": r_cpu_pct,
+                    "memoryUsagePercent": r_mem_pct,
+                    "usedMemoryGb": r_host["usedMemoryGb"],
+                    "totalMemoryGb": r_host["totalMemoryGb"],
+                    "activeWorktrees": r_active,
+                    "orcaAppMb": r_app["totalMb"],
+                    "note": "",
+                },
+                fnd,
+            )
+
+        if candidates:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as r_pool:
+                for r_node, r_fnd in r_pool.map(_probe_remote, candidates):
+                    fleet_nodes.append(r_node)
+                    if r_fnd is not None:
+                        extra_findings.append(r_fnd)
+
+    return app_info, busiest_ws, fleet_nodes, extra_findings
+
+
 def run_audit(
-    paths: DoctorPaths, lang: str = "zh", watch_agents: list[str] | None = None
+    paths: DoctorPaths, lang: str = "zh", watch_agents: list[str] | None = None, include_fleet: bool = True
 ) -> dict[str, Any]:
     """Execute read-only 7-dimension Orca ecosystem health check."""
     now_ms = int(time.time() * 1000)
@@ -1842,7 +2107,7 @@ def run_audit(
                 if any(isinstance(ag, dict) and ag.get("status") in ("working", "running", "active") for ag in agents):
                     active_wt_count += 1
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         f_rt = pool.submit(_check_runtime_watchdog, paths, lang, watch_agents)
         f_chat = pool.submit(_check_home_chat_bloat, paths, lang)
         f_auto = pool.submit(_check_automation_health, paths, lang)
@@ -1850,6 +2115,7 @@ def run_audit(
         f_soul = pool.submit(_check_soul_and_groups, paths, lang)
         f_mcp = pool.submit(_check_mcp_privilege_boundary, paths, lang)
         f_mac = pool.submit(_check_mac_vitals_and_orphans, paths, lang)
+        f_fleet = pool.submit(_collect_orca_runtime_and_fleet, paths, lang, include_fleet)
 
         dim_rt, find_rt, rt_vitals = f_rt.result()
         dim_chat, find_chat, bot_vitals = f_chat.result()
@@ -1858,6 +2124,20 @@ def run_audit(
         dim_soul, find_soul = f_soul.result()
         dim_mcp, find_mcp = f_mcp.result()
         dim_mac, find_mac, mac_vitals = f_mac.result()
+        orca_process, busiest_workspaces, fleet_nodes, extra_findings = f_fleet.result()
+
+    for ef in extra_findings:
+        if ef.get("dimension") == "runtime_watchdog":
+            find_rt.append(ef)
+            if dim_rt.get("status") == "ok":
+                dim_rt["status"] = "warning"
+                dim_rt["summary"] = ef["title"]
+            dim_rt.setdefault("details", []).append(ef["evidence"])
+        elif ef.get("dimension") == "mac_vitals_and_orphans":
+            find_mac.append(ef)
+            if dim_mac.get("status") == "ok":
+                dim_mac["status"] = "warning"
+            dim_mac.setdefault("details", []).append(f"{ef['title']} ({ef['evidence']})")
 
     bot_chats = bot_vitals.pop("botChats", [])
     mac_history = mac_vitals.pop("history30m", [])
@@ -1907,6 +2187,9 @@ def run_audit(
             "memoryBuckets": memory_buckets,
             "botChats": bot_chats,
             "automations": auto_telemetry,
+            "orcaProcess": orca_process,
+            "busiestWorkspaces": busiest_workspaces,
+            "fleetNodes": fleet_nodes,
         },
         "findings": findings,
         "dimensions": dimensions,
@@ -2494,6 +2777,7 @@ def main() -> int:
     p_audit.add_argument("--json", action="store_true", help="Output structured JSON.")
     p_audit.add_argument("--lang", choices=["zh", "en"], default="zh", help="Output language (zh or en).")
     p_audit.add_argument("--watch-agents", default="", help="Comma-separated custom LaunchAgent labels to watch.")
+    p_audit.add_argument("--no-fleet", action="store_true", help="Skip paired remote server probes.")
 
     p_ins = sub.add_parser("inspect-chat", help="Read-only deep inspection of a bot Home Chat or session.")
     grp = p_ins.add_mutually_exclusive_group(required=True)
@@ -2513,7 +2797,7 @@ def main() -> int:
 
     if args.cmd == "audit":
         watch_list = [x.strip() for x in str(args.watch_agents or "").split(",") if x.strip()]
-        res = run_audit(paths, lang=args.lang, watch_agents=watch_list)
+        res = run_audit(paths, lang=args.lang, watch_agents=watch_list, include_fleet=not args.no_fleet)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:

@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.1] - 2026-12-08
+
+### Added
+- **Paired Fleet & Active Workspaces Monitoring**: Probes this computer (`Main`, `Renderer`, `Helpers` process breakdown, busiest active worktrees/chats by RAM & CPU) and paired remote Orca servers via `orca environment list --json` and `orca --environment <id> diagnostics memory --json` (zero SSH, automatic `runtimeId` loopback & duplicate filtering).
+- **Last Known Reading Retention**: When a paired remote server drops offline, the panel preserves its most recent known CPU/RAM telemetry and age instead of showing a blank card.
+- **Adaptive Fast/Slow Polling & Monotonic Sleep-Wake Guard**: Panel visibility heartbeats (`doctor.heartbeat`) accelerate refreshes to `15s` while visible and drop back to `60s` (`refreshSeconds`) in the background; monotonic clock jump detection suppresses post-wake notification storms and enforces a 6-alerts/hour cap.
+- **Precise Panel Open & One-Click Test Alert**: `show` command discovers this installation's `pluginKey` via `orca plugin list --json` and calls `orca plugin open <key> --panel doctor`; added **Test Alert** button & `Doctor: Send Test Alert` command to verify OS notification delivery end-to-end.
+- **Native Light & Dark Theme Showcase**: Refined `html.light` palette and added `assets/screenshot-light.png` plus `$schema` validation to `orca-plugin.json`.
+- **Real Orca CLI in GitHub Actions CI**: CI downloads and SHA-512 verifies `orca-ide_1.4.295_amd64.deb` to run `orca plugin types .`, `orca plugin validate . --json`, and `orca plugin test .` alongside Python unit tests.
+
 ## [1.0.1] - 2026-12-08
 
 ### Changed

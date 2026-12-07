@@ -78,6 +78,8 @@ function makeHost(settings: Record<string, unknown> = {}) {
     settings: {
       language: 'zh',
       refreshSeconds: 60,
+      fastRefreshSeconds: 15,
+      monitorPairedServers: true,
       consultBot: 'coordinator',
       notifications: true,
       ...settings,
@@ -98,7 +100,7 @@ test('healthy scan updates status bar with success tone and temperature', async 
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
   )
 
   const res = await activeWorker.request('doctor.snapshot')
@@ -138,7 +140,7 @@ test('error findings emit danger statusBar tone and deduplicate notifications ac
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -201,7 +203,7 @@ test('doctor.fix executes allowlisted fix, triggers rescan, handles failure trut
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -262,7 +264,7 @@ test('doctor.consult routes to fallback bot when doctor bot absent and to orca-d
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -344,7 +346,7 @@ test('doctor.setLanguage switches locale cleanly and empty consultBot falls back
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
   )
 
   // Initial panel locale hint 'zh-CN' -> 'zh', then user switches to 'en'
@@ -394,7 +396,7 @@ test('doctor.proposeBot surfaces ok:false JSON errors without recording proposed
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -402,4 +404,147 @@ test('doctor.proposeBot surfaces ok:false JSON errors without recording proposed
   assert.equal(res.ok, false)
   assert.ok(res.message.includes('simulated failure'))
   assert.equal(host.data().storage['doctor.proposeBotRequestedAt'], undefined)
+})
+
+test('doctor.heartbeat toggles fast polling, doctor.testAlert sends notification, show opens panel, and offline fleet keeps last reading', async () => {
+  const host = makeHost({ language: 'en' })
+  let monoMs = 10_000
+  let wallMs = 1796653000000
+  let remoteOnline = true
+  const cliCalls: string[][] = []
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          orcaBin: '/tmp/fake_orca',
+          pluginVersion: '1.1.1',
+          now: () => wallMs,
+          monoNow: () => monoMs,
+          runCli: async (args) => {
+            cliCalls.push(args)
+            if (args.includes('plugin') && args.includes('list')) {
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  result: {
+                    plugins: [{ pluginKey: 'n9896027.doctor', status: 'running', panels: [{ id: 'doctor' }] }],
+                  },
+                }),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            if (args.includes('plugin') && args.includes('open')) {
+              return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+            }
+            if (args.includes('audit')) {
+              return {
+                stdout: JSON.stringify(
+                  makeSnapshot({
+                    language: 'en',
+                    telemetry: {
+                      macHistory: [],
+                      memoryBuckets: [],
+                      botChats: [],
+                      automations: {
+                        enabledCount: 0,
+                        cronCount: 0,
+                        eventCount: 0,
+                        onceCount: 0,
+                        cronJobs: [],
+                        collidingMinutes: [],
+                      },
+                      fleetNodes: [
+                        {
+                          id: 'local',
+                          name: 'Mac Studio',
+                          isLocal: true,
+                          status: 'online',
+                          cpuPercent: 18,
+                          memoryUsagePercent: 42,
+                          usedMemoryGb: 26.8,
+                          totalMemoryGb: 64,
+                          activeWorktrees: 2,
+                          orcaAppMb: 900,
+                        },
+                        remoteOnline
+                          ? {
+                              id: 'env-build',
+                              name: 'Build Box',
+                              isLocal: false,
+                              status: 'online',
+                              cpuPercent: 34,
+                              memoryUsagePercent: 68,
+                              usedMemoryGb: 10.9,
+                              totalMemoryGb: 16,
+                              activeWorktrees: 1,
+                              orcaAppMb: 420,
+                            }
+                          : {
+                              id: 'env-build',
+                              name: 'Build Box',
+                              isLocal: false,
+                              status: 'offline',
+                              cpuPercent: null,
+                              memoryUsagePercent: null,
+                              usedMemoryGb: null,
+                              totalMemoryGb: null,
+                              activeWorktrees: 0,
+                              orcaAppMb: null,
+                              note: 'timeout',
+                            },
+                      ],
+                    },
+                  }),
+                ),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+  )
+
+  const snap1 = await activeWorker.request('doctor.snapshot')
+  assert.equal(snap1.pluginVersion, '1.1.1')
+  assert.equal(snap1.pollMode, 'fast')
+  assert.equal(snap1.pollIntervalSeconds, 15)
+
+  // Drop heartbeat -> slow mode (60s), restore heartbeat -> fast mode (15s)
+  const hbOff = await activeWorker.request('doctor.heartbeat', { visible: false })
+  assert.equal(hbOff.pollMode, 'slow')
+  assert.equal(hbOff.intervalSeconds, 60)
+  const hbOn = await activeWorker.request('doctor.heartbeat', { visible: true })
+  assert.equal(hbOn.pollMode, 'fast')
+  assert.equal(hbOn.intervalSeconds, 15)
+
+  // Offline fleet node preserves previous reading from cache
+  remoteOnline = false
+  wallMs += 45_000
+  monoMs += 45_000
+  const snap2 = await activeWorker.request('doctor.rescan')
+  const offNode = snap2.telemetry?.fleetNodes?.find((n) => n.id === 'env-build')!
+  assert.equal(offNode.status, 'offline')
+  assert.ok((offNode.lastReadingText || '').includes('RAM 68%'))
+
+  // Test Alert triggers OS notification
+  const alertRes = await activeWorker.request('doctor.testAlert')
+  assert.equal(alertRes.ok, true)
+  assert.equal(alertRes.delivered, true)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+
+  // show command opens panel via `orca plugin open n9896027.doctor --panel doctor`
+  const showMsg = await activeWorker.command('show')
+  assert.ok(String(showMsg).includes('Doctor for Orca'))
+  assert.ok(
+    cliCalls.some(
+      (c) => c.includes('plugin') && c.includes('open') && c.includes('n9896027.doctor') && c.includes('--panel'),
+    ),
+  )
 })

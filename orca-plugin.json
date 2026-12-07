@@ -1,9 +1,10 @@
 {
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.0.1",
-  "description": "Zero-token clinical diagnostics, 1-click self-healing & live telemetry for Orca (with CleanNest hardware integration). 零 Token 常驻生态体检、一键自愈与实时遥测面板。",
+  "version": "1.1.1",
+  "description": "Zero-token 7-dimension clinical diagnostics, paired fleet & active workspace vitals, 1-click self-healing, and CleanNest telemetry for Orca (EN/简体中文). 零 Token 7 维生态体检、配对节点与重度工作区监控、一键自愈与 CleanNest 遥测。",
   "author": {
     "name": "n9896027",
     "url": "https://github.com/n9896027"
@@ -14,20 +15,26 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Doctor for Orca 7-dimension clinical health strip, CleanNest 30m thermal waveform, unified memory spectrum, and one-click self-healing inside Orca"
+    "alt": "Doctor for Orca: 7-dimension audit, paired fleet vitals, CleanNest 30m thermal curve, memory spectrum & 1-click fixes"
   },
   "screenshots": [
     {
       "path": "assets/screenshot-en.png",
-      "alt": "Doctor for Orca English telemetry sidebar panel inside Orca",
-      "caption": "English UI · 7-dimension health matrix, CleanNest 30m thermal curve, unified memory spectrum & bot context gauges",
+      "alt": "Doctor for Orca English dark telemetry sidebar panel inside Orca",
+      "caption": "English Dark · 7-dimension matrix, paired fleet & active workspaces, CleanNest 30m thermal curve & unified memory",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-zh.png",
-      "alt": "Doctor for Orca Simplified Chinese telemetry sidebar panel inside Orca",
-      "caption": "简体中文模式 · 7 维健康灯带、CleanNest 30m 热力波形、统一内存光谱与自动化错峰刻度",
+      "alt": "Doctor for Orca Simplified Chinese dark telemetry sidebar panel inside Orca",
+      "caption": "简体中文深色 · 7 维健康灯带、配对编队节点与工作区负载、CleanNest 热力波形与自动化错峰刻度",
       "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-light.png",
+      "alt": "Doctor for Orca light theme bilingual telemetry panels with fleet and workspace monitoring",
+      "caption": "Light Theme · Adaptive fast/slow polling, Orca app process vitals & bilingual CleanNest integration",
+      "theme": "light"
     }
   ],
   "engines": {
@@ -55,6 +62,11 @@
       {
         "id": "scan",
         "title": "Doctor: Run Ecosystem Health Scan",
+        "when": "global"
+      },
+      {
+        "id": "testAlert",
+        "title": "Doctor: Send Test Alert",
         "when": "global"
       }
     ],
@@ -96,12 +108,28 @@
       },
       {
         "key": "refreshSeconds",
-        "title": "Audit Interval (seconds) / 后台体检周期（秒）",
-        "description": "How often to run the zero-token 7-dimension audit and refresh status bar telemetry (30–600).",
+        "title": "Background Interval (seconds) / 后台巡检周期（秒）",
+        "description": "How often to audit when the sidebar panel is closed (30–600).",
         "type": "integer",
         "default": 60,
         "minimum": 30,
         "maximum": 600
+      },
+      {
+        "key": "fastRefreshSeconds",
+        "title": "Live Panel Interval (seconds) / 面板实时刷新周期（秒）",
+        "description": "How often to refresh telemetry while the Doctor sidebar panel is open (10–60).",
+        "type": "integer",
+        "default": 15,
+        "minimum": 10,
+        "maximum": 60
+      },
+      {
+        "key": "monitorPairedServers",
+        "title": "Monitor Paired Orca Servers / 探测配对远程服务器",
+        "description": "Read CPU, memory and workspace pressure from paired Orca environments over Orca pairing (no SSH).",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "consultBot",

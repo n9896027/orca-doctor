@@ -14,6 +14,7 @@
             <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
             <h1>Doctor</h1>
             <span class="badge" id="statusBadge" data-state="neutral">--</span>
+            <span class="ver-pill" id="versionPill">v1.1.1</span>
           </div>
           <div class="top-actions">
             <span class="stamp" id="scanStamp">--:--:--</span>
@@ -74,6 +75,20 @@
             <div class="guards-bar" id="runtimeGuardsBar"></div>
           </article>
 
+          <article class="tele-card" id="fleetWorkspacesCard">
+            <header class="tele-head">
+              <div class="tele-title-row">
+                <h2 id="fleetWsTitle">Fleet &amp; Active Workspaces</h2>
+                <span class="count-meta" id="fleetWsMeta">--</span>
+              </div>
+            </header>
+            <div class="fleet-grid" id="fleetNodesWrap" hidden></div>
+            <div class="app-proc-strip" id="orcaAppBarWrap"></div>
+            <div class="bot-bars" id="workspacesList">
+              <p class="empty-inline" id="loadingWsNote">Reading Orca &amp; workspace telemetry…</p>
+            </div>
+          </article>
+
           <article class="tele-card" id="botChatsCard">
             <header class="tele-head">
               <div class="tele-title-row">
@@ -121,6 +136,9 @@
           <div class="helper-actions">
             <button type="button" class="btn btn-secondary" id="proposeBotBtn">
               Create Dedicated orca-doctor Bot
+            </button>
+            <button type="button" class="btn btn-ghost" id="testAlertBtn">
+              Test Alert
             </button>
             <button type="button" class="btn btn-ghost" id="copyCliBtn">
               Copy External Rescue CLI

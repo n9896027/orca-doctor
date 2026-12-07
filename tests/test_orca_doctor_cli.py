@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "skills" / "orca-doctor" / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -196,6 +197,104 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertIn("mac_vitals_and_orphans", dim_map)
             self.assertEqual(dim_map["mac_vitals_and_orphans"]["status"], "ok")
             self.assertIn("Install CleanNest", dim_map["mac_vitals_and_orphans"]["summary"])
+
+    def test_collect_fleet_and_busiest_workspaces(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=Path(td),
+                orca_bots_dir=Path(td),
+                codex_config_path=Path(td) / "missing.toml",
+                cleannest_metrics_db=Path(td) / "missing.sqlite3",
+            )
+            local_diag = {
+                "app": {
+                    "main": {"memory": 400 * 1024 * 1024},
+                    "renderer": {"memory": 2400 * 1024 * 1024},
+                    "other": {"memory": 300 * 1024 * 1024},
+                    "memory": 3100 * 1024 * 1024,
+                    "cpu": 18.5,
+                },
+                "host": {
+                    "totalMemory": 32 * (1024**3),
+                    "usedMemory": 16 * (1024**3),
+                    "memoryUsagePercent": 50.0,
+                    "cpuCoreCount": 8,
+                    "loadAverage1m": 2.4,
+                },
+                "worktrees": [
+                    {
+                        "worktreeId": "wt-small",
+                        "worktreeName": "docs-site",
+                        "repoName": "web",
+                        "cpu": 2.0,
+                        "memory": 180 * 1024 * 1024,
+                        "sessions": [{"pid": 100}],
+                        "chats": [],
+                    },
+                    {
+                        "worktreeId": "wt-heavy",
+                        "worktreeName": "core-api",
+                        "repoName": "backend",
+                        "cpu": 64.0,
+                        "memory": 1200 * 1024 * 1024,
+                        "sessions": [],
+                        "chats": [{"agent": "codex", "name": "TOP_SECRET_CHAT_TITLE_DO_NOT_EXPORT", "memory": 900 * 1024 * 1024}],
+                    },
+                ],
+            }
+            envs_payload = {
+                "environments": [
+                    {"id": "env-self", "name": "Self Echo", "runtimeId": "rt-local"},
+                    {"id": "env-rem-1", "name": "Build Box", "runtimeId": "rt-build"},
+                    {"id": "env-rem-dup", "name": "Build Box Dup", "runtimeId": "rt-build"},
+                    {"id": "env-rem-off", "name": "Idle Node", "runtimeId": "rt-off"},
+                ]
+            }
+            remote_diag = {
+                "app": {"memory": 500 * 1024 * 1024, "cpu": 4.0},
+                "host": {
+                    "totalMemory": 16 * (1024**3),
+                    "usedMemory": 14.8 * (1024**3),
+                    "memoryUsagePercent": 92.5,
+                    "cpuCoreCount": 4,
+                    "loadAverage1m": 2.0,
+                },
+                "worktrees": [{"worktreeId": "w1", "memory": 100 * 1024 * 1024, "sessions": [{}], "chats": []}],
+            }
+
+            def fake_env(_paths: cli.DoctorPaths, args: list[str], timeout: int = 10):
+                if args == ["diagnostics", "memory", "--json"]:
+                    return True, local_diag, "rt-local", ""
+                if args == ["environment", "list", "--json"]:
+                    return True, envs_payload, "rt-local", ""
+                if args[:2] == ["--environment", "env-rem-1"]:
+                    return True, remote_diag, "rt-build", ""
+                if args[:2] == ["--environment", "env-rem-off"]:
+                    return False, None, None, "connection refused"
+                raise AssertionError(f"Unexpected call: {args}")
+
+            with mock.patch.object(cli, "_run_orca_envelope", side_effect=fake_env):
+                app_info, ws, fleet, findings = cli._collect_orca_runtime_and_fleet(paths, lang="en", include_fleet=True)
+
+            self.assertAlmostEqual(app_info["rendererMb"], 2400.0, places=1)
+            self.assertEqual([w["worktreeName"] for w in ws], ["core-api", "docs-site"])
+            self.assertEqual(ws[0]["topAgent"], "codex")
+            self.assertNotIn("TOP_SECRET_CHAT_TITLE_DO_NOT_EXPORT", json.dumps(ws))
+
+            node_ids = [n["id"] for n in fleet]
+            # Self-loop and duplicate runtimeId must be excluded
+            self.assertEqual(node_ids, ["local", "env-rem-1", "env-rem-off"])
+            self.assertEqual(fleet[1]["status"], "strained")
+            self.assertEqual(fleet[2]["status"], "offline")
+            finding_ids = {f["id"] for f in findings}
+            self.assertIn("orca-renderer-bloat", finding_ids)
+            self.assertIn("fleet-strained-env-rem-", finding_ids)
+
+            with mock.patch.object(cli, "_run_orca_envelope", side_effect=fake_env):
+                _, _, fleet_local_only, _ = cli._collect_orca_runtime_and_fleet(paths, lang="en", include_fleet=False)
+            self.assertEqual([n["id"] for n in fleet_local_only], ["local"])
 
 
 if __name__ == "__main__":
