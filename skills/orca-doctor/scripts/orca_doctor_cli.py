@@ -202,9 +202,42 @@ def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tu
 def _open_sqlite_ro(db_path: Path) -> sqlite3.Connection | None:
     if not db_path.is_file() or is_protected_path(db_path):
         return None
+    conn: sqlite3.Connection | None = None
     try:
-        return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            has_live_wal = wal_path.exists() and wal_path.stat().st_size > 0
+        except OSError:
+            has_live_wal = True
+        if has_live_wal:
+            return None
+        imm_conn: sqlite3.Connection | None = None
+        try:
+            imm_conn = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=2.0)
+            imm_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return imm_conn
+        except sqlite3.Error:
+            if imm_conn is not None:
+                try:
+                    imm_conn.close()
+                except sqlite3.Error:
+                    pass
+            return None
     except sqlite3.Error:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         return None
 
 
@@ -838,6 +871,28 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         bot_chats.sort(key=lambda x: (-float(x["kb"]), -int(x["items"]), str(x["name"])))
         if fallback_bot_name is None:
             fallback_bot_name = first_regular_name
+    except sqlite3.Error as exc:
+        return (
+            {
+                "id": "home_chat_bloat",
+                "title": tr(lang, "Bot 主聊天与分叉标签", "Bot Home Chats & Fork Tabs"),
+                "status": "warning",
+                "summary": tr(
+                    lang,
+                    "SQLite 暂不可只读访问（可能正在切换 WAL），请稍后重试",
+                    "SQLite temporarily unreadable (likely switching WAL); retry shortly",
+                ),
+                "details": [redact_text(str(exc))],
+            },
+            [],
+            {
+                "botCount": bot_count,
+                "doctorBotExists": doctor_bot_name is not None,
+                "doctorBotName": doctor_bot_name,
+                "fallbackBotName": fallback_bot_name,
+                "botChats": bot_chats,
+            },
+        )
     finally:
         p_conn.close()
         s_conn.close()
@@ -3039,6 +3094,46 @@ def _write_profile_settings_offline(
     }
 
 
+def _relaunch_orca(paths: DoctorPaths) -> tuple[bool, str]:
+    """Relaunch Orca desktop app preferring official `orca open --json`, with macOS app fallback."""
+    if os.environ.get("ORCA_DOCTOR_SKIP_RELAUNCH") == "1":
+        return True, "skipped"
+
+    orca_available = bool(paths.orca_bin and (os.path.isfile(paths.orca_bin) or shutil.which(paths.orca_bin)))
+    if orca_available:
+        for attempt in range(2):
+            rc, out, _ = _run_cmd([paths.orca_bin, "open", "--json"], timeout=25)
+            ok_json = True
+            if out.strip().startswith("{"):
+                try:
+                    parsed = json.loads(out)
+                    if isinstance(parsed, dict) and parsed.get("ok") is False:
+                        ok_json = False
+                except ValueError:
+                    pass
+            if rc == 0 and ok_json:
+                return True, "orca-open"
+            if attempt == 0:
+                time.sleep(1.0)
+
+    if sys.platform == "darwin":
+        app_target = "/Applications/Orca.app" if os.path.isdir("/Applications/Orca.app") else "Orca"
+        _run_cmd(["open", "-a", app_target], timeout=8)
+        time.sleep(1.5)
+        rc_pg, out_pg, _ = _run_cmd(["pgrep", "-x", "Orca"], timeout=4)
+        if rc_pg == 0 and out_pg.strip():
+            return True, "open-app"
+        return False, "failed"
+
+    if orca_available:
+        try:
+            subprocess.Popen([paths.orca_bin, "open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, "orca-open-bg"
+        except OSError:
+            return False, "failed"
+    return False, "failed"
+
+
 def run_tune_settings(
     paths: DoctorPaths,
     mode: str = "preview",
@@ -3117,14 +3212,6 @@ def run_tune_settings(
         except OSError:
             pass
 
-    def _relaunch_orca() -> None:
-        if os.environ.get("ORCA_DOCTOR_SKIP_RELAUNCH") == "1":
-            return
-        if sys.platform == "darwin":
-            _run_cmd(["open", "-a", "Orca"], timeout=8)
-        else:
-            subprocess.Popen([paths.orca_bin, "open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
     if mode == "apply":
         if not changed_keys:
             return {
@@ -3169,7 +3256,7 @@ def run_tune_settings(
             write_res = _write_profile_settings_offline(paths, db_path, tuned_settings, make_backup=True)
         except Exception as exc:
             if restart and was_running:
-                _relaunch_orca()
+                _relaunch_orca(paths)
             return {
                 "ok": False,
                 "mode": "apply",
@@ -3181,16 +3268,24 @@ def run_tune_settings(
                     f"Offline settings write failed: {redact_text(str(exc))}",
                 ),
             }
+        relaunched = False
+        relaunch_method = "none"
         if restart:
-            _relaunch_orca()
+            relaunched, relaunch_method = _relaunch_orca(paths)
         now_s = datetime.datetime.now(tz=local_tz()).strftime("%H:%M:%S")
-        msg_zh = f"于 {now_s} 自动调优 {len(changed_keys)} 项设置并{'重启 Orca' if restart else '写入'}（rev={write_res['revision']}，已备份）"
-        msg_en = f"Auto-tuned {len(changed_keys)} setting group(s) at {now_s}{' with Orca restart' if restart else ''} (rev={write_res['revision']}, backup saved)"
+        if restart and not relaunched:
+            msg_zh = f"于 {now_s} 自动调优 {len(changed_keys)} 项设置（rev={write_res['revision']}，已备份），但未能自动拉起 Orca，请手动打开 Orca 生效"
+            msg_en = f"Auto-tuned {len(changed_keys)} setting group(s) at {now_s} (rev={write_res['revision']}, backup saved), but failed to relaunch Orca automatically; please open Orca manually"
+        else:
+            msg_zh = f"于 {now_s} 自动调优 {len(changed_keys)} 项设置并{'重启 Orca' if restart else '写入'}（rev={write_res['revision']}，已备份）"
+            msg_en = f"Auto-tuned {len(changed_keys)} setting group(s) at {now_s}{' with Orca restart' if restart else ''} (rev={write_res['revision']}, backup saved)"
         _record_last_tune(msg_zh, msg_en, "apply")
         return {
             "ok": True,
             "mode": "apply",
             "applied": True,
+            "relaunched": relaunched,
+            "relaunchMethod": relaunch_method,
             "changedKeys": changed_keys,
             "revision": write_res["revision"],
             "contentHash": write_res["contentHash"],
@@ -3259,7 +3354,7 @@ def run_tune_settings(
             write_res = _write_profile_settings_offline(paths, db_path, restored_settings, make_backup=False)
         except Exception as exc:
             if restart and was_running:
-                _relaunch_orca()
+                _relaunch_orca(paths)
             return {
                 "ok": False,
                 "mode": "restore",
@@ -3270,16 +3365,24 @@ def run_tune_settings(
                     f"Failed to restore settings backup: {redact_text(str(exc))}",
                 ),
             }
+        relaunched = False
+        relaunch_method = "none"
         if restart:
-            _relaunch_orca()
+            relaunched, relaunch_method = _relaunch_orca(paths)
         now_s = datetime.datetime.now(tz=local_tz()).strftime("%H:%M:%S")
-        msg_zh = f"于 {now_s} 从 {latest_bak.name} 精准恢复 settings 备份{'并重启 Orca' if restart else ''}（rev={write_res['revision']}，其他工作区数据未受影响）"
-        msg_en = f"Restored settings row from {latest_bak.name} at {now_s}{' with Orca restart' if restart else ''} (rev={write_res['revision']})"
+        if restart and not relaunched:
+            msg_zh = f"于 {now_s} 从 {latest_bak.name} 精准恢复 settings 备份（rev={write_res['revision']}），但未能自动拉起 Orca，请手动打开 Orca 生效"
+            msg_en = f"Restored settings row from {latest_bak.name} at {now_s} (rev={write_res['revision']}), but failed to relaunch Orca automatically; please open Orca manually"
+        else:
+            msg_zh = f"于 {now_s} 从 {latest_bak.name} 精准恢复 settings 备份{'并重启 Orca' if restart else ''}（rev={write_res['revision']}，其他工作区数据未受影响）"
+            msg_en = f"Restored settings row from {latest_bak.name} at {now_s}{' with Orca restart' if restart else ''} (rev={write_res['revision']})"
         _record_last_tune(msg_zh, msg_en, "restore")
         return {
             "ok": True,
             "mode": "restore",
             "applied": True,
+            "relaunched": relaunched,
+            "relaunchMethod": relaunch_method,
             "restoredFrom": str(latest_bak),
             "revision": write_res["revision"],
             "contentHash": write_res["contentHash"],

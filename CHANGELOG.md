@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.1] - 2026-12-08
+
+### Fixed
+- **Reliable Post-Tune Orca Relaunch (`_relaunch_orca`)**: `tune-settings --restart` now prioritizes official `orca open --json` (with automatic retry and `/Applications/Orca.app` + `pgrep` fallback on macOS) and truthfully reports `relaunched` / `relaunchMethod` status without assuming launch succeeded silently.
+- **WAL Read-Only Fallback & Transient Error Guard**: `_open_sqlite_ro()` safely falls back to `mode=ro&immutable=1` when reading cleanly closed SQLite WAL databases missing `-shm`/`-wal` during Orca restart windows (strictly refusing `immutable=1` whenever a non-empty `-wal` exists), and `_check_home_chat_bloat()` degrades gracefully to a warning instead of crashing `run_audit` on transient `sqlite3.Error`.
+
 ## [1.2.0] - 2026-12-08
 
 ### Added
