@@ -717,6 +717,98 @@ class TestOrcaDoctorCli(unittest.TestCase):
             conn.close()
             self.assertEqual(cur_val["windowMaterial"], "blur")
 
+    def test_open_sqlite_ro_falls_back_to_immutable_when_wal_shm_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sample.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE t (v INTEGER)")
+            conn.execute("INSERT INTO t VALUES (42)")
+            conn.commit()
+            conn.close()
+
+            orig_connect = sqlite3.connect
+
+            class _FailingRoConn:
+                def execute(self, *_args, **_kwargs):
+                    raise sqlite3.OperationalError("unable to open database file")
+
+                def close(self) -> None:
+                    pass
+
+            def fake_connect(database, *args, **kwargs):
+                if isinstance(database, str) and "immutable=1" not in database and "mode=ro" in database:
+                    return _FailingRoConn()
+                return orig_connect(database, *args, **kwargs)
+
+            with mock.patch.object(cli.sqlite3, "connect", side_effect=fake_connect):
+                c_ok = cli._open_sqlite_ro(db_path)
+                self.assertIsNotNone(c_ok)
+                assert c_ok is not None
+                val = c_ok.execute("SELECT v FROM t").fetchone()[0]
+                c_ok.close()
+                self.assertEqual(val, 42)
+
+                # Refuse immutable=1 whenever non-empty -wal exists
+                wal_path = Path(f"{db_path}-wal")
+                wal_path.write_bytes(b"pending-wal-frames")
+                c_refused = cli._open_sqlite_ro(db_path)
+                self.assertIsNone(c_refused)
+
+    def test_relaunch_orca_prefers_orca_open_and_falls_back_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "orca"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            paths = cli.DoctorPaths(
+                orca_bin=str(fake_bin),
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+
+            prev_rel = os.environ.pop("ORCA_DOCTOR_SKIP_RELAUNCH", None)
+            try:
+                calls: list[list[str]] = []
+
+                def fake_ok(cmd: list[str], timeout: int = 10):
+                    calls.append(cmd)
+                    return 0, '{"ok":true}', ""
+
+                with mock.patch.object(cli, "_run_cmd", side_effect=fake_ok):
+                    ok1, method1 = cli._relaunch_orca(paths)
+                self.assertTrue(ok1)
+                self.assertEqual(method1, "orca-open")
+                self.assertEqual(calls[0], [str(fake_bin), "open", "--json"])
+
+                # Fallback to macOS `open -a` when `orca open` fails twice
+                calls.clear()
+
+                def fake_fallback(cmd: list[str], timeout: int = 10):
+                    calls.append(cmd)
+                    if cmd[:2] == [str(fake_bin), "open"]:
+                        return 1, '{"ok":false}', "timeout"
+                    if cmd[:2] == ["open", "-a"]:
+                        return 0, "", ""
+                    if cmd[:2] == ["pgrep", "-x"]:
+                        return 0, "99123\n", ""
+                    return 1, "", ""
+
+                with (
+                    mock.patch.object(cli.sys, "platform", "darwin"),
+                    mock.patch.object(cli.time, "sleep", return_value=None),
+                    mock.patch.object(cli, "_run_cmd", side_effect=fake_fallback),
+                ):
+                    ok2, method2 = cli._relaunch_orca(paths)
+                self.assertTrue(ok2)
+                self.assertEqual(method2, "open-app")
+                self.assertTrue(any(c[:2] == ["open", "-a"] for c in calls))
+            finally:
+                if prev_rel is not None:
+                    os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = prev_rel
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
