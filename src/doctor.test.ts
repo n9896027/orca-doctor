@@ -100,7 +100,7 @@ test('healthy scan updates status bar with success tone and temperature', async 
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
   )
 
   const res = await activeWorker.request('doctor.snapshot')
@@ -140,7 +140,7 @@ test('error findings emit danger statusBar tone and deduplicate notifications ac
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -203,7 +203,7 @@ test('doctor.fix executes allowlisted fix, triggers rescan, handles failure trut
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -264,7 +264,7 @@ test('doctor.consult routes to fallback bot when doctor bot absent and to orca-d
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -346,7 +346,7 @@ test('doctor.setLanguage switches locale cleanly and empty consultBot falls back
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
   )
 
   // Initial panel locale hint 'zh-CN' -> 'zh', then user switches to 'en'
@@ -396,7 +396,7 @@ test('doctor.proposeBot surfaces ok:false JSON errors without recording proposed
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
   )
 
   await activeWorker.request('doctor.snapshot')
@@ -508,7 +508,7 @@ test('doctor.heartbeat toggles fast polling, doctor.testAlert sends notification
         }),
       deactivate,
     },
-    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'testAlert'] },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
   )
 
   const snap1 = await activeWorker.request('doctor.snapshot')
@@ -547,4 +547,215 @@ test('doctor.heartbeat toggles fast polling, doctor.testAlert sends notification
       (c) => c.includes('plugin') && c.includes('open') && c.includes('n9896027.doctor') && c.includes('--panel'),
     ),
   )
+})
+
+test('doctor.optimize and optimize command execute optimize_all:safe, return steps, and respect fixLock', async () => {
+  const host = makeHost({ language: 'zh' })
+  let optimized = false
+  let releaseSlowOpt: (() => void) | null = null
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return {
+                stdout: JSON.stringify(
+                  makeSnapshot({
+                    telemetry: {
+                      macHistory: [],
+                      memoryBuckets: [],
+                      botChats: [],
+                      automations: {
+                        enabledCount: 0,
+                        cronCount: 0,
+                        eventCount: 0,
+                        onceCount: 0,
+                        cronJobs: [],
+                        collidingMinutes: [],
+                      },
+                      optimizer: {
+                        score: optimized ? 82 : 45,
+                        level: optimized ? 'smooth' : 'strained',
+                        summary: optimized ? '已精简' : '可优化 1 项',
+                        actionableCount: optimized ? 0 : 1,
+                        totalReclaimMb: optimized ? 0 : 12.5,
+                        warnSettingsCount: 1,
+                        metrics: {
+                          totalTabs: 12,
+                          agentTabs: 8,
+                          busiestTabWorkspace: 'core',
+                          busiestTabCount: 5,
+                          sessionDbMb: 40,
+                          sessionWalMb: 4,
+                          aiVaultDbMb: 10,
+                          mainMb: 320,
+                          rendererMb: 410,
+                          idleRepoCount: 0,
+                          rotatedLogMb: optimized ? 0 : 12.5,
+                          releasableWorkerCount: 0,
+                        },
+                        autoActions: [],
+                        settingChecks: [],
+                      },
+                    },
+                  }),
+                ),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            if (args.includes('fix')) {
+              const idx = args.indexOf('--action')
+              const act = args[idx + 1]
+              if (act === 'optimize_all:safe' && !optimized) {
+                await new Promise<void>((resolve) => {
+                  releaseSlowOpt = resolve
+                })
+                optimized = true
+                return {
+                  stdout: JSON.stringify({
+                    ok: true,
+                    action: act,
+                    appliedCount: 1,
+                    totalReclaimedMb: 12.5,
+                    steps: [{ action: 'trim_rotated_logs:auto', ok: true, message: '已归档', reclaimedMb: 12.5 }],
+                    message: '已完成 1/1 项在线安全优化（累计释放 12.5 MB）',
+                  }),
+                  stderr: '',
+                  exitCode: 0,
+                }
+              }
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  action: act,
+                  appliedCount: 0,
+                  totalReclaimedMb: 0,
+                  steps: [],
+                  message: '当前所有可在线优化项目均已处于精简状态',
+                }),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+
+  // Concurrent doctor.fix must be rejected cleanly while doctor.optimize holds fixLock
+  const optPromise = activeWorker.request('doctor.optimize', {})
+  const concurrentFix = await activeWorker.request('doctor.fix', { action: 'dedupe_automation_triggers:auto_1' })
+  assert.equal(concurrentFix.ok, false)
+  assert.ok(concurrentFix.message.includes('进行中'))
+
+  releaseSlowOpt?.()
+  const optRes = await optPromise
+  assert.equal(optRes.ok, true)
+  assert.equal(optRes.action, 'optimize_all:safe')
+  assert.equal(optRes.appliedCount, 1)
+  assert.equal(optRes.totalReclaimedMb, 12.5)
+  assert.equal(optRes.steps?.length, 1)
+  assert.equal(optRes.snapshot?.telemetry?.optimizer?.score, 82)
+  assert.ok(activeWorker.posts.some((p) => p.event === 'doctor.updated'))
+
+  // Global optimize command invokes the same safe path
+  const cmdMsg = await activeWorker.command('optimize')
+  assert.ok(String(cmdMsg).includes('精简'))
+})
+
+test('doctor.tuneSettings previews changes, spawns detached helper with --restart, handles clean state, and respects fixLock', async () => {
+  const host = makeHost({ language: 'zh' })
+  let needsTune = true
+  let hasBackup = true
+  const detachedCalls: Array<{ cmd: string; args: string[] }> = []
+  let releaseAudit: (() => void) | null = null
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          spawnDetached: (cmd, args) => {
+            detachedCalls.push({ cmd, args })
+          },
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(makeSnapshot()), stderr: '', exitCode: 0 }
+            }
+            if (args.includes('tune-settings') && args.includes('--preview')) {
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  mode: 'preview',
+                  changedKeys: needsTune ? ['visual_blur', 'pr_auto_refresh'] : [],
+                  canRestore: hasBackup,
+                }),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            if (args.includes('fix')) {
+              await new Promise<void>((resolve) => {
+                releaseAudit = resolve
+              })
+              return { stdout: JSON.stringify({ ok: true, message: 'done' }), stderr: '', exitCode: 0 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    {
+      host,
+      events: ['agent.status.changed', 'workspace.changed'],
+      commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'],
+    },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+
+  // 1. Apply spawns detached tune-settings with --apply --restart --detached-delay 1.2
+  const applyRes = await activeWorker.request('doctor.tuneSettings', { mode: 'apply' })
+  assert.equal(applyRes.ok, true)
+  assert.equal(applyRes.scheduled, true)
+  assert.equal(applyRes.mode, 'apply')
+  assert.deepEqual(applyRes.changedKeys, ['visual_blur', 'pr_auto_refresh'])
+  assert.equal(detachedCalls.length, 1)
+  assert.ok(detachedCalls[0].args.includes('--apply'))
+  assert.ok(detachedCalls[0].args.includes('--restart'))
+  assert.ok(detachedCalls[0].args.includes('--detached-delay'))
+
+  // 2. Restore spawns detached tune-settings --restore
+  const restRes = await activeWorker.request('doctor.tuneSettings', { mode: 'restore' })
+  assert.equal(restRes.ok, true)
+  assert.equal(restRes.scheduled, true)
+  assert.equal(restRes.mode, 'restore')
+  assert.equal(detachedCalls.length, 2)
+  assert.ok(detachedCalls[1].args.includes('--restore'))
+
+  // 3. When nothing needs tuning, do not schedule restart
+  needsTune = false
+  const noopRes = await activeWorker.request('doctor.tuneSettings', { mode: 'apply' })
+  assert.equal(noopRes.ok, true)
+  assert.equal(noopRes.scheduled, false)
+  assert.equal(detachedCalls.length, 2)
+
+  // 4. Concurrent fixLock blocks doctor.tuneSettings cleanly
+  needsTune = true
+  const slowFix = activeWorker.request('doctor.fix', { action: 'dedupe_automation_triggers:auto_1' })
+  const blocked = await activeWorker.request('doctor.tuneSettings', { mode: 'apply' })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.scheduled, false)
+  assert.ok(blocked.message.includes('进行中'))
+  releaseAudit?.()
+  await slowFix
 })

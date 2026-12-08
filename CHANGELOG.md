@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0] - 2026-12-08
+
+### Added
+- **1-Click Performance Optimizer (`doctor.optimize` & `Doctor: 1-Click Safe Optimize`)**: Adds a dedicated smoothness score (0–100), compact UI/DB/tab pressure metrics (`unifiedTabs`, `agent-session-domain.db`, `ai-vault/session-search.sqlite`, `Main` / `Renderer` footprint), 5 zero-disruption online cleanup actions (archiving rotated logs & excess DB backups to Trash while keeping 2 newest, hiding clean stale Git repos inactive ≥14d via `orca repo hide`, releasing official `reclaimable` worker terminals, running previewed workspace cleanup, and sweeping `ps`-verified `ppid=1` orphans), plus the `optimize_all:safe` batch action and `optimize` CLI subcommand.
+- **Offline Auto-Tune for 5 Client Settings with Precision Rollback (`doctor.tuneSettings` & `Doctor: Apply 5 Performance Settings & Restart Orca`)**: Reads the 6 high-impact Orca client settings from `profile-state.db` and safely updates the 5 persistent settings (`windowMaterial: "off"`, `windowBackgroundBlur: false`, `reduceVisualEffects: true`, `aiVaultSearch.historyDays: 30`, `nativeChatIdleStopMinutes: 10`, `experimentalAgentHibernation: true`, `agentHibernationIdleMs: 600000`, `showGitIgnoredFiles: false`, `prAutoRefresh: "off"`) using a fail-closed graceful `Orca` quit → `sqlite3.Connection.backup()` → single-row update with SHA-256 `content_hash` & `revision` bump → `wal_checkpoint(TRUNCATE)` & `integrity_check` → automatic relaunch. Includes inline confirmation and `--restore` rollback that restores only the `settings` document without rewinding other workspaces or chats.
+- **Bilingual Dark/Light UI & Expanded Tests**: Adds the Performance Optimizer panel card with live client setting lights and confirmation toolbar in `en`/`zh` and dark/light themes, plus Python (`tests/test_orca_doctor_cli.py`) and TypeScript (`src/doctor.test.ts`) coverage.
+
 ## [1.1.1] - 2026-12-08
 
 ### Added

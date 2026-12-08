@@ -14,7 +14,7 @@
             <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
             <h1>Doctor</h1>
             <span class="badge" id="statusBadge" data-state="neutral">--</span>
-            <span class="ver-pill" id="versionPill">v1.1.1</span>
+            <span class="ver-pill" id="versionPill">v1.2.0</span>
           </div>
           <div class="top-actions">
             <span class="stamp" id="scanStamp">--:--:--</span>
@@ -36,6 +36,27 @@
           <div id="findingsBody" class="findings-list">
             <p class="empty-note" id="loadingFindingsNote">Collecting 7-dimension runtime baseline…</p>
           </div>
+        </section>
+
+        <section class="section optimizer-card" id="optimizerSection" aria-labelledby="optimizerTitle">
+          <div class="opt-head">
+            <div class="opt-title-group">
+              <h2 id="optimizerTitle">Performance Optimizer</h2>
+              <span class="opt-score-pill" id="optimizerScorePill" data-level="moderate">-- / 100</span>
+            </div>
+            <button type="button" class="btn btn-primary" id="optimizeAllBtn" disabled>⚡ 1-Click Optimize</button>
+          </div>
+          <p class="opt-summary" id="optimizerSummary">Analyzing UI lag, session DB &amp; idle repos…</p>
+          <div class="opt-metrics-strip" id="optimizerMetricsStrip"></div>
+          <div class="opt-actions-list" id="optimizerActionsList"></div>
+          <details class="opt-settings-details" id="optimizerSettingsDetails">
+            <summary class="opt-settings-summary">
+              <span id="optimizerSettingsSummaryText">Client Performance Settings Audit</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="opt-settings-toolbar" id="optimizerSettingsToolbar" hidden></div>
+            <div class="opt-settings-list" id="optimizerSettingsList"></div>
+          </details>
         </section>
 
         <section class="telemetry-deck" aria-label="Live Runtime Telemetry">

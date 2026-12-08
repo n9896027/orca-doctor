@@ -27,6 +27,10 @@ const fixingActions = new Set()
 const failedFixMessages = new Map()
 const openDimensions = new Set()
 let autoOpenedOnLoad = false
+let optimizingAction = ''
+let optimizerSettingsAutoOpened = false
+let confirmTuneMode = ''
+let tuningSettings = false
 
 const I18N = {
   zh: {
@@ -142,6 +146,36 @@ const I18N = {
     cliCopied: '已复制外部终端急救命令（Orca 卡死时可直接粘贴到任意终端/T3 Code 运行）：',
     cliFallback: '请复制以下外部终端急救命令：',
     snapshotErr: (e) => `读取体检数据失败：${e}`,
+    optTitle: '流畅度体检与一键优化',
+    optScoreText: (s) => `${s} / 100`,
+    optAllBtn: '⚡ 一键安全优化',
+    optAllBusy: '优化并复检中…',
+    optAllCleanBtn: '在线项已精简',
+    optStepRun: '执行',
+    optStepBusy: '执行中…',
+    optReversible: '可逆',
+    optMetricsTabs: (t, a, busiest, bc) =>
+      busiest ? `标签 ${t}（Agent ${a} · ${busiest} ${bc}）` : `标签 ${t}（Agent ${a}）`,
+    optMetricsProc: (m, r) => `Main ${Math.round(m)}M · 渲染 ${Math.round(r)}M`,
+    optMetricsDb: (db, wal, vault) => `Session DB ${(db + wal).toFixed(0)}M · Vault ${vault.toFixed(0)}M`,
+    optOnlineLean: '暂无可在线一键清理的冗余项（旧日志/闲置仓/滞留终端均为 0）。',
+    optSettingsWarnSummary: (w, tot) => `客户端流畅度设置核查：${w}/${tot} 项建议调整（改后自动变绿）`,
+    optSettingsOkSummary: (tot) => `客户端流畅度设置核查：${tot}/${tot} 项已达推荐状态`,
+    optSettingCur: '当前',
+    optSettingRec: '建议',
+    optOkDefault: '安全优化已完成并复检。',
+    optErrDefault: '安全优化未全部完成，请查看详情。',
+    optCallErr: (e) => `优化调用异常：${e}`,
+    tuneBtnApply: (n) => `⚡ 一键自动改 ${n} 项设置并重启 Orca`,
+    tuneBtnRestore: '↩ 恢复设置备份',
+    tuneAllDone: '5 项客户端性能设置均已达到流畅推荐值（标签页请按需手动清理）',
+    tuneBusy: '正在校验并重启 Orca…',
+    tuneConfirmApplyMsg: '将先备份 profile-state.db，优雅退出 Orca 并写入推荐设置后自动重开（约 3–5 秒，保留所有标签；在途任务会被中断）：',
+    tuneConfirmRestoreMsg: '将仅回滚 settings 配置至最近备份并优雅重启 Orca（不影响工作区与聊天记录）：',
+    tuneConfirmApplyBtn: '确认重启并应用',
+    tuneConfirmRestoreBtn: '确认恢复并重启',
+    tuneCancelBtn: '取消',
+    tuneCallErr: (e) => `自动调优调用失败：${e}`,
   },
   en: {
     statusLabels: { healthy: 'Healthy', warning: 'Warning', error: 'Critical', neutral: 'Scanning' },
@@ -256,6 +290,36 @@ const I18N = {
     cliCopied: 'Copied external rescue command (run outside Orca if it freezes):',
     cliFallback: 'Copy this external rescue CLI command:',
     snapshotErr: (e) => `Failed to load audit snapshot: ${e}`,
+    optTitle: 'Performance Optimizer',
+    optScoreText: (s) => `${s} / 100`,
+    optAllBtn: '⚡ 1-Click Optimize',
+    optAllBusy: 'Optimizing…',
+    optAllCleanBtn: 'All Clean',
+    optStepRun: 'Run',
+    optStepBusy: 'Running…',
+    optReversible: 'Reversible',
+    optMetricsTabs: (t, a, busiest, bc) =>
+      busiest ? `Tabs ${t} (${a} agent · ${busiest} ${bc})` : `Tabs ${t} (${a} agent)`,
+    optMetricsProc: (m, r) => `Main ${Math.round(m)}M · Rend ${Math.round(r)}M`,
+    optMetricsDb: (db, wal, vault) => `Session DB ${(db + wal).toFixed(0)}M · Vault ${vault.toFixed(0)}M`,
+    optOnlineLean: 'No safe online cleanups pending (rotated logs, stale repos & reclaimable workers are clear).',
+    optSettingsWarnSummary: (w, tot) => `Client Performance Settings: ${w}/${tot} recommended to tune (auto-updates)`,
+    optSettingsOkSummary: (tot) => `Client Performance Settings: ${tot}/${tot} optimal`,
+    optSettingCur: 'Now',
+    optSettingRec: 'Target',
+    optOkDefault: 'Safe optimization complete and re-verified.',
+    optErrDefault: 'Optimization did not finish cleanly.',
+    optCallErr: (e) => `Optimize call failed: ${e}`,
+    tuneBtnApply: (n) => `⚡ Auto-Tune ${n} Setting(s) & Restart Orca`,
+    tuneBtnRestore: '↩ Restore Settings Backup',
+    tuneAllDone: 'All 5 client performance settings are optimal (close extra tabs manually if needed)',
+    tuneBusy: 'Scheduling Orca restart…',
+    tuneConfirmApplyMsg: 'Will backup profile-state.db, gracefully quit Orca, write tuned settings, and relaunch (~3–5s; interrupts active tasks, keeps tabs):',
+    tuneConfirmRestoreMsg: 'Will restore only the settings row from the latest backup and gracefully restart Orca (chats & workspaces kept):',
+    tuneConfirmApplyBtn: 'Confirm Restart & Apply',
+    tuneConfirmRestoreBtn: 'Confirm Restore & Restart',
+    tuneCancelBtn: 'Cancel',
+    tuneCallErr: (e) => `Auto-tune failed: ${e}`,
   },
 }
 
@@ -305,6 +369,7 @@ function applyStaticLabels() {
   $('langBtn').textContent = dict.langSwitchLabel
   $('rescanBtn').textContent = scanning ? dict.rescanBusy : dict.rescanBtn
   $('findingsTitle').textContent = dict.findingsTitle
+  if ($('optimizerTitle')) $('optimizerTitle').textContent = dict.optTitle
   $('thermalTitle').textContent = dict.thermalTitle
   $('legTempLbl').textContent = dict.legTemp
   $('legCpuLbl').textContent = dict.legCpu
@@ -1083,6 +1148,164 @@ function renderFleetAndWorkspaces(snap) {
     .join('')
 }
 
+function renderOptimizer(snap) {
+  const dict = t()
+  const sec = $('optimizerSection')
+  if (!sec) return
+  const opt = snap.telemetry?.optimizer
+  if (!opt) {
+    sec.hidden = true
+    return
+  }
+  sec.hidden = false
+
+  const scorePill = $('optimizerScorePill')
+  if (scorePill) {
+    scorePill.textContent = dict.optScoreText(opt.score ?? '--')
+    scorePill.dataset.level = opt.level || 'moderate'
+  }
+
+  const summaryEl = $('optimizerSummary')
+  if (summaryEl) {
+    summaryEl.textContent = opt.summary || ''
+  }
+
+  const actions = Array.isArray(opt.autoActions) ? opt.autoActions : []
+  const busy = Boolean(optimizingAction)
+  const allBtn = $('optimizeAllBtn')
+  if (allBtn) {
+    if (busy) {
+      allBtn.disabled = true
+      allBtn.textContent = dict.optAllBusy
+    } else if (!actions.length) {
+      allBtn.disabled = true
+      allBtn.textContent = dict.optAllCleanBtn
+    } else {
+      allBtn.disabled = false
+      allBtn.textContent = dict.optAllBtn
+    }
+  }
+
+  const m = opt.metrics || {}
+  const metricsEl = $('optimizerMetricsStrip')
+  if (metricsEl) {
+    const chips = [
+      dict.optMetricsTabs(m.totalTabs ?? 0, m.agentTabs ?? 0, m.busiestTabWorkspace, m.busiestTabCount ?? 0),
+      dict.optMetricsProc(m.mainMb ?? 0, m.rendererMb ?? 0),
+      dict.optMetricsDb(m.sessionDbMb ?? 0, m.sessionWalMb ?? 0, m.aiVaultDbMb ?? 0),
+    ]
+    metricsEl.innerHTML = chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')
+  }
+
+  const actList = $('optimizerActionsList')
+  if (actList) {
+    if (!actions.length) {
+      actList.innerHTML = `<div class="opt-lean-bar"><span class="all-clear-dot" aria-hidden="true"></span><span>${escapeHtml(dict.optOnlineLean)}</span></div>`
+    } else {
+      actList.innerHTML = actions
+        .map((a) => {
+          const isThisBusy = optimizingAction === a.action || optimizingAction === 'optimize_all:safe'
+          const revTag = a.reversible ? `<span class="opt-rev-tag">${escapeHtml(dict.optReversible)}</span>` : ''
+          const btnTxt = isThisBusy ? dict.optStepBusy : dict.optStepRun
+          return `
+            <div class="opt-action-row">
+              <div class="opt-action-info">
+                <div class="opt-action-title-row">
+                  <span class="opt-action-title">${escapeHtml(a.title)}</span>
+                  ${revTag}
+                </div>
+                <p class="opt-action-detail">${escapeHtml(a.detail)}</p>
+              </div>
+              <button type="button" class="btn btn-secondary opt-step-btn" data-opt-action="${escapeHtml(a.action)}" ${busy ? 'disabled' : ''}>${escapeHtml(btnTxt)}</button>
+            </div>
+          `
+        })
+        .join('')
+    }
+  }
+
+  const checks = Array.isArray(opt.settingChecks) ? opt.settingChecks : []
+  const warnCnt = checks.filter((c) => c.status === 'warn').length
+  const detailsEl = $('optimizerSettingsDetails')
+  const summaryTextEl = $('optimizerSettingsSummaryText')
+  const settingsListEl = $('optimizerSettingsList')
+  if (summaryTextEl) {
+    summaryTextEl.textContent =
+      warnCnt > 0 ? dict.optSettingsWarnSummary(warnCnt, checks.length) : dict.optSettingsOkSummary(checks.length)
+  }
+  if (detailsEl && !optimizerSettingsAutoOpened) {
+    detailsEl.open = warnCnt > 0
+    optimizerSettingsAutoOpened = true
+  }
+
+  const toolbarEl = $('optimizerSettingsToolbar')
+  if (toolbarEl) {
+    const tunableCnt = Number(opt.tunableSettingsCount ?? checks.filter((c) => c.id !== 'tab_bloat' && c.status === 'warn').length)
+    const canRestore = Boolean(opt.canRestoreSettings)
+    const lastTune = opt.lastTuneSummary || ''
+    if (tunableCnt === 0 && !canRestore && !lastTune) {
+      toolbarEl.hidden = true
+      toolbarEl.innerHTML = ''
+    } else {
+      toolbarEl.hidden = false
+      let html = ''
+      if (confirmTuneMode === 'apply' || confirmTuneMode === 'restore') {
+        const isRest = confirmTuneMode === 'restore'
+        const msg = isRest ? dict.tuneConfirmRestoreMsg : dict.tuneConfirmApplyMsg
+        const yesLbl = tuningSettings ? dict.tuneBusy : (isRest ? dict.tuneConfirmRestoreBtn : dict.tuneConfirmApplyBtn)
+        html += `
+          <div class="opt-tune-confirm">
+            <p class="opt-tune-note">${escapeHtml(msg)}</p>
+            <div class="opt-tune-actions">
+              <button type="button" class="btn btn-warn-confirm" data-tune-confirm="${escapeHtml(confirmTuneMode)}" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(yesLbl)}</button>
+              <button type="button" class="btn btn-ghost" data-tune-cancel="1" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(dict.tuneCancelBtn)}</button>
+            </div>
+          </div>
+        `
+      } else {
+        const applyBtn =
+          tunableCnt > 0
+            ? `<button type="button" class="btn btn-primary" data-tune-arm="apply" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(tuningSettings ? dict.tuneBusy : dict.tuneBtnApply(tunableCnt))}</button>`
+            : `<span class="opt-tune-done">${escapeHtml(dict.tuneAllDone)}</span>`
+        const restoreBtn = canRestore
+          ? `<button type="button" class="btn btn-ghost" data-tune-arm="restore" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(dict.tuneBtnRestore)}</button>`
+          : ''
+        html += `<div class="opt-tune-row">${applyBtn}${restoreBtn}</div>`
+      }
+      if (lastTune) {
+        html += `<div class="opt-tune-last">${escapeHtml(lastTune)}</div>`
+      }
+      toolbarEl.innerHTML = html
+    }
+  }
+
+  if (settingsListEl) {
+    settingsListEl.innerHTML = checks
+      .map((c) => {
+        const isWarn = c.status === 'warn'
+        const dotCls = isWarn ? 'is-warn' : 'is-ok'
+        const glyph = isWarn ? '!' : '✓'
+        const recHtml = isWarn
+          ? `<div class="opt-setting-rec">${escapeHtml(dict.optSettingRec)}: ${escapeHtml(c.recommended)}</div>`
+          : ''
+        return `
+          <div class="opt-setting-row ${dotCls}">
+            <span class="opt-setting-glyph ${dotCls}" aria-hidden="true">${glyph}</span>
+            <div class="opt-setting-body">
+              <div class="opt-setting-top">
+                <span class="opt-setting-title">${escapeHtml(c.title)}</span>
+                <span class="opt-setting-cur">${escapeHtml(c.current)}</span>
+              </div>
+              ${recHtml}
+              <div class="opt-setting-path">${escapeHtml(c.path)}</div>
+            </div>
+          </div>
+        `
+      })
+      .join('')
+  }
+}
+
 function renderAll(snap) {
   snapshot = snap
   if (snap.language === 'zh' || snap.language === 'en') {
@@ -1092,7 +1315,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.1.1'
+    const ver = snap.pluginVersion || '1.2.0'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -1102,6 +1325,7 @@ function renderAll(snap) {
   }
   renderHeaderAndMatrix(snap)
   renderFindings(snap)
+  renderOptimizer(snap)
   renderThermalChart(snap)
   renderMemoryAndGuards(snap)
   renderFleetAndWorkspaces(snap)
@@ -1204,6 +1428,40 @@ async function doFix(action) {
   }
 }
 
+async function doOptimize(action = 'optimize_all:safe') {
+  if (!action || optimizingAction || !api?.plugin) return
+  optimizingAction = action
+  if (snapshot) renderOptimizer(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.optimize', { action })
+    if (res?.snapshot) renderAll(res.snapshot)
+    const dict = t()
+    showBanner(res?.ok ? 'ok' : 'err', res?.message || (res?.ok ? dict.optOkDefault : dict.optErrDefault))
+  } catch (err) {
+    showBanner('err', t().optCallErr(err?.message || String(err)))
+  } finally {
+    optimizingAction = ''
+    if (snapshot) renderOptimizer(snapshot)
+  }
+}
+
+async function doTuneSettings(mode) {
+  if (!mode || tuningSettings || !api?.plugin) return
+  tuningSettings = true
+  if (snapshot) renderOptimizer(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.tuneSettings', { mode })
+    confirmTuneMode = ''
+    if (res?.snapshot) renderAll(res.snapshot)
+    showBanner(res?.ok ? 'ok' : 'err', res?.message || 'OK')
+  } catch (err) {
+    showBanner('err', t().tuneCallErr(err?.message || String(err)))
+  } finally {
+    tuningSettings = false
+    if (snapshot) renderOptimizer(snapshot)
+  }
+}
+
 async function doConsult(symptom, findingId) {
   if (consulting || !api?.plugin) return
   const dict = t()
@@ -1284,6 +1542,42 @@ async function doTestAlert() {
 
 $('langBtn').addEventListener('click', () => void doToggleLanguage())
 $('rescanBtn').addEventListener('click', () => void doRescan())
+if ($('optimizeAllBtn')) {
+  $('optimizeAllBtn').addEventListener('click', () => void doOptimize('optimize_all:safe'))
+}
+if ($('optimizerActionsList')) {
+  $('optimizerActionsList').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-opt-action]')
+    if (btn && btn.dataset.optAction) {
+      void doOptimize(btn.dataset.optAction)
+    }
+  })
+}
+if ($('optimizerSettingsDetails')) {
+  $('optimizerSettingsDetails').addEventListener('toggle', () => {
+    optimizerSettingsAutoOpened = true
+  })
+}
+if ($('optimizerSettingsToolbar')) {
+  $('optimizerSettingsToolbar').addEventListener('click', (e) => {
+    const armBtn = e.target.closest('[data-tune-arm]')
+    if (armBtn && armBtn.dataset.tuneArm) {
+      confirmTuneMode = armBtn.dataset.tuneArm
+      if (snapshot) renderOptimizer(snapshot)
+      return
+    }
+    const cancelBtn = e.target.closest('[data-tune-cancel]')
+    if (cancelBtn) {
+      confirmTuneMode = ''
+      if (snapshot) renderOptimizer(snapshot)
+      return
+    }
+    const confirmBtn = e.target.closest('[data-tune-confirm]')
+    if (confirmBtn && confirmBtn.dataset.tuneConfirm) {
+      void doTuneSettings(confirmBtn.dataset.tuneConfirm)
+    }
+  })
+}
 $('proposeBotBtn').addEventListener('click', () => void doProposeBot())
 if ($('testAlertBtn')) $('testAlertBtn').addEventListener('click', () => void doTestAlert())
 $('copyCliBtn').addEventListener('click', () => void copyEmergencyCmd())
