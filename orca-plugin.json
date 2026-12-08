@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.1.1",
-  "description": "Zero-token 7-dimension clinical diagnostics, paired fleet & active workspace vitals, 1-click self-healing, and CleanNest telemetry for Orca (EN/简体中文). 零 Token 7 维生态体检、配对节点与重度工作区监控、一键自愈与 CleanNest 遥测。",
+  "version": "1.2.0",
+  "description": "Zero-token 7-dimension clinical diagnostics, 1-click performance optimizer, paired fleet & workspace vitals, self-healing, and CleanNest telemetry for Orca (EN/简体中文). 零 Token 7 维生态体检、一键性能优化、配对节点监控与 CleanNest 遥测。",
   "author": {
     "name": "n9896027",
     "url": "https://github.com/n9896027"
@@ -62,6 +62,16 @@
       {
         "id": "scan",
         "title": "Doctor: Run Ecosystem Health Scan",
+        "when": "global"
+      },
+      {
+        "id": "optimize",
+        "title": "Doctor: 1-Click Safe Optimize",
+        "when": "global"
+      },
+      {
+        "id": "tuneSettings",
+        "title": "Doctor: Apply 5 Performance Settings & Restart Orca",
         "when": "global"
       },
       {

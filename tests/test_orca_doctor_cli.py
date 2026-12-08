@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -295,6 +297,425 @@ class TestOrcaDoctorCli(unittest.TestCase):
             with mock.patch.object(cli, "_run_orca_envelope", side_effect=fake_env):
                 _, _, fleet_local_only, _ = cli._collect_orca_runtime_and_fleet(paths, lang="en", include_fleet=False)
             self.assertEqual([n["id"] for n in fleet_local_only], ["local"])
+
+    def test_optimizer_telemetry_and_setting_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prof_dir = root / "profiles" / "local-default"
+            prof_dir.mkdir(parents=True)
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            (root / "ai-vault").mkdir()
+            (logs_dir / "main.trace.ndjson").write_bytes(b"live-trace\n")
+            (logs_dir / "main.trace.ndjson.1").write_bytes(b"x" * (2 * 1024 * 1024))
+            (root / "agent-session-domain.db").write_bytes(b"db" * 1024)
+            (root / "ai-vault" / "session-search.sqlite").write_bytes(b"v" * 2048)
+
+            db_path = prof_dir / "profile-state.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+            settings_payload = {
+                "windowMaterial": "blur",
+                "windowBackgroundBlur": True,
+                "reduceVisualEffects": False,
+                "aiVaultSearch": {"enabled": True, "historyDays": None},
+                "nativeChatIdleStopMinutes": 30,
+                "experimentalAgentHibernation": False,
+                "agentHibernationIdleMs": 1800000,
+                "showGitIgnoredFiles": True,
+                "prAutoRefresh": "default",
+            }
+            ws_payload = {
+                "unifiedTabs": {
+                    "repo-1::/tmp/ws-alpha": [
+                        {"id": f"t{i}", "contentType": "agent-session"} for i in range(18)
+                    ],
+                    "repo-2::/tmp/ws-beta": [
+                        {"id": f"x{i}", "contentType": "terminal"} for i in range(4)
+                    ],
+                }
+            }
+            conn.execute(
+                "INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)",
+                ("settings", json.dumps(settings_payload)),
+            )
+            conn.execute(
+                "INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)",
+                ("workspaceSession", json.dumps(ws_payload)),
+            )
+            conn.commit()
+            conn.close()
+
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            snap = cli.run_audit(paths, lang="zh", include_fleet=False)
+            self.assertEqual(len(snap["dimensions"]), 7)
+            opt = snap["telemetry"]["optimizer"]
+            self.assertGreaterEqual(opt["score"], 0)
+            self.assertLessEqual(opt["score"], 100)
+            self.assertEqual(opt["metrics"]["totalTabs"], 22)
+            self.assertEqual(opt["metrics"]["agentTabs"], 18)
+            self.assertEqual(opt["metrics"]["busiestTabWorkspace"], "ws-alpha")
+            self.assertEqual(opt["metrics"]["busiestTabCount"], 18)
+            self.assertEqual(opt["warnSettingsCount"], 6)
+            checks = {c["id"]: c for c in opt["settingChecks"]}
+            self.assertEqual(len(checks), 6)
+            self.assertEqual(checks["visual_blur"]["status"], "warn")
+            self.assertEqual(checks["tab_bloat"]["status"], "warn")
+            action_ids = {a["id"] for a in opt["autoActions"]}
+            self.assertIn("trim_rotated_logs", action_ids)
+
+    def test_trim_rotated_logs_moves_to_trash_and_keeps_active_and_latest_two(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            logs_dir = root / "logs"
+            prof_dir = root / "profiles" / "local-default"
+            trash_dir = root / "mock-trash"
+            logs_dir.mkdir(parents=True)
+            prof_dir.mkdir(parents=True)
+
+            active_trace = logs_dir / "main.trace.ndjson"
+            active_daemon = logs_dir / "daemon.log"
+            rot1 = logs_dir / "main.trace.ndjson.1"
+            rot2 = logs_dir / "daemon.log.old"
+            active_trace.write_text("active", encoding="utf-8")
+            active_daemon.write_text("daemon", encoding="utf-8")
+            rot1.write_bytes(b"a" * 600_000)
+            rot2.write_bytes(b"b" * 500_000)
+
+            backups = []
+            for idx in range(5):
+                b = prof_dir / f"profile-state.db.backup.{1000 + idx}.db"
+                b.write_text(f"bak-{idx}", encoding="utf-8")
+                os.utime(b, (1000 + idx * 100, 1000 + idx * 100))
+                backups.append(b)
+
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            prev_trash = os.environ.get("ORCA_DOCTOR_TRASH_DIR")
+            os.environ["ORCA_DOCTOR_TRASH_DIR"] = str(trash_dir)
+            try:
+                res = cli.run_fix(paths, "trim_rotated_logs:auto", lang="zh")
+            finally:
+                if prev_trash is None:
+                    os.environ.pop("ORCA_DOCTOR_TRASH_DIR", None)
+                else:
+                    os.environ["ORCA_DOCTOR_TRASH_DIR"] = prev_trash
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["movedCount"], 5)  # 2 rotated logs + 3 oldest backups
+            self.assertGreater(res["reclaimedMb"], 1.0)
+            self.assertTrue(active_trace.is_file())
+            self.assertTrue(active_daemon.is_file())
+            self.assertFalse(rot1.exists())
+            self.assertFalse(rot2.exists())
+            # Latest 2 backups retained; oldest 3 moved to Trash
+            self.assertTrue(backups[3].is_file())
+            self.assertTrue(backups[4].is_file())
+            for old_b in backups[:3]:
+                self.assertFalse(old_b.exists())
+                self.assertTrue((trash_dir / old_b.name).is_file())
+            self.assertTrue((trash_dir / rot1.name).is_file())
+            self.assertTrue((trash_dir / rot2.name).is_file())
+
+    def test_hide_stale_repos_filters_dirty_and_recent_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stale_clean = root / "stale-clean"
+            stale_dirty = root / "stale-dirty"
+            fresh_clean = root / "fresh-clean"
+
+            old_date = "2020-01-01T00:00:00Z"
+            for repo_dir, commit_date in [
+                (stale_clean, old_date),
+                (stale_dirty, old_date),
+                (fresh_clean, "2099-01-01T00:00:00Z"),
+            ]:
+                repo_dir.mkdir()
+                subprocess.run(["git", "-C", str(repo_dir), "init"], check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+                    check=True,
+                    capture_output=True,
+                )
+                (repo_dir / "README.md").write_text("hi\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo_dir), "add", "README.md"], check=True, capture_output=True)
+                env = {
+                    **os.environ,
+                    "GIT_AUTHOR_DATE": commit_date,
+                    "GIT_COMMITTER_DATE": commit_date,
+                }
+                subprocess.run(
+                    ["git", "-C", str(repo_dir), "commit", "-m", "init"],
+                    check=True,
+                    capture_output=True,
+                    env=env,
+                )
+
+            (stale_dirty / "uncommitted.txt").write_text("dirty\n", encoding="utf-8")
+
+            hide_calls: list[list[str]] = []
+
+            def fake_orca(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                if args[:3] == ["worktree", "ps", "--since"]:
+                    return True, {"worktrees": []}, ""
+                if args[:2] == ["repo", "list"]:
+                    return (
+                        True,
+                        {
+                            "repos": [
+                                {"id": "id-stale-clean", "displayName": "stale-clean", "path": str(stale_clean), "kind": "git"},
+                                {"id": "id-stale-dirty", "displayName": "stale-dirty", "path": str(stale_dirty), "kind": "git"},
+                                {"id": "id-fresh-clean", "displayName": "fresh-clean", "path": str(fresh_clean), "kind": "git"},
+                            ]
+                        },
+                        "",
+                    )
+                if args[:2] == ["repo", "hide"]:
+                    hide_calls.append(args)
+                    return True, {"ok": True}, ""
+                return False, None, "unexpected"
+
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root / "sup",
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
+                res = cli.run_fix(paths, "hide_stale_repos:auto", lang="en")
+
+            self.assertTrue(res["ok"])
+            self.assertEqual([r["id"] for r in res["hiddenRepos"]], ["id-stale-clean"])
+            self.assertEqual(len(hide_calls), 1)
+            self.assertIn("id:id-stale-clean", hide_calls[0])
+
+    def test_optimize_all_safe_aggregates_and_rejects_invalid_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            logs_dir = root / "logs"
+            trash_dir = root / "trash"
+            logs_dir.mkdir()
+            (logs_dir / "main.trace.ndjson.1").write_bytes(b"x" * (1024 * 1024))
+
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            bad = cli.run_fix(paths, "optimize_all:bad_scope", lang="en")
+            self.assertFalse(bad["ok"])
+
+            bad_step = cli.run_fix(paths, "trim_rotated_logs:not_auto", lang="en")
+            self.assertFalse(bad_step["ok"])
+
+            prev_trash = os.environ.get("ORCA_DOCTOR_TRASH_DIR")
+            os.environ["ORCA_DOCTOR_TRASH_DIR"] = str(trash_dir)
+            try:
+                ok_res = cli.run_fix(paths, "optimize_all:safe", lang="en")
+                noop_res = cli.run_fix(paths, "optimize_all:safe", lang="en")
+            finally:
+                if prev_trash is None:
+                    os.environ.pop("ORCA_DOCTOR_TRASH_DIR", None)
+                else:
+                    os.environ["ORCA_DOCTOR_TRASH_DIR"] = prev_trash
+
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["appliedCount"], 1)
+            self.assertGreaterEqual(ok_res["totalReclaimedMb"], 0.9)
+            self.assertEqual(ok_res["steps"][0]["action"], "trim_rotated_logs:auto")
+            # Second pass sees clean state without repeating
+            self.assertTrue(noop_res["ok"])
+            self.assertEqual(noop_res["appliedCount"], 0)
+            self.assertEqual(noop_res["steps"], [])
+
+    def test_tune_settings_offline_apply_updates_hash_revision_and_restores_settings_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prof_dir = root / "profiles" / "local-default"
+            prof_dir.mkdir(parents=True)
+            (root / "logs").mkdir()
+            db_path = prof_dir / "profile-state.db"
+
+            orig_settings = {
+                "windowMaterial": "blur",
+                "windowBackgroundBlur": True,
+                "reduceVisualEffects": False,
+                "aiVaultSearch": {"enabled": True, "historyDays": None},
+                "nativeChatIdleStopMinutes": 30,
+                "experimentalAgentHibernation": False,
+                "agentHibernationIdleMs": 1800000,
+                "showGitIgnoredFiles": True,
+                "prAutoRefresh": "default",
+                "unrelatedPreference": "keep-me",
+            }
+            orig_payload = json.dumps(orig_settings, separators=(",", ":"))
+            orig_hash = hashlib.sha256(orig_payload.encode("utf-8")).hexdigest()
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE profile_state_meta (key TEXT PRIMARY KEY, value TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT, domain_version INTEGER, revision INTEGER, updated_at INTEGER, content_hash TEXT)"
+            )
+            conn.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '100')")
+            conn.execute(
+                "INSERT INTO profile_state_documents VALUES ('settings', ?, 1, 99, 1000, ?)",
+                (orig_payload, orig_hash),
+            )
+            conn.execute(
+                "INSERT INTO profile_state_documents VALUES ('customDomain', '{\"v\":1}', 1, 98, 1000, 'abc')",
+            )
+            conn.commit()
+            conn.close()
+
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+
+            prev_stop = os.environ.get("ORCA_DOCTOR_ASSUME_ORCA_STOPPED")
+            prev_rel = os.environ.get("ORCA_DOCTOR_SKIP_RELAUNCH")
+            os.environ["ORCA_DOCTOR_ASSUME_ORCA_STOPPED"] = "1"
+            os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = "1"
+            try:
+                pre = cli.run_tune_settings(paths, mode="preview", lang="en")
+                self.assertTrue(pre["ok"])
+                self.assertEqual(
+                    pre["changedKeys"],
+                    ["visual_blur", "ai_vault_unbounded", "idle_timeout_high", "git_ignored_files", "pr_auto_refresh"],
+                )
+                self.assertFalse(pre["canRestore"])
+
+                app_res = cli.run_tune_settings(paths, mode="apply", restart=True, lang="zh")
+                self.assertTrue(app_res["ok"])
+                self.assertTrue(app_res["applied"])
+                self.assertEqual(app_res["revision"], 101)
+
+                conn = sqlite3.connect(db_path)
+                row = conn.execute(
+                    "SELECT payload, revision, content_hash FROM profile_state_documents WHERE domain='settings'"
+                ).fetchone()
+                meta_rev = conn.execute(
+                    "SELECT value FROM profile_state_meta WHERE key='revision'"
+                ).fetchone()[0]
+                # Simulate workspace/chat changes happening after tuning
+                conn.execute(
+                    "UPDATE profile_state_documents SET payload='{\"v\":2}' WHERE domain='customDomain'"
+                )
+                conn.commit()
+                conn.close()
+
+                saved = json.loads(row[0])
+                self.assertEqual(saved["windowMaterial"], "off")
+                self.assertIs(saved["windowBackgroundBlur"], False)
+                self.assertIs(saved["reduceVisualEffects"], True)
+                self.assertEqual(saved["aiVaultSearch"], {"enabled": True, "historyDays": 30})
+                self.assertEqual(saved["nativeChatIdleStopMinutes"], 10)
+                self.assertIs(saved["experimentalAgentHibernation"], True)
+                self.assertEqual(saved["agentHibernationIdleMs"], 600000)
+                self.assertIs(saved["showGitIgnoredFiles"], False)
+                self.assertEqual(saved["prAutoRefresh"], "off")
+                self.assertEqual(saved["unrelatedPreference"], "keep-me")
+                self.assertEqual(row[1], 101)
+                self.assertEqual(meta_rev, "101")
+                self.assertEqual(row[2], hashlib.sha256(row[0].encode("utf-8")).hexdigest())
+
+                # Verify audit reflects tuned status & backup availability
+                post_audit = cli.run_audit(paths, lang="en", include_fleet=False)
+                opt = post_audit["telemetry"]["optimizer"]
+                self.assertEqual(opt["tunableSettingsCount"], 0)
+                self.assertTrue(opt["canRestoreSettings"])
+
+                # Restore ONLY settings row and preserve customDomain updates
+                res_rest = cli.run_tune_settings(paths, mode="restore", restart=True, lang="en")
+                self.assertTrue(res_rest["ok"])
+                self.assertTrue(res_rest["applied"])
+                self.assertEqual(res_rest["revision"], 102)
+
+                conn = sqlite3.connect(db_path)
+                r_set = conn.execute(
+                    "SELECT payload, revision, content_hash FROM profile_state_documents WHERE domain='settings'"
+                ).fetchone()
+                r_custom = conn.execute(
+                    "SELECT payload FROM profile_state_documents WHERE domain='customDomain'"
+                ).fetchone()[0]
+                conn.close()
+                self.assertEqual(json.loads(r_set[0])["windowMaterial"], "blur")
+                self.assertEqual(r_set[1], 102)
+                self.assertEqual(r_set[2], hashlib.sha256(r_set[0].encode("utf-8")).hexdigest())
+                self.assertEqual(r_custom, '{"v":2}')
+            finally:
+                if prev_stop is None:
+                    os.environ.pop("ORCA_DOCTOR_ASSUME_ORCA_STOPPED", None)
+                else:
+                    os.environ["ORCA_DOCTOR_ASSUME_ORCA_STOPPED"] = prev_stop
+                if prev_rel is None:
+                    os.environ.pop("ORCA_DOCTOR_SKIP_RELAUNCH", None)
+                else:
+                    os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = prev_rel
+
+    def test_tune_settings_fail_closed_when_orca_running_without_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prof_dir = root / "profiles" / "local-default"
+            prof_dir.mkdir(parents=True)
+            db_path = prof_dir / "profile-state.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+            conn.execute(
+                "INSERT INTO profile_state_documents VALUES ('settings', ?)",
+                (json.dumps({"windowMaterial": "blur"}),),
+            )
+            conn.commit()
+            conn.close()
+
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            with mock.patch.object(cli, "_is_orca_db_busy", return_value=(True, "Orca app process running")):
+                res = cli.run_tune_settings(paths, mode="apply", restart=False, lang="en")
+            self.assertFalse(res["ok"])
+            self.assertIn("running", res["message"].lower())
+            # DB must remain untouched
+            conn = sqlite3.connect(db_path)
+            cur_val = json.loads(
+                conn.execute("SELECT payload FROM profile_state_documents WHERE domain='settings'").fetchone()[0]
+            )
+            conn.close()
+            self.assertEqual(cur_val["windowMaterial"], "blur")
 
 
 if __name__ == "__main__":

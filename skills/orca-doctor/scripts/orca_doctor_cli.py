@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -35,6 +37,18 @@ HIGH_PRIV_CODEX_MCP = {"x-chrome", "node_repl", "computer-use", "gflow", "agentk
 PROTECTED_PLUGINS = ("local.doctor", "n9896027.doctor")
 AUTO_DAEMON_KEYWORDS = ("orca-watchdog", "mlx-serve", "omlx", "ollama", "litellm", "vllm")
 VALID_BOT_FOLDER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+RE_ROTATED_LOG = re.compile(r"^.+\.(?:\d+|old|gz)$", re.IGNORECASE)
+PROTECTED_ORPHAN_COMM_KEYWORDS = (
+    "orca",
+    "orcad",
+    "antigravity",
+    "t3",
+    "cleannest",
+    "launchd",
+    "windowserver",
+    "loginwindow",
+    "finder",
+)
 
 RE_ERROR_LOG = re.compile(
     r"(?:\berror\b|\benoent\b|\beconnrefused\b|\btraceback\b|\buncaught\b|"
@@ -2086,6 +2100,1199 @@ def _collect_orca_runtime_and_fleet(
     return app_info, busiest_ws, fleet_nodes, extra_findings
 
 
+def _get_trash_dir() -> Path:
+    custom = os.environ.get("ORCA_DOCTOR_TRASH_DIR", "").strip()
+    return Path(custom) if custom else (Path.home() / ".Trash")
+
+
+def _move_to_trash(src: Path, trash_dir: Path | None = None) -> Path:
+    """Safely move a verified non-symlink, non-protected file into Trash."""
+    if not src.is_file() or src.is_symlink() or is_protected_path(src):
+        raise ValueError(f"Unsafe or missing file for trash move: {src}")
+    dest_dir = trash_dir or _get_trash_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    if dest.exists():
+        dest = dest_dir / f"{src.name}.{int(time.time())}.{os.getpid()}"
+    shutil.move(str(src), str(dest))
+    return dest
+
+
+def _load_profile_doc(conn: sqlite3.Connection, domain: str) -> Any:
+    try:
+        row = conn.execute("SELECT payload FROM profile_state_documents WHERE domain = ?", (domain,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    try:
+        return json.loads(row[0])
+    except ValueError:
+        return None
+
+
+def _extract_active_worktree_sets(wt_res: Any) -> tuple[int, set[str], set[str]]:
+    """Extract live active worktree count, protected paths, and protected repo IDs."""
+    active_wt_count = 0
+    active_paths: set[str] = set()
+    active_repo_ids: set[str] = set()
+    if not isinstance(wt_res, dict):
+        return 0, active_paths, active_repo_ids
+    for w in wt_res.get("worktrees") or []:
+        if not isinstance(w, dict):
+            continue
+        live_terms = w.get("liveTerminalCount")
+        is_working = w.get("status") == "working" or (isinstance(live_terms, int) and live_terms > 0)
+        if not is_working:
+            agents = w.get("agents") or w.get("agentSessions") or []
+            if any(isinstance(ag, dict) and ag.get("status") in ("working", "running", "active") for ag in agents):
+                is_working = True
+        if is_working:
+            active_wt_count += 1
+        ws_status = str(w.get("workspaceStatus") or "")
+        # Protect explicitly active or in-progress worktrees (skip non-git root folder workspaces from masking child repos)
+        is_folder_ws = w.get("workspaceKind") == "folder-workspace" or str(w.get("repoId") or "").startswith("folder-workspace:")
+        if is_working or (ws_status in ("in-progress", "working", "running", "active") and not is_folder_ws):
+            p = str(w.get("path") or "").strip()
+            rid = str(w.get("repoId") or "").strip()
+            if p and (w.get("branch") or is_working):
+                active_paths.add(os.path.realpath(p))
+            if rid:
+                active_repo_ids.add(rid)
+    return active_wt_count, active_paths, active_repo_ids
+
+
+def _is_path_under_any(repo_path: str, active_paths: set[str]) -> bool:
+    if not active_paths:
+        return False
+    rp = os.path.realpath(repo_path)
+    for ap in active_paths:
+        if rp == ap or ap.startswith(rp + os.sep):
+            return True
+    return False
+
+
+def _collect_stale_git_repos(
+    paths: DoctorPaths,
+    active_wt_paths: set[str] | None = None,
+    active_repo_ids: set[str] | None = None,
+    stale_days: int = 14,
+) -> list[dict[str, Any]]:
+    """Find visible git repos that are clean, have no active worktree, and had no commit >= stale_days."""
+    ok_r, r_res, _ = _run_orca_json(paths, ["repo", "list", "--json"], timeout=8)
+    if not ok_r or not isinstance(r_res, dict):
+        return []
+    repos = r_res.get("repos")
+    if not isinstance(repos, list):
+        return []
+
+    prot_paths = active_wt_paths or set()
+    prot_ids = active_repo_ids or set()
+    candidates: list[dict[str, Any]] = []
+    for r in repos:
+        if not isinstance(r, dict):
+            continue
+        if r.get("kind") != "git" or r.get("hiddenAt"):
+            continue
+        rid = str(r.get("id") or "").strip()
+        rpath = str(r.get("path") or "").strip()
+        if not rid or not rpath or rid in prot_ids or is_protected_path(rpath):
+            continue
+        if _is_path_under_any(rpath, prot_paths):
+            continue
+        rp_obj = Path(rpath)
+        if not rp_obj.is_dir() or not (rp_obj / ".git").exists():
+            continue
+        candidates.append(
+            {
+                "id": rid,
+                "displayName": redact_text(str(r.get("displayName") or rp_obj.name))[:40],
+                "path": rpath,
+            }
+        )
+
+    if not candidates:
+        return []
+
+    now_sec = time.time()
+    cutoff_sec = stale_days * 86400
+
+    def _inspect_repo(item: dict[str, Any]) -> dict[str, Any] | None:
+        rpath = item["path"]
+        rc_st, out_st, _ = _run_cmd(["git", "-C", rpath, "status", "--porcelain"], timeout=4)
+        if rc_st != 0 or out_st.strip():
+            return None
+        rc_log, out_log, _ = _run_cmd(["git", "-C", rpath, "log", "-1", "--format=%ct"], timeout=4)
+        raw_ts = out_log.strip()
+        if rc_log != 0 or not raw_ts.isdigit():
+            return None
+        age_sec = now_sec - int(raw_ts)
+        if age_sec < cutoff_sec:
+            return None
+        return {
+            **item,
+            "inactiveDays": int(age_sec // 86400),
+        }
+
+    stale: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for res in pool.map(_inspect_repo, candidates):
+            if res is not None:
+                stale.append(res)
+    stale.sort(key=lambda x: x["inactiveDays"], reverse=True)
+    return stale
+
+
+def _collect_reclaimable_files(paths: DoctorPaths) -> list[dict[str, Any]]:
+    """Collect safe-to-trash rotated Orca logs and old profile DB backups (keeping 2 newest)."""
+    items: list[dict[str, Any]] = []
+    logs_dir = paths.orca_support_dir / "logs"
+    if logs_dir.is_dir():
+        try:
+            for p in sorted(logs_dir.iterdir()):
+                if not p.is_file() or p.is_symlink() or is_protected_path(p):
+                    continue
+                if RE_ROTATED_LOG.match(p.name):
+                    try:
+                        sz = p.stat().st_size
+                    except OSError:
+                        continue
+                    items.append(
+                        {
+                            "path": str(p),
+                            "name": p.name,
+                            "kind": "rotated_log",
+                            "sizeBytes": sz,
+                        }
+                    )
+        except OSError:
+            pass
+
+    prof_dir = paths.orca_support_dir / "profiles" / "local-default"
+    if prof_dir.is_dir():
+        backups: list[tuple[float, str, Path, int]] = []
+        try:
+            for p in prof_dir.iterdir():
+                if not p.is_file() or p.is_symlink() or is_protected_path(p):
+                    continue
+                if p.name.startswith("profile-state.db.backup."):
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    backups.append((st.st_mtime, p.name, p, st.st_size))
+        except OSError:
+            pass
+        backups.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        for _, name, p, sz in backups[2:]:
+            items.append(
+                {
+                    "path": str(p),
+                    "name": name,
+                    "kind": "old_backup",
+                    "sizeBytes": sz,
+                }
+            )
+    return items
+
+
+def _collect_releasable_workers(paths: DoctorPaths) -> list[dict[str, Any]]:
+    """Collect settled local worker terminals in official reclaimable accounting state."""
+    ok_w, w_res, _ = _run_orca_json(
+        paths,
+        ["orchestration", "worker-list", "--terminal-state", "reclaimable", "--json"],
+        timeout=8,
+    )
+    if not ok_w or not isinstance(w_res, dict):
+        return []
+    workers = w_res.get("workers")
+    if not isinstance(workers, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for w in workers:
+        if not isinstance(w, dict):
+            continue
+        if w.get("terminalState") != "reclaimable":
+            continue
+        if w.get("liveness") == "live":
+            continue
+        host = str(w.get("host") or "").strip()
+        if host and host != "local":
+            continue
+        did = str(w.get("dispatchId") or "").strip()
+        if not re.match(r"^ctx_[A-Za-z0-9_-]{4,64}$", did):
+            continue
+        out.append(
+            {
+                "dispatchId": did,
+                "state": str(w.get("state") or ""),
+                "agent": str(w.get("agent") or ""),
+                "terminal": str(w.get("terminal") or ""),
+            }
+        )
+    return out
+
+
+def _collect_cleanup_candidates(paths: DoctorPaths) -> dict[str, Any]:
+    """Preview Orca workspace cleanup candidates strictly read-only."""
+    ok_c, c_res, _ = _run_orca_json(paths, ["workspace", "cleanup", "preview", "--json"], timeout=8)
+    if not ok_c or not isinstance(c_res, dict):
+        return {"count": 0, "reclaimMb": 0.0, "names": []}
+    rows = c_res.get("rows")
+    if not isinstance(rows, list):
+        return {"count": 0, "reclaimMb": 0.0, "names": []}
+    remove_rows = [
+        r
+        for r in rows
+        if isinstance(r, dict) and isinstance(r.get("evaluation"), dict) and r["evaluation"].get("action") == "remove"
+    ]
+    total_bytes = sum(int(_safe_float(r.get("sizeBytes"), 0.0)) for r in remove_rows)
+    names = [
+        redact_text(f"{r.get('repoName') or ''}/{r.get('displayName') or ''}".strip("/"))[:40]
+        for r in remove_rows[:4]
+    ]
+    return {
+        "count": len(remove_rows),
+        "reclaimMb": round(total_bytes / 1048576.0, 2),
+        "names": [n for n in names if n],
+    }
+
+
+def _verify_reapable_orphan_pid(pid: int) -> bool:
+    """Fail-closed ps check verifying ppid==1 and not a protected Orca/system process."""
+    if pid <= 1 or pid == os.getpid() or pid == os.getppid():
+        return False
+    rc, out, _ = _run_cmd(["ps", "-o", "pid=,ppid=,comm=,args=", "-p", str(pid)], timeout=4)
+    if rc != 0 or not out.strip():
+        return False
+    line = out.strip()
+    parts = line.split(None, 3)
+    if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+        return False
+    parsed_pid, ppid = int(parts[0]), int(parts[1])
+    if parsed_pid != pid or ppid != 1:
+        return False
+    cmd_text = line.lower()
+    if any(kw in cmd_text for kw in PROTECTED_ORPHAN_COMM_KEYWORDS):
+        return False
+    return True
+
+
+def _collect_reapable_orphan_pids(paths: DoctorPaths) -> list[dict[str, Any]]:
+    """Collect reapable orphan helper PIDs reported by CleanNest and double-checked via ps."""
+    if not os.path.isfile(paths.cleannest_bin):
+        return []
+    rc, out, _ = _run_cmd([paths.cleannest_bin, "orphans", "--json"], timeout=6)
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_list: list[Any] = []
+    for key in ("orphans", "reapable_orphans", "items"):
+        val = data.get(key)
+        if isinstance(val, list):
+            raw_list.extend(val)
+    seen_pids: set[int] = set()
+    verified: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        if item.get("is_reapable_orphan") is not True:
+            continue
+        pid_raw = item.get("pid")
+        if not isinstance(pid_raw, int) or isinstance(pid_raw, bool) or pid_raw in seen_pids:
+            continue
+        seen_pids.add(pid_raw)
+        if not _verify_reapable_orphan_pid(pid_raw):
+            continue
+        rss_bytes = _safe_float(item.get("rss_bytes") or item.get("memory_bytes") or 0.0)
+        verified.append(
+            {
+                "pid": pid_raw,
+                "name": redact_text(str(item.get("display_name") or item.get("process_name") or f"pid-{pid_raw}"))[:40],
+                "rssMb": round(rss_bytes / 1048576.0, 1),
+            }
+        )
+    return verified
+
+
+def _finalize_optimizer_with_process(
+    opt_state: dict[str, Any],
+    orca_process: dict[str, Any] | None,
+    lang: str = "zh",
+) -> dict[str, Any]:
+    """Merge live Orca process footprint into optimizer state and compute smoothness score."""
+    metrics = dict(opt_state.get("metrics") or {})
+    main_mb = round(_safe_float((orca_process or {}).get("mainMb")), 1)
+    renderer_mb = round(_safe_float((orca_process or {}).get("rendererMb")), 1)
+    metrics["mainMb"] = main_mb
+    metrics["rendererMb"] = renderer_mb
+
+    setting_checks = list(opt_state.get("settingChecks") or [])
+    auto_actions = list(opt_state.get("autoActions") or [])
+
+    score = 100
+    for sc in setting_checks:
+        if sc.get("status") == "warn":
+            score -= 10 if sc.get("id") in ("visual_blur", "tab_bloat") else 7
+
+    if main_mb >= 700.0:
+        score -= 12
+    elif main_mb >= 450.0:
+        score -= 6
+
+    if renderer_mb >= 2200.0:
+        score -= 12
+    elif renderer_mb >= 1200.0:
+        score -= 6
+
+    session_total_mb = _safe_float(metrics.get("sessionDbMb")) + _safe_float(metrics.get("sessionWalMb"))
+    if session_total_mb >= 200.0:
+        score -= 8
+
+    idle_repos = int(metrics.get("idleRepoCount") or 0)
+    if idle_repos > 0:
+        score -= min(10, idle_repos * 3)
+
+    if _safe_float(metrics.get("rotatedLogMb")) >= 5.0:
+        score -= 4
+
+    if int(metrics.get("releasableWorkerCount") or 0) >= 5:
+        score -= 6
+
+    if any(a.get("id") == "sweep_orphan_mcps" for a in auto_actions):
+        score -= 8
+
+    score = max(0, min(100, int(round(score))))
+    level = "smooth" if score >= 80 else ("moderate" if score >= 55 else "strained")
+
+    actionable_count = len(auto_actions)
+    total_reclaim_mb = round(sum(_safe_float(a.get("reclaimMb")) for a in auto_actions), 2)
+    warn_settings_count = sum(1 for sc in setting_checks if sc.get("status") == "warn")
+
+    if actionable_count > 0:
+        reclaim_note = (
+            tr(lang, f"（可释放 {total_reclaim_mb:.1f} MB）", f" ({total_reclaim_mb:.1f} MB reclaimable)")
+            if total_reclaim_mb >= 0.1
+            else ""
+        )
+        summary = tr(
+            lang,
+            f"可一键安全优化 {actionable_count} 项{reclaim_note} · {warn_settings_count} 项客户端设置待调优",
+            f"{actionable_count} safe 1-click optimization(s) ready{reclaim_note} · {warn_settings_count} client setting(s) to tune",
+        )
+    elif warn_settings_count > 0:
+        summary = tr(
+            lang,
+            f"在线项已精简 · {warn_settings_count} 项客户端设置可按下方路径调优",
+            f"Online items lean · {warn_settings_count} client setting(s) can be tuned below",
+        )
+    else:
+        summary = tr(
+            lang,
+            "Orca 运行态与客户端性能配置均已处于流畅推荐状态",
+            "Both runtime hygiene and Orca performance settings are optimal",
+        )
+
+    return {
+        "score": score,
+        "level": level,
+        "summary": summary,
+        "actionableCount": actionable_count,
+        "totalReclaimMb": total_reclaim_mb,
+        "warnSettingsCount": warn_settings_count,
+        "tunableSettingsCount": int(opt_state.get("tunableSettingsCount") or 0),
+        "canRestoreSettings": bool(opt_state.get("canRestoreSettings")),
+        "lastTuneSummary": opt_state.get("lastTuneSummary"),
+        "metrics": metrics,
+        "autoActions": auto_actions,
+        "settingChecks": setting_checks,
+    }
+
+
+def _collect_performance_optimizer(
+    paths: DoctorPaths,
+    lang: str = "zh",
+    orca_process: dict[str, Any] | None = None,
+    active_wt_paths: set[str] | None = None,
+    active_repo_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Read-only collection of Orca UI/process lag factors and safe online optimizations."""
+    prof_dir = paths.orca_support_dir / "profiles" / "local-default"
+    profile_db = prof_dir / "profile-state.db"
+
+    settings: dict[str, Any] = {}
+    ws_session: dict[str, Any] = {}
+    folder_names: dict[str, str] = {}
+
+    p_conn = _open_sqlite_ro(profile_db)
+    if p_conn is not None:
+        try:
+            raw_set = _load_profile_doc(p_conn, "settings")
+            if isinstance(raw_set, dict):
+                settings = raw_set
+            raw_ws = _load_profile_doc(p_conn, "workspaceSession")
+            if isinstance(raw_ws, dict):
+                ws_session = raw_ws
+            raw_folders = _load_profile_doc(p_conn, "folderWorkspaces")
+            if isinstance(raw_folders, list):
+                for fw in raw_folders:
+                    if isinstance(fw, dict) and fw.get("id") and fw.get("name"):
+                        folder_names[f"folder:{fw['id']}"] = str(fw["name"])
+        finally:
+            p_conn.close()
+
+    total_tabs = 0
+    agent_tabs = 0
+    busiest_ws_name: str | None = None
+    busiest_ws_count = 0
+
+    unified_tabs = ws_session.get("unifiedTabs")
+    if isinstance(unified_tabs, dict):
+        for wt_key, tab_list in unified_tabs.items():
+            if not isinstance(tab_list, list) or not tab_list:
+                continue
+            cnt = len(tab_list)
+            total_tabs += cnt
+            for t in tab_list:
+                if isinstance(t, dict) and (t.get("contentType") == "agent-session" or t.get("type") == "agent-session"):
+                    agent_tabs += 1
+            if cnt > busiest_ws_count:
+                busiest_ws_count = cnt
+                wt_str = str(wt_key or "")
+                if wt_str in folder_names:
+                    label = folder_names[wt_str]
+                elif "::" in wt_str:
+                    label = Path(wt_str.split("::", 1)[1]).name or wt_str
+                else:
+                    label = wt_str[:24]
+                busiest_ws_name = redact_text(label)[:32]
+
+    def _file_mb(p: Path) -> float:
+        try:
+            return round(p.stat().st_size / 1048576.0, 1) if p.is_file() else 0.0
+        except OSError:
+            return 0.0
+
+    session_db_path = paths.orca_support_dir / "agent-session-domain.db"
+    if not session_db_path.is_file():
+        session_db_path = prof_dir / "agent-session-domain.db"
+    session_wal_path = Path(str(session_db_path) + "-wal")
+    session_db_mb = _file_mb(session_db_path)
+    session_wal_mb = _file_mb(session_wal_path)
+    ai_vault_mb = _file_mb(paths.orca_support_dir / "ai-vault" / "session-search.sqlite")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        f_repos = pool.submit(_collect_stale_git_repos, paths, active_wt_paths, active_repo_ids, 14)
+        f_files = pool.submit(_collect_reclaimable_files, paths)
+        f_workers = pool.submit(_collect_releasable_workers, paths)
+        f_cleanup = pool.submit(_collect_cleanup_candidates, paths)
+        f_orphans = pool.submit(_collect_reapable_orphan_pids, paths)
+
+        stale_repos = f_repos.result()
+        reclaim_files = f_files.result()
+        releasable_workers = f_workers.result()
+        cleanup_info = f_cleanup.result()
+        reapable_orphans = f_orphans.result()
+
+    rotated_log_bytes = sum(int(x.get("sizeBytes") or 0) for x in reclaim_files)
+    rotated_log_mb = round(rotated_log_bytes / 1048576.0, 2)
+
+    auto_actions: list[dict[str, Any]] = []
+    if reclaim_files:
+        auto_actions.append(
+            {
+                "id": "trim_rotated_logs",
+                "action": "trim_rotated_logs:auto",
+                "title": tr(lang, "归档轮转日志与冗余库备份", "Archive rotated logs & old DB backups"),
+                "detail": tr(
+                    lang,
+                    f"{len(reclaim_files)} 个历史文件（共 {rotated_log_mb:.1f} MB，移入废纸篓可恢复，保留活跃日志与最新 2 份备份）",
+                    f"{len(reclaim_files)} historical file(s) ({rotated_log_mb:.1f} MB moved to Trash cleanly; keeps active logs & 2 newest backups)",
+                ),
+                "count": len(reclaim_files),
+                "reclaimMb": rotated_log_mb,
+                "reversible": True,
+            }
+        )
+
+    if stale_repos:
+        sample_txt = ", ".join(f"{r['displayName']} ({r['inactiveDays']}d)" for r in stale_repos[:3])
+        if len(stale_repos) > 3:
+            sample_txt += f" +{len(stale_repos) - 3}"
+        auto_actions.append(
+            {
+                "id": "hide_stale_repos",
+                "action": "hide_stale_repos:auto",
+                "title": tr(lang, "侧栏隐藏长期闲置 Git 仓库", "Hide stale clean Git repos from sidebar"),
+                "detail": tr(
+                    lang,
+                    f"{len(stale_repos)} 个超过 14 天未提交且无未提交改动的仓库：{sample_txt}（减少 git 轮询，可随时 unhide 恢复）",
+                    f"{len(stale_repos)} clean repo(s) inactive ≥14d: {sample_txt} (cuts git polling; reversible via unhide)",
+                ),
+                "count": len(stale_repos),
+                "reclaimMb": 0.0,
+                "reversible": True,
+            }
+        )
+
+    if releasable_workers:
+        auto_actions.append(
+            {
+                "id": "release_settled_workers",
+                "action": "release_settled_workers:auto",
+                "title": tr(lang, "释放已结算 Worker 滞留终端", "Release reclaimable settled worker terminals"),
+                "detail": tr(
+                    lang,
+                    f"{len(releasable_workers)} 个已结束 Worker 仍保留协调器自有终端句柄，可立即释放",
+                    f"{len(releasable_workers)} finished worker(s) still hold reclaimable coordinator terminals",
+                ),
+                "count": len(releasable_workers),
+                "reclaimMb": 0.0,
+                "reversible": True,
+            }
+        )
+
+    if cleanup_info["count"] > 0:
+        names_txt = ", ".join(cleanup_info["names"])
+        auto_actions.append(
+            {
+                "id": "run_workspace_cleanup",
+                "action": "run_workspace_cleanup:auto",
+                "title": tr(lang, "清理符合规则的过期 Worktree", "Run eligible workspace worktree cleanup"),
+                "detail": tr(
+                    lang,
+                    f"{cleanup_info['count']} 个待清理工作区（约 {cleanup_info['reclaimMb']:.1f} MB）：{names_txt}",
+                    f"{cleanup_info['count']} eligible worktree(s) (~{cleanup_info['reclaimMb']:.1f} MB): {names_txt}",
+                ),
+                "count": cleanup_info["count"],
+                "reclaimMb": cleanup_info["reclaimMb"],
+                "reversible": False,
+            }
+        )
+
+    if reapable_orphans:
+        orphan_mb = round(sum(_safe_float(o.get("rssMb")) for o in reapable_orphans), 1)
+        sample_o = ", ".join(f"{o['name']}(#{o['pid']})" for o in reapable_orphans[:3])
+        auto_actions.append(
+            {
+                "id": "sweep_orphan_mcps",
+                "action": "sweep_orphan_mcps:auto",
+                "title": tr(lang, "清退孤儿辅助子进程", "Sweep verified orphan helper processes"),
+                "detail": tr(
+                    lang,
+                    f"{len(reapable_orphans)} 个 ppid=1 孤立子进程（{sample_o}，约 {orphan_mb:.0f} MB RSS）",
+                    f"{len(reapable_orphans)} verified ppid=1 orphan process(es): {sample_o} (~{orphan_mb:.0f} MB RSS)",
+                ),
+                "count": len(reapable_orphans),
+                "reclaimMb": orphan_mb,
+                "reversible": False,
+            }
+        )
+
+    # 6 项客户端流畅度设置真值核查（只读对照，用户调整后下次扫描自动变绿）
+    win_mat = str(settings.get("windowMaterial") or "default")
+    win_blur = bool(settings.get("windowBackgroundBlur", False))
+    reduce_fx = bool(settings.get("reduceVisualEffects", False))
+    blur_warn = win_mat == "blur" or win_blur or not reduce_fx
+
+    ai_vault = settings.get("aiVaultSearch") if isinstance(settings.get("aiVaultSearch"), dict) else {}
+    ai_enabled = bool(ai_vault.get("enabled", False))
+    ai_days = ai_vault.get("historyDays")
+    ai_days_unbounded = ai_days is None or (isinstance(ai_days, (int, float)) and ai_days > 30)
+    ai_warn = ai_enabled and ai_days_unbounded
+
+    chat_idle_min = _safe_float(settings.get("nativeChatIdleStopMinutes"), 30.0)
+    hiber_on = bool(settings.get("experimentalAgentHibernation", False))
+    hiber_ms = _safe_float(settings.get("agentHibernationIdleMs"), 1800000.0)
+    hiber_min = round(hiber_ms / 60000.0, 1)
+    idle_warn = chat_idle_min > 10.0 or hiber_ms > 600000.0 or not hiber_on
+
+    show_ignored = bool(settings.get("showGitIgnoredFiles", False))
+    pr_refresh = settings.get("prAutoRefresh")
+    pr_refresh_str = str(pr_refresh) if pr_refresh is not None else "default"
+    pr_warn = pr_refresh not in (False, "off", "manual", "minimal", "reduced", "none")
+
+    tab_warn = total_tabs >= 20
+
+    setting_checks = [
+        {
+            "id": "visual_blur",
+            "status": "warn" if blur_warn else "ok",
+            "title": tr(lang, "窗口毛玻璃与透明特效", "Window Blur & Transparency Effects"),
+            "current": tr(
+                lang,
+                f"材质={win_mat} · 背景模糊={'开' if win_blur else '关'} · 减弱特效={'开' if reduce_fx else '关'}",
+                f"material={win_mat} · blur={'on' if win_blur else 'off'} · reduceFX={'on' if reduce_fx else 'off'}",
+            ),
+            "recommended": tr(lang, "关闭背景模糊/毛玻璃，开启减弱视觉效果", "Disable window blur & enable Reduce Visual Effects"),
+            "path": tr(
+                lang,
+                "设置 → 外观 → 窗口材质 / 减弱视觉效果",
+                "Settings → Appearance → Window Material / Reduce Visual Effects",
+            ),
+        },
+        {
+            "id": "ai_vault_unbounded",
+            "status": "warn" if ai_warn else "ok",
+            "title": tr(lang, "AI Vault 全历史索引写入", "AI Vault Search History Scope"),
+            "current": (
+                tr(lang, f"已关闭（索引库 {ai_vault_mb:.1f} MB）", f"Off ({ai_vault_mb:.1f} MB DB)")
+                if not ai_enabled
+                else (
+                    tr(lang, f"全历史永久索引（库 {ai_vault_mb:.1f} MB）", f"Unlimited history ({ai_vault_mb:.1f} MB DB)")
+                    if ai_days is None
+                    else tr(lang, f"保留 {int(ai_days)} 天（库 {ai_vault_mb:.1f} MB）", f"{int(ai_days)}d window ({ai_vault_mb:.1f} MB DB)")
+                )
+            ),
+            "recommended": tr(lang, "限制为 30 天或按需关闭", "Limit history to 30 days or disable"),
+            "path": tr(lang, "设置 → AI Vault 搜索 → 历史天数", "Settings → AI Vault Search → History Days"),
+        },
+        {
+            "id": "idle_timeout_high",
+            "status": "warn" if idle_warn else "ok",
+            "title": tr(lang, "空闲聊天与 Agent 休眠阈值", "Idle Chat Stop & Agent Hibernation"),
+            "current": tr(
+                lang,
+                f"聊天停止 {int(chat_idle_min)}m · Agent 休眠{'开' if hiber_on else '关'} ({hiber_min:g}m)",
+                f"Chat idle {int(chat_idle_min)}m · Hibernation {'on' if hiber_on else 'off'} ({hiber_min:g}m)",
+            ),
+            "recommended": tr(lang, "空闲停止 ≤10m，开启 Agent 休眠 (10m)", "Idle stop ≤10m & enable Agent Hibernation (10m)"),
+            "path": tr(
+                lang,
+                "设置 → Agents / 实验功能 → 空闲停止与休眠",
+                "Settings → Agents / Labs → Idle Stop & Hibernation",
+            ),
+        },
+        {
+            "id": "git_ignored_files",
+            "status": "warn" if show_ignored else "ok",
+            "title": tr(lang, "文件树显示 Git 忽略文件", "Show Git-Ignored Files in Explorer"),
+            "current": tr(lang, "开启（放大 node_modules/构建产物扫描）" if show_ignored else "已关闭", "On (adds scan overhead)" if show_ignored else "Off"),
+            "recommended": tr(lang, "关闭以减轻文件树与 Git 负载", "Turn off to cut file-tree & git load"),
+            "path": tr(lang, "设置 → 编辑器 / Git → 显示被忽略文件", "Settings → Editor / Git → Show Git-Ignored Files"),
+        },
+        {
+            "id": "pr_auto_refresh",
+            "status": "warn" if pr_warn else "ok",
+            "title": tr(lang, "Pull Request 后台自动轮询", "PR Background Auto-Refresh"),
+            "current": pr_refresh_str,
+            "recommended": tr(lang, "改为 off（界面显示 Manual）", "Set to off (Manual)"),
+            "path": tr(lang, "设置 → Git / PR → PR 自动刷新", "Settings → Git / PR → PR Auto-Refresh"),
+        },
+        {
+            "id": "tab_bloat",
+            "status": "warn" if tab_warn else "ok",
+            "title": tr(lang, "工作区常驻标签页数量", "Open Workspace Tab Count"),
+            "current": (
+                tr(
+                    lang,
+                    f"共 {total_tabs} 个（Agent {agent_tabs} · {busiest_ws_name} 占 {busiest_ws_count}）",
+                    f"{total_tabs} open ({agent_tabs} agent · {busiest_ws_count} in {busiest_ws_name})",
+                )
+                if busiest_ws_name
+                else tr(lang, f"共 {total_tabs} 个（Agent {agent_tabs}）", f"{total_tabs} open ({agent_tabs} agent)")
+            ),
+            "recommended": tr(lang, "保持 ＜20 个标签，定期关闭闲置工作区会话", "Keep <20 tabs & close inactive tabs"),
+            "path": tr(lang, "各工作区标签栏 → 右键关闭其他标签", "Workspace Tab Bar → Close Other Tabs"),
+        },
+    ]
+
+    tunable_ids = {"visual_blur", "ai_vault_unbounded", "idle_timeout_high", "git_ignored_files", "pr_auto_refresh"}
+    tunable_settings_count = sum(1 for sc in setting_checks if sc["id"] in tunable_ids and sc["status"] == "warn")
+    can_restore_settings = bool(_list_doctor_tune_backups(paths))
+    last_tune_summary: str | None = None
+    last_tune_file = paths.orca_support_dir / "logs" / "doctor-tune-last.json"
+    if last_tune_file.is_file() and not last_tune_file.is_symlink() and not is_protected_path(last_tune_file):
+        try:
+            lt_data = json.loads(last_tune_file.read_text(encoding="utf-8"))
+            if isinstance(lt_data, dict):
+                raw_sum = lt_data.get("summary_en") if lang == "en" else lt_data.get("summary_zh")
+                if not raw_sum:
+                    raw_sum = lt_data.get("summary")
+                if isinstance(raw_sum, str) and raw_sum.strip():
+                    last_tune_summary = redact_text(raw_sum.strip())[:160]
+        except Exception:
+            last_tune_summary = None
+
+    base_state = {
+        "tunableSettingsCount": tunable_settings_count,
+        "canRestoreSettings": can_restore_settings,
+        "lastTuneSummary": last_tune_summary,
+        "metrics": {
+            "totalTabs": total_tabs,
+            "agentTabs": agent_tabs,
+            "busiestTabWorkspace": busiest_ws_name,
+            "busiestTabCount": busiest_ws_count,
+            "sessionDbMb": session_db_mb,
+            "sessionWalMb": session_wal_mb,
+            "aiVaultDbMb": ai_vault_mb,
+            "mainMb": 0.0,
+            "rendererMb": 0.0,
+            "idleRepoCount": len(stale_repos),
+            "rotatedLogMb": rotated_log_mb,
+            "releasableWorkerCount": len(releasable_workers),
+        },
+        "autoActions": auto_actions,
+        "settingChecks": setting_checks,
+    }
+    return _finalize_optimizer_with_process(base_state, orca_process, lang)
+
+
+def _list_doctor_tune_backups(paths: DoctorPaths) -> list[Path]:
+    """List doctor offline setting backups sorted newest first."""
+    prof_dir = paths.orca_support_dir / "profiles" / "local-default"
+    if not prof_dir.is_dir():
+        return []
+    found: list[tuple[float, str, Path]] = []
+    try:
+        for p in prof_dir.iterdir():
+            if not p.is_file() or p.is_symlink() or is_protected_path(p):
+                continue
+            if p.name.startswith("profile-state.db.doctor-tune-bak.") and p.name.endswith(".db"):
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                found.append((st.st_mtime, p.name, p))
+    except OSError:
+        return []
+    found.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [t[2] for t in found]
+
+
+def _is_orca_db_busy(db_path: Path) -> tuple[bool, str]:
+    """Return True if Orca app process or open SQLite file handles are present."""
+    if os.environ.get("ORCA_DOCTOR_ASSUME_ORCA_STOPPED") == "1":
+        return False, ""
+    rc_pg, out_pg, _ = _run_cmd(["pgrep", "-x", "Orca"], timeout=4)
+    if rc_pg == 0 and out_pg.strip():
+        return True, "Orca app process running"
+    lsof_bin = "/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else shutil.which("lsof")
+    if lsof_bin:
+        targets = [str(db_path)]
+        wal = Path(str(db_path) + "-wal")
+        if wal.exists():
+            targets.append(str(wal))
+        rc_ls, out_ls, _ = _run_cmd([lsof_bin, "-t", *targets], timeout=4)
+        if rc_ls == 0 and out_ls.strip():
+            return True, "profile-state.db still open"
+    return False, ""
+
+
+def _graceful_stop_orca(db_path: Path, wait_seconds: float = 15.0) -> tuple[bool, str]:
+    """Gracefully quit Orca.app via AppleScript and wait until SQLite handles close."""
+    busy, reason = _is_orca_db_busy(db_path)
+    if not busy:
+        return True, ""
+    if sys.platform == "darwin":
+        _run_cmd(["osascript", "-e", 'tell application "Orca" to quit'], timeout=6)
+    deadline = time.monotonic() + max(2.0, wait_seconds)
+    while time.monotonic() < deadline:
+        time.sleep(0.3)
+        busy, reason = _is_orca_db_busy(db_path)
+        if not busy:
+            time.sleep(0.35)
+            busy2, reason2 = _is_orca_db_busy(db_path)
+            if not busy2:
+                return True, ""
+            reason = reason2
+    return False, reason or "Orca did not exit cleanly within timeout"
+
+
+def _build_tuned_settings_payload(settings: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Compute tuned performance settings dictionary and list of changed setting group keys."""
+    updated = json.loads(json.dumps(settings, ensure_ascii=False))
+    changed: list[str] = []
+
+    if (
+        updated.get("windowMaterial") != "off"
+        or bool(updated.get("windowBackgroundBlur", False))
+        or not bool(updated.get("reduceVisualEffects", False))
+    ):
+        updated["windowMaterial"] = "off"
+        updated["windowBackgroundBlur"] = False
+        updated["reduceVisualEffects"] = True
+        changed.append("visual_blur")
+
+    raw_vault = updated.get("aiVaultSearch")
+    if isinstance(raw_vault, dict) and raw_vault.get("enabled") is True:
+        cur_days = raw_vault.get("historyDays")
+        if cur_days is None or (isinstance(cur_days, (int, float)) and cur_days > 30):
+            vault_copy = dict(raw_vault)
+            vault_copy["historyDays"] = 30
+            updated["aiVaultSearch"] = vault_copy
+            changed.append("ai_vault_unbounded")
+
+    chat_idle = _safe_float(updated.get("nativeChatIdleStopMinutes"), 30.0)
+    hiber_on = bool(updated.get("experimentalAgentHibernation", False))
+    hiber_ms = _safe_float(updated.get("agentHibernationIdleMs"), 1800000.0)
+    if chat_idle > 10.0 or not hiber_on or hiber_ms > 600000.0:
+        if chat_idle > 10.0:
+            updated["nativeChatIdleStopMinutes"] = 10
+        updated["experimentalAgentHibernation"] = True
+        if hiber_ms > 600000.0 or updated.get("agentHibernationIdleMs") is None:
+            updated["agentHibernationIdleMs"] = 600000
+        changed.append("idle_timeout_high")
+
+    if bool(updated.get("showGitIgnoredFiles", False)):
+        updated["showGitIgnoredFiles"] = False
+        changed.append("git_ignored_files")
+
+    if updated.get("prAutoRefresh") not in (False, "off", "manual", "minimal", "reduced", "none"):
+        updated["prAutoRefresh"] = "off"
+        changed.append("pr_auto_refresh")
+
+    return updated, changed
+
+
+def _write_profile_settings_offline(
+    paths: DoctorPaths,
+    db_path: Path,
+    new_settings: dict[str, Any],
+    make_backup: bool = True,
+) -> dict[str, Any]:
+    """Safely write profile_state_documents(domain='settings') offline with SHA-256 hash & revision bump."""
+    busy, reason = _is_orca_db_busy(db_path)
+    if busy:
+        raise RuntimeError(f"Refused offline write while DB busy: {reason}")
+    if not db_path.is_file() or is_protected_path(db_path):
+        raise FileNotFoundError(f"profile-state.db unavailable: {db_path}")
+
+    backup_path: Path | None = None
+    if make_backup:
+        backup_path = db_path.parent / f"profile-state.db.doctor-tune-bak.{int(time.time())}.{os.getpid()}.db"
+        src_conn = sqlite3.connect(str(db_path), timeout=5.0)
+        dst_conn = sqlite3.connect(str(backup_path), timeout=5.0)
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        old_baks = _list_doctor_tune_backups(paths)[5:]
+        trash_dir = _get_trash_dir()
+        for old_p in old_baks:
+            try:
+                _move_to_trash(old_p, trash_dir)
+            except Exception:
+                pass
+
+    new_payload = json.dumps(new_settings, ensure_ascii=False, separators=(",", ":"))
+    new_hash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
+    now_ms = int(time.time() * 1000)
+
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    try:
+        conn.execute("BEGIN EXCLUSIVE")
+        doc_row = conn.execute(
+            "SELECT revision FROM profile_state_documents WHERE domain = 'settings'"
+        ).fetchone()
+        if not doc_row:
+            conn.execute("ROLLBACK")
+            raise RuntimeError("settings document missing in profile-state.db")
+        doc_rev = int(doc_row[0] or 0)
+        meta_row = None
+        has_meta_table = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_state_meta'"
+            ).fetchone()
+            is not None
+        )
+        meta_rev = 0
+        if has_meta_table:
+            meta_row = conn.execute("SELECT value FROM profile_state_meta WHERE key = 'revision'").fetchone()
+            if meta_row and str(meta_row[0] or "").isdigit():
+                meta_rev = int(str(meta_row[0]))
+        next_rev = max(doc_rev, meta_rev) + 1
+        conn.execute(
+            "UPDATE profile_state_documents SET payload = ?, revision = ?, updated_at = ?, content_hash = ? WHERE domain = 'settings'",
+            (new_payload, next_rev, now_ms, new_hash),
+        )
+        if has_meta_table and meta_row is not None:
+            conn.execute(
+                "UPDATE profile_state_meta SET value = ? WHERE key = 'revision'",
+                (str(next_rev),),
+            )
+        conn.execute("COMMIT")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        chk = conn.execute("PRAGMA integrity_check").fetchone()
+        if not chk or chk[0] != "ok":
+            raise RuntimeError(f"SQLite integrity check failed after write: {chk}")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "revision": next_rev,
+        "contentHash": new_hash,
+        "backupPath": str(backup_path) if backup_path else None,
+    }
+
+
+def run_tune_settings(
+    paths: DoctorPaths,
+    mode: str = "preview",
+    restart: bool = False,
+    detached_delay: float = 0.0,
+    lang: str = "zh",
+) -> dict[str, Any]:
+    """Preview, offline-apply (with graceful Orca stop/relaunch), or restore settings row only."""
+    if detached_delay > 0:
+        time.sleep(min(float(detached_delay), 5.0))
+
+    db_path = paths.orca_support_dir / "profiles" / "local-default" / "profile-state.db"
+    p_conn = _open_sqlite_ro(db_path)
+    if p_conn is None:
+        return {
+            "ok": False,
+            "mode": mode,
+            "scheduled": False,
+            "changedKeys": [],
+            "canRestore": False,
+            "message": tr(lang, f"无法只读打开 {db_path}", f"Unable to open {db_path} read-only"),
+        }
+    try:
+        raw_settings = _load_profile_doc(p_conn, "settings")
+    finally:
+        p_conn.close()
+
+    if not isinstance(raw_settings, dict):
+        return {
+            "ok": False,
+            "mode": mode,
+            "scheduled": False,
+            "changedKeys": [],
+            "canRestore": False,
+            "message": tr(lang, "profile-state.db 中缺少有效 settings 记录", "Missing settings payload in profile-state.db"),
+        }
+
+    tuned_settings, changed_keys = _build_tuned_settings_payload(raw_settings)
+    backups = _list_doctor_tune_backups(paths)
+    busy, _ = _is_orca_db_busy(db_path)
+
+    if mode == "preview":
+        return {
+            "ok": True,
+            "mode": "preview",
+            "scheduled": False,
+            "changedKeys": changed_keys,
+            "canRestore": bool(backups),
+            "latestBackup": str(backups[0]) if backups else None,
+            "orcaRunning": busy,
+            "message": tr(
+                lang,
+                f"待调优设置 {len(changed_keys)} 项" if changed_keys else "5 项客户端设置已达推荐状态",
+                f"{len(changed_keys)} setting group(s) pending tune" if changed_keys else "All 5 client settings are already tuned",
+            ),
+        }
+
+    def _record_last_tune(summary_zh: str, summary_en: str, kind: str) -> None:
+        logs_dir = paths.orca_support_dir / "logs"
+        try:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            rec_path = logs_dir / "doctor-tune-last.json"
+            rec_path.write_text(
+                json.dumps(
+                    {
+                        "mode": kind,
+                        "ts": int(time.time() * 1000),
+                        "tsText": datetime.datetime.now(tz=local_tz()).strftime("%Y-%m-%d %H:%M:%S"),
+                        "summary_zh": summary_zh,
+                        "summary_en": summary_en,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _relaunch_orca() -> None:
+        if os.environ.get("ORCA_DOCTOR_SKIP_RELAUNCH") == "1":
+            return
+        if sys.platform == "darwin":
+            _run_cmd(["open", "-a", "Orca"], timeout=8)
+        else:
+            subprocess.Popen([paths.orca_bin, "open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if mode == "apply":
+        if not changed_keys:
+            return {
+                "ok": True,
+                "mode": "apply",
+                "applied": False,
+                "changedKeys": [],
+                "message": tr(
+                    lang,
+                    "5 项客户端性能设置已全部处于推荐值，无需重启 Orca",
+                    "All 5 client performance settings are already tuned; no Orca restart needed",
+                ),
+            }
+        was_running = busy
+        if busy and not restart:
+            return {
+                "ok": False,
+                "mode": "apply",
+                "applied": False,
+                "changedKeys": changed_keys,
+                "message": tr(
+                    lang,
+                    "Orca 正在运行中：请先退出 Orca 或加 --restart 参数后再写入 settings（Fail-Closed 拒绝运行时写库）",
+                    "Orca is running: quit Orca first or pass --restart (fail-closed against live SQLite writes)",
+                ),
+            }
+        if busy and restart:
+            stopped, stop_err = _graceful_stop_orca(db_path, wait_seconds=15.0)
+            if not stopped:
+                return {
+                    "ok": False,
+                    "mode": "apply",
+                    "applied": False,
+                    "changedKeys": changed_keys,
+                    "message": tr(
+                        lang,
+                        f"等待 Orca 优雅退出超时（未写入设置，请关闭拦截弹窗后重试）：{stop_err}",
+                        f"Timed out waiting for graceful Orca quit (nothing written): {stop_err}",
+                    ),
+                }
+        try:
+            write_res = _write_profile_settings_offline(paths, db_path, tuned_settings, make_backup=True)
+        except Exception as exc:
+            if restart and was_running:
+                _relaunch_orca()
+            return {
+                "ok": False,
+                "mode": "apply",
+                "applied": False,
+                "changedKeys": changed_keys,
+                "message": tr(
+                    lang,
+                    f"离线写入设置失败（已中止未覆盖）：{redact_text(str(exc))}",
+                    f"Offline settings write failed: {redact_text(str(exc))}",
+                ),
+            }
+        if restart:
+            _relaunch_orca()
+        now_s = datetime.datetime.now(tz=local_tz()).strftime("%H:%M:%S")
+        msg_zh = f"于 {now_s} 自动调优 {len(changed_keys)} 项设置并{'重启 Orca' if restart else '写入'}（rev={write_res['revision']}，已备份）"
+        msg_en = f"Auto-tuned {len(changed_keys)} setting group(s) at {now_s}{' with Orca restart' if restart else ''} (rev={write_res['revision']}, backup saved)"
+        _record_last_tune(msg_zh, msg_en, "apply")
+        return {
+            "ok": True,
+            "mode": "apply",
+            "applied": True,
+            "changedKeys": changed_keys,
+            "revision": write_res["revision"],
+            "contentHash": write_res["contentHash"],
+            "backupPath": write_res["backupPath"],
+            "message": tr(lang, msg_zh, msg_en),
+        }
+
+    if mode == "restore":
+        if not backups:
+            return {
+                "ok": False,
+                "mode": "restore",
+                "applied": False,
+                "message": tr(
+                    lang,
+                    "未找到可用的 settings 调优备份文件（doctor-tune-bak）",
+                    "No doctor-tune settings backup file found",
+                ),
+            }
+        latest_bak = backups[0]
+        bak_conn = _open_sqlite_ro(latest_bak)
+        if bak_conn is None:
+            return {
+                "ok": False,
+                "mode": "restore",
+                "applied": False,
+                "message": tr(lang, f"无法打开备份文件: {latest_bak}", f"Unable to open backup: {latest_bak}"),
+            }
+        try:
+            restored_settings = _load_profile_doc(bak_conn, "settings")
+        finally:
+            bak_conn.close()
+        if not isinstance(restored_settings, dict):
+            return {
+                "ok": False,
+                "mode": "restore",
+                "applied": False,
+                "message": tr(lang, "备份文件中缺少有效 settings 记录", "Backup lacks a valid settings document"),
+            }
+        was_running = busy
+        if busy and not restart:
+            return {
+                "ok": False,
+                "mode": "restore",
+                "applied": False,
+                "message": tr(
+                    lang,
+                    "Orca 正在运行中：请先退出 Orca 或加 --restart 参数后再恢复 settings",
+                    "Orca is running: quit Orca first or pass --restart before restoring settings",
+                ),
+            }
+        if busy and restart:
+            stopped, stop_err = _graceful_stop_orca(db_path, wait_seconds=15.0)
+            if not stopped:
+                return {
+                    "ok": False,
+                    "mode": "restore",
+                    "applied": False,
+                    "message": tr(
+                        lang,
+                        f"等待 Orca 优雅退出超时（未回滚设置）：{stop_err}",
+                        f"Timed out waiting for graceful Orca quit (restore aborted): {stop_err}",
+                    ),
+                }
+        try:
+            write_res = _write_profile_settings_offline(paths, db_path, restored_settings, make_backup=False)
+        except Exception as exc:
+            if restart and was_running:
+                _relaunch_orca()
+            return {
+                "ok": False,
+                "mode": "restore",
+                "applied": False,
+                "message": tr(
+                    lang,
+                    f"恢复 settings 备份失败：{redact_text(str(exc))}",
+                    f"Failed to restore settings backup: {redact_text(str(exc))}",
+                ),
+            }
+        if restart:
+            _relaunch_orca()
+        now_s = datetime.datetime.now(tz=local_tz()).strftime("%H:%M:%S")
+        msg_zh = f"于 {now_s} 从 {latest_bak.name} 精准恢复 settings 备份{'并重启 Orca' if restart else ''}（rev={write_res['revision']}，其他工作区数据未受影响）"
+        msg_en = f"Restored settings row from {latest_bak.name} at {now_s}{' with Orca restart' if restart else ''} (rev={write_res['revision']})"
+        _record_last_tune(msg_zh, msg_en, "restore")
+        return {
+            "ok": True,
+            "mode": "restore",
+            "applied": True,
+            "restoredFrom": str(latest_bak),
+            "revision": write_res["revision"],
+            "contentHash": write_res["contentHash"],
+            "message": tr(lang, msg_zh, msg_en),
+        }
+
+    return {
+        "ok": False,
+        "mode": mode,
+        "message": tr(lang, f"未知调优模式: {mode}", f"Unknown tune mode: {mode}"),
+    }
+
+
 def run_audit(
     paths: DoctorPaths, lang: str = "zh", watch_agents: list[str] | None = None, include_fleet: bool = True
 ) -> dict[str, Any]:
@@ -2093,21 +3300,10 @@ def run_audit(
     now_ms = int(time.time() * 1000)
     now_text = datetime.datetime.now(tz=local_tz()).strftime("%Y-%m-%d %H:%M:%S")
 
-    active_wt_count = 0
     ok_wt, wt_res, _ = _run_orca_json(paths, ["worktree", "ps", "--since", "2h", "--json"], timeout=8)
-    if ok_wt and isinstance(wt_res, dict):
-        for w in wt_res.get("worktrees") or []:
-            if not isinstance(w, dict):
-                continue
-            live_terms = w.get("liveTerminalCount")
-            if w.get("status") == "working" or (isinstance(live_terms, int) and live_terms > 0):
-                active_wt_count += 1
-            else:
-                agents = w.get("agents") or w.get("agentSessions") or []
-                if any(isinstance(ag, dict) and ag.get("status") in ("working", "running", "active") for ag in agents):
-                    active_wt_count += 1
+    active_wt_count, active_wt_paths, active_repo_ids = _extract_active_worktree_sets(wt_res if ok_wt else None)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
         f_rt = pool.submit(_check_runtime_watchdog, paths, lang, watch_agents)
         f_chat = pool.submit(_check_home_chat_bloat, paths, lang)
         f_auto = pool.submit(_check_automation_health, paths, lang)
@@ -2116,6 +3312,7 @@ def run_audit(
         f_mcp = pool.submit(_check_mcp_privilege_boundary, paths, lang)
         f_mac = pool.submit(_check_mac_vitals_and_orphans, paths, lang)
         f_fleet = pool.submit(_collect_orca_runtime_and_fleet, paths, lang, include_fleet)
+        f_opt = pool.submit(_collect_performance_optimizer, paths, lang, None, active_wt_paths, active_repo_ids)
 
         dim_rt, find_rt, rt_vitals = f_rt.result()
         dim_chat, find_chat, bot_vitals = f_chat.result()
@@ -2125,6 +3322,7 @@ def run_audit(
         dim_mcp, find_mcp = f_mcp.result()
         dim_mac, find_mac, mac_vitals = f_mac.result()
         orca_process, busiest_workspaces, fleet_nodes, extra_findings = f_fleet.result()
+        optimizer_state = _finalize_optimizer_with_process(f_opt.result(), orca_process, lang)
 
     for ef in extra_findings:
         if ef.get("dimension") == "runtime_watchdog":
@@ -2190,6 +3388,7 @@ def run_audit(
             "orcaProcess": orca_process,
             "busiestWorkspaces": busiest_workspaces,
             "fleetNodes": fleet_nodes,
+            "optimizer": optimizer_state,
         },
         "findings": findings,
         "dimensions": dimensions,
@@ -2738,6 +3937,377 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
             ),
         }
 
+    if kind == "trim_rotated_logs":
+        if target != "auto":
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法优化目标: {target}", f"Invalid optimize target: {target}"),
+            }
+        items = _collect_reclaimable_files(paths)
+        if not items:
+            return {
+                "ok": True,
+                "action": action,
+                "movedCount": 0,
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    "没有可安全归档的轮转日志或冗余备份",
+                    "No rotated logs or excess DB backups need archiving",
+                ),
+            }
+        trash_dir = _get_trash_dir()
+        moved_bytes = 0
+        moved_names: list[str] = []
+        errors: list[str] = []
+        for item in items:
+            src = Path(item["path"])
+            try:
+                _move_to_trash(src, trash_dir)
+                moved_bytes += int(item.get("sizeBytes") or 0)
+                moved_names.append(item["name"])
+            except Exception as exc:
+                errors.append(f"{item['name']}: {redact_text(str(exc))}")
+        reclaimed_mb = round(moved_bytes / 1048576.0, 2)
+        if not moved_names and errors:
+            return {
+                "ok": False,
+                "action": action,
+                "movedCount": 0,
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    f"归档轮转日志失败: {'; '.join(errors[:2])}",
+                    f"Failed to archive rotated logs: {'; '.join(errors[:2])}",
+                ),
+            }
+        err_suffix = (
+            tr(lang, f"（{len(errors)} 项跳过）", f" ({len(errors)} skipped)") if errors else ""
+        )
+        return {
+            "ok": len(errors) == 0,
+            "action": action,
+            "movedCount": len(moved_names),
+            "reclaimedMb": reclaimed_mb,
+            "movedFiles": moved_names,
+            "message": tr(
+                lang,
+                f"已将 {len(moved_names)} 个历史日志/冗余备份移入废纸篓（释放 {reclaimed_mb:.1f} MB，随时可恢复）{err_suffix}",
+                f"Moved {len(moved_names)} rotated log/backup file(s) to Trash ({reclaimed_mb:.1f} MB freed, reversible){err_suffix}",
+            ),
+        }
+
+    if kind == "hide_stale_repos":
+        if target != "auto":
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法优化目标: {target}", f"Invalid optimize target: {target}"),
+            }
+        ok_wt, wt_res, _ = _run_orca_json(paths, ["worktree", "ps", "--since", "2h", "--json"], timeout=8)
+        _, active_wt_paths, active_repo_ids = _extract_active_worktree_sets(wt_res if ok_wt else None)
+        stale = _collect_stale_git_repos(paths, active_wt_paths, active_repo_ids, stale_days=14)
+        if not stale:
+            return {
+                "ok": True,
+                "action": action,
+                "hiddenRepos": [],
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    "当前没有符合条件的闲置 Git 仓库需要隐藏",
+                    "No stale clean Git repositories need hiding",
+                ),
+            }
+        hidden: list[dict[str, Any]] = []
+        failed: list[str] = []
+        for r in stale:
+            ok_h, _, err_h = _run_orca_json(paths, ["repo", "hide", "--repo", f"id:{r['id']}", "--json"], timeout=8)
+            if ok_h:
+                hidden.append(r)
+            else:
+                failed.append(f"{r['displayName']}: {err_h or 'failed'}")
+        if not hidden:
+            return {
+                "ok": False,
+                "action": action,
+                "hiddenRepos": [],
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    f"隐藏闲置仓库失败: {'; '.join(failed[:2])}",
+                    f"Failed to hide stale repos: {'; '.join(failed[:2])}",
+                ),
+            }
+        names = ", ".join(r["displayName"] for r in hidden[:4])
+        if len(hidden) > 4:
+            names += f" +{len(hidden) - 4}"
+        first_unhide = f"orca repo unhide --repo id:{hidden[0]['id']}"
+        return {
+            "ok": len(failed) == 0,
+            "action": action,
+            "hiddenRepos": hidden,
+            "reclaimedMb": 0.0,
+            "message": tr(
+                lang,
+                f"已在侧栏隐藏 {len(hidden)} 个长期闲置 Git 仓库（{names}），可用 `{first_unhide}` 恢复",
+                f"Hid {len(hidden)} stale Git repo(s) from sidebar ({names}); restore via `{first_unhide}`",
+            ),
+        }
+
+    if kind == "release_settled_workers":
+        if target != "auto":
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法优化目标: {target}", f"Invalid optimize target: {target}"),
+            }
+        workers = _collect_releasable_workers(paths)
+        if not workers:
+            return {
+                "ok": True,
+                "action": action,
+                "releasedCount": 0,
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    "当前没有可释放的滞留 Worker 终端",
+                    "No reclaimable settled worker terminals found",
+                ),
+            }
+        released_ids: list[str] = []
+        retained_ids: list[str] = []
+        failed: list[str] = []
+        for w in workers:
+            did = w["dispatchId"]
+            ok_rel, rel_res, err_rel = _run_orca_json(
+                paths,
+                ["orchestration", "worker-release", "--dispatch", did, "--json"],
+                timeout=8,
+            )
+            if not ok_rel:
+                failed.append(f"{did}: {err_rel or 'error'}")
+                continue
+            status_val = ""
+            if isinstance(rel_res, dict):
+                status_val = str(rel_res.get("terminalState") or rel_res.get("status") or "")
+            if status_val == "retained":
+                retained_ids.append(did)
+            else:
+                released_ids.append(did)
+        if failed and not released_ids and not retained_ids:
+            return {
+                "ok": False,
+                "action": action,
+                "releasedCount": 0,
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    f"释放 Worker 终端失败: {'; '.join(failed[:2])}",
+                    f"Failed to release worker terminals: {'; '.join(failed[:2])}",
+                ),
+            }
+        return {
+            "ok": len(failed) == 0,
+            "action": action,
+            "releasedCount": len(released_ids),
+            "retainedCount": len(retained_ids),
+            "reclaimedMb": 0.0,
+            "message": tr(
+                lang,
+                f"已释放 {len(released_ids)} 个已结算 Worker 终端"
+                + (f"（另有 {len(retained_ids)} 个被规则保留）" if retained_ids else ""),
+                f"Released {len(released_ids)} settled worker terminal(s)"
+                + (f" ({len(retained_ids)} retained by policy)" if retained_ids else ""),
+            ),
+        }
+
+    if kind == "run_workspace_cleanup":
+        if target != "auto":
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法优化目标: {target}", f"Invalid optimize target: {target}"),
+            }
+        preview = _collect_cleanup_candidates(paths)
+        if preview["count"] == 0:
+            return {
+                "ok": True,
+                "action": action,
+                "removedCount": 0,
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    "当前没有符合 Orca 清理规则的过期工作区",
+                    "No eligible expired worktrees to clean up",
+                ),
+            }
+        ok_cl, cl_res, err_cl = _run_orca_json(paths, ["workspace", "cleanup", "run", "--json"], timeout=20)
+        if not ok_cl:
+            return {
+                "ok": False,
+                "action": action,
+                "removedCount": 0,
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    f"执行工作区清理失败: {err_cl or 'unknown'}",
+                    f"Workspace cleanup run failed: {err_cl or 'unknown'}",
+                ),
+            }
+        removed_rows = (cl_res.get("removed") if isinstance(cl_res, dict) else None) or []
+        removed_cnt = len(removed_rows) if isinstance(removed_rows, list) and removed_rows else preview["count"]
+        return {
+            "ok": True,
+            "action": action,
+            "removedCount": removed_cnt,
+            "reclaimedMb": preview["reclaimMb"],
+            "message": tr(
+                lang,
+                f"已完成过期 Worktree 清理（移除 {removed_cnt} 项，释放约 {preview['reclaimMb']:.1f} MB）",
+                f"Cleaned up {removed_cnt} expired worktree(s) (~{preview['reclaimMb']:.1f} MB freed)",
+            ),
+        }
+
+    if kind == "sweep_orphan_mcps":
+        if target != "auto":
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法优化目标: {target}", f"Invalid optimize target: {target}"),
+            }
+        orphans = _collect_reapable_orphan_pids(paths)
+        if not orphans:
+            return {
+                "ok": True,
+                "action": action,
+                "terminatedPids": [],
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    "未检测到可安全清退的 ppid=1 孤立辅助子进程",
+                    "No verified ppid=1 orphan helper processes found",
+                ),
+            }
+        killed_pids: list[int] = []
+        killed_mb = 0.0
+        errors = []
+        for o in orphans:
+            pid = int(o["pid"])
+            if not _verify_reapable_orphan_pid(pid):
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed_pids.append(pid)
+                killed_mb += _safe_float(o.get("rssMb"))
+            except ProcessLookupError:
+                continue
+            except OSError as exc:
+                errors.append(f"#{pid}: {redact_text(str(exc))}")
+        killed_mb = round(killed_mb, 1)
+        if not killed_pids and errors:
+            return {
+                "ok": False,
+                "action": action,
+                "terminatedPids": [],
+                "reclaimedMb": 0.0,
+                "message": tr(
+                    lang,
+                    f"清退孤儿进程失败: {'; '.join(errors[:2])}",
+                    f"Failed to sweep orphan processes: {'; '.join(errors[:2])}",
+                ),
+            }
+        return {
+            "ok": len(errors) == 0,
+            "action": action,
+            "terminatedPids": killed_pids,
+            "reclaimedMb": killed_mb,
+            "message": tr(
+                lang,
+                f"已安全结束 {len(killed_pids)} 个孤儿辅助子进程（约 {killed_mb:.1f} MB RSS）",
+                f"Terminated {len(killed_pids)} verified orphan helper process(es) (~{killed_mb:.1f} MB RSS)",
+            ),
+        }
+
+    if kind == "optimize_all":
+        if target != "safe":
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法优化模式: {target}", f"Invalid optimize scope: {target}"),
+            }
+        ok_wt, wt_res, _ = _run_orca_json(paths, ["worktree", "ps", "--since", "2h", "--json"], timeout=8)
+        _, active_wt_paths, active_repo_ids = _extract_active_worktree_sets(wt_res if ok_wt else None)
+
+        pending_actions: list[str] = []
+        if _collect_reclaimable_files(paths):
+            pending_actions.append("trim_rotated_logs:auto")
+        if _collect_stale_git_repos(paths, active_wt_paths, active_repo_ids, stale_days=14):
+            pending_actions.append("hide_stale_repos:auto")
+        if _collect_releasable_workers(paths):
+            pending_actions.append("release_settled_workers:auto")
+        if _collect_cleanup_candidates(paths)["count"] > 0:
+            pending_actions.append("run_workspace_cleanup:auto")
+        if _collect_reapable_orphan_pids(paths):
+            pending_actions.append("sweep_orphan_mcps:auto")
+
+        if not pending_actions:
+            return {
+                "ok": True,
+                "action": action,
+                "steps": [],
+                "totalReclaimedMb": 0.0,
+                "appliedCount": 0,
+                "message": tr(
+                    lang,
+                    "当前所有可在线优化项目均已处于精简状态",
+                    "All safe online optimization targets are already clean",
+                ),
+            }
+
+        steps: list[dict[str, Any]] = []
+        all_ok = True
+        total_mb = 0.0
+        applied_count = 0
+        for act in pending_actions:
+            step_res = run_fix(paths, act, lang=lang)
+            step_ok = bool(step_res.get("ok"))
+            step_mb = round(_safe_float(step_res.get("reclaimedMb")), 2)
+            total_mb += step_mb
+            if step_ok:
+                applied_count += 1
+            else:
+                all_ok = False
+            steps.append(
+                {
+                    "action": act,
+                    "ok": step_ok,
+                    "message": str(step_res.get("message") or ""),
+                    "reclaimedMb": step_mb,
+                }
+            )
+
+        total_mb = round(total_mb, 2)
+        step_msgs = [s["message"] for s in steps if s.get("message")]
+        summary_msg = tr(
+            lang,
+            f"已完成 {applied_count}/{len(steps)} 项在线安全优化"
+            + (f"（累计释放 {total_mb:.1f} MB）" if total_mb >= 0.1 else "")
+            + (f"：{'；'.join(step_msgs)}" if step_msgs else ""),
+            f"Applied {applied_count}/{len(steps)} safe online optimization(s)"
+            + (f" ({total_mb:.1f} MB freed)" if total_mb >= 0.1 else "")
+            + (f": {'; '.join(step_msgs)}" if step_msgs else ""),
+        )
+        return {
+            "ok": all_ok,
+            "action": action,
+            "steps": steps,
+            "totalReclaimedMb": total_mb,
+            "appliedCount": applied_count,
+            "message": summary_msg,
+        }
+
     return {
         "ok": False,
         "action": action,
@@ -2792,6 +4362,26 @@ def main() -> int:
     p_fix.add_argument("--lang", choices=["zh", "en"], default="zh", help="Output language (zh or en).")
     p_fix.add_argument("--json", action="store_true")
 
+    p_opt = sub.add_parser("optimize", help="Run safe non-disruptive Orca performance optimization.")
+    p_opt.add_argument(
+        "--scope",
+        choices=["safe", "logs", "repos", "workers", "cleanup", "orphans"],
+        default="safe",
+        help="Optimization scope (default: safe = all online allowlisted items).",
+    )
+    p_opt.add_argument("--lang", choices=["zh", "en"], default="zh", help="Output language (zh or en).")
+    p_opt.add_argument("--json", action="store_true")
+
+    p_tune = sub.add_parser("tune-settings", help="Preview, offline-apply (graceful Orca restart), or restore performance settings.")
+    tgrp = p_tune.add_mutually_exclusive_group()
+    tgrp.add_argument("--preview", action="store_true", help="Preview pending settings changes (read-only).")
+    tgrp.add_argument("--apply", action="store_true", help="Apply recommended performance settings to profile-state.db offline.")
+    tgrp.add_argument("--restore", action="store_true", help="Restore settings row from the latest doctor-tune backup.")
+    p_tune.add_argument("--restart", action="store_true", help="Gracefully quit Orca before offline DB write and relaunch after.")
+    p_tune.add_argument("--detached-delay", type=float, default=0.0, help="Delay seconds before quitting Orca.")
+    p_tune.add_argument("--lang", choices=["zh", "en"], default="zh", help="Output language (zh or en).")
+    p_tune.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     paths = get_paths()
 
@@ -2812,6 +4402,38 @@ def main() -> int:
     if args.cmd == "fix":
         res = run_fix(paths, args.action, lang=args.lang)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "optimize":
+        scope_map = {
+            "safe": "optimize_all:safe",
+            "logs": "trim_rotated_logs:auto",
+            "repos": "hide_stale_repos:auto",
+            "workers": "release_settled_workers:auto",
+            "cleanup": "run_workspace_cleanup:auto",
+            "orphans": "sweep_orphan_mcps:auto",
+        }
+        action = scope_map[args.scope]
+        res = run_fix(paths, action, lang=args.lang)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or "")
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "tune-settings":
+        t_mode = "restore" if args.restore else ("apply" if args.apply else "preview")
+        res = run_tune_settings(
+            paths,
+            mode=t_mode,
+            restart=bool(args.restart),
+            detached_delay=float(args.detached_delay or 0.0),
+            lang=args.lang,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or "")
         return 0 if res.get("ok") else 1
 
     return 1

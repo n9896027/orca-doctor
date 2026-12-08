@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -9,9 +9,12 @@ import type {
   DoctorFixResponse,
   DoctorFleetNode,
   DoctorLang,
+  DoctorOptimizeResponse,
+  DoctorOptimizeStep,
   DoctorProposeBotResponse,
   DoctorSnapshot,
   DoctorTestAlertResponse,
+  DoctorTuneSettingsResponse,
 } from './protocol'
 
 const DEFAULT_REFRESH_SECONDS = 60
@@ -35,6 +38,7 @@ export interface DoctorDeps {
     timeoutMs?: number,
     stdinText?: string,
   ) => Promise<{ stdout: string; stderr: string; exitCode: number }>
+  spawnDetached?: (cmd: string, args: string[]) => void
   cliScriptPath?: string
   orcaBin?: string
   pluginVersion?: string
@@ -108,7 +112,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.1.1'
+  return '1.2.0'
 }
 
 export function resolveOrcaBin(custom?: string): string {
@@ -313,8 +317,18 @@ function statusBarPayload(snap: DoctorSnapshot, lang: DoctorLang) {
 
 let stopActiveWorker: (() => void) | null = null
 
+function defaultSpawnDetached(cmd: string, args: string[]): void {
+  const child = spawn(cmd, args, {
+    env: buildEnv(),
+    detached: true,
+    stdio: 'ignore',
+  })
+  child.unref()
+}
+
 export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   const runCli = deps.runCli ?? defaultRunCli
+  const spawnDetached = deps.spawnDetached ?? defaultSpawnDetached
   const now = deps.now ?? (() => Date.now())
   const monoNow = deps.monoNow ?? (() => Math.floor(performance.now()))
   const scriptPath = resolveCliScriptPath(deps.cliScriptPath)
@@ -710,6 +724,166 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
   })
 
+  async function executeOptimize(actionInput?: string): Promise<DoctorOptimizeResponse> {
+    const lang = await resolveLang()
+    const action = typeof actionInput === 'string' && actionInput.trim() ? actionInput.trim() : 'optimize_all:safe'
+    if (fixLock) {
+      return {
+        ok: false,
+        action,
+        message: tr(lang, '已有另一项优化或修复正在进行中，请稍候完成', 'Another fix or optimization is already in progress'),
+        snapshot: latest,
+      }
+    }
+    fixLock = true
+    try {
+      const optRes = await runCli(
+        ['python3', scriptPath, 'fix', '--action', action, '--lang', lang, '--json'],
+        35000,
+      )
+      let parsed: {
+        ok?: boolean
+        action?: string
+        message?: string
+        steps?: DoctorOptimizeStep[]
+        totalReclaimedMb?: number
+        appliedCount?: number
+      } = {}
+      try {
+        parsed = JSON.parse(optRes.stdout || '{}')
+      } catch {
+        parsed = {
+          ok: false,
+          message: redactError(optRes.stderr || tr(lang, '优化脚本输出非 JSON', 'Optimizer output was not JSON')),
+        }
+      }
+      const ok = Boolean(parsed.ok) && optRes.exitCode === 0
+      const message = String(
+        parsed.message ||
+          (ok ? tr(lang, '一键安全优化完成并已复检', 'Safe optimization complete and re-verified') : redactError(optRes.stderr || tr(lang, '优化未完成', 'Optimization failed'))),
+      )
+      let updatedSnap = latest
+      try {
+        updatedSnap = await performScan()
+      } catch {
+        // retain previous snapshot if follow-up scan fails
+      }
+      return {
+        ok,
+        action,
+        message,
+        steps: Array.isArray(parsed.steps) ? parsed.steps : undefined,
+        totalReclaimedMb: typeof parsed.totalReclaimedMb === 'number' ? parsed.totalReclaimedMb : undefined,
+        appliedCount: typeof parsed.appliedCount === 'number' ? parsed.appliedCount : undefined,
+        snapshot: updatedSnap,
+      }
+    } finally {
+      fixLock = false
+    }
+  }
+
+  orca.panels.handle('doctor.optimize', async (input) => executeOptimize(input?.action))
+
+  async function executeTuneSettings(mode: 'apply' | 'restore'): Promise<DoctorTuneSettingsResponse> {
+    const lang = await resolveLang()
+    if (fixLock) {
+      return {
+        ok: false,
+        mode,
+        scheduled: false,
+        message: tr(lang, '已有另一项优化或修复正在进行中，请稍候完成', 'Another fix or optimization is already in progress'),
+        snapshot: latest,
+      }
+    }
+    fixLock = true
+    try {
+      const preRes = await runCli(
+        ['python3', scriptPath, 'tune-settings', '--preview', '--lang', lang, '--json'],
+        8000,
+      )
+      let parsed: { ok?: boolean; changedKeys?: string[]; canRestore?: boolean; message?: string } = {}
+      try {
+        parsed = JSON.parse(preRes.stdout || '{}')
+      } catch {
+        parsed = { ok: false, message: redactError(preRes.stderr || 'invalid JSON from tune-settings --preview') }
+      }
+      if (!parsed.ok || preRes.exitCode !== 0) {
+        return {
+          ok: false,
+          mode,
+          scheduled: false,
+          message: String(parsed.message || redactError(preRes.stderr || tr(lang, '预检失败', 'Preview failed'))),
+          snapshot: latest,
+        }
+      }
+      const changedKeys = Array.isArray(parsed.changedKeys) ? parsed.changedKeys : []
+      if (mode === 'apply' && changedKeys.length === 0) {
+        return {
+          ok: true,
+          mode,
+          scheduled: false,
+          changedKeys: [],
+          message: tr(
+            lang,
+            '5 项客户端性能设置已全部处于推荐值，无需重启 Orca',
+            'All 5 client performance settings are already tuned; no restart needed',
+          ),
+          snapshot: latest,
+        }
+      }
+      if (mode === 'restore' && !parsed.canRestore) {
+        return {
+          ok: false,
+          mode,
+          scheduled: false,
+          message: tr(
+            lang,
+            '未找到可恢复的 settings 备份文件',
+            'No doctor-tune settings backup file found to restore',
+          ),
+          snapshot: latest,
+        }
+      }
+      const flag = mode === 'restore' ? '--restore' : '--apply'
+      spawnDetached('python3', [
+        scriptPath,
+        'tune-settings',
+        flag,
+        '--restart',
+        '--detached-delay',
+        '1.2',
+        '--lang',
+        lang,
+        '--json',
+      ])
+      return {
+        ok: true,
+        mode,
+        scheduled: true,
+        changedKeys,
+        message:
+          mode === 'restore'
+            ? tr(
+                lang,
+                '已启动安全恢复任务：Orca 将在约 1 秒后优雅重启、回滚 settings 备份并自动重新打开（约 3–5 秒）。',
+                'Scheduled settings restore: Orca will quit cleanly in ~1s, restore your settings backup, and relaunch (~3–5s).',
+              )
+            : tr(
+                lang,
+                `已启动自动调优任务（待调整 ${changedKeys.length} 项）：Orca 将在约 1 秒后优雅重启、备份并写入推荐设置后自动重开（约 3–5 秒）。`,
+                `Scheduled auto-tune (${changedKeys.length} group(s)): Orca will quit cleanly in ~1s, backup & apply settings, then relaunch (~3–5s).`,
+              ),
+        snapshot: latest,
+      }
+    } finally {
+      fixLock = false
+    }
+  }
+
+  orca.panels.handle('doctor.tuneSettings', async (input) =>
+    executeTuneSettings(input?.mode === 'restore' ? 'restore' : 'apply'),
+  )
+
   orca.panels.handle('doctor.consult', async (input): Promise<DoctorConsultResponse> => {
     const lang = await resolveLang()
     const symptom = typeof input?.symptom === 'string' ? input.symptom.trim() : ''
@@ -1016,6 +1190,16 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       `Doctor for Orca：${snap.status}（${snap.summary.passedDimensions}/${snap.summary.totalDimensions} 通过，故障 ${snap.summary.errorCount} / 预警 ${snap.summary.warningCount}）`,
       `Doctor for Orca: ${snap.status} (${snap.summary.passedDimensions}/${snap.summary.totalDimensions} passed, ${snap.summary.errorCount} error / ${snap.summary.warningCount} warn)`,
     )
+  })
+
+  orca.commands.register('optimize', async () => {
+    const res = await executeOptimize('optimize_all:safe')
+    return res.message
+  })
+
+  orca.commands.register('tuneSettings', async () => {
+    const res = await executeTuneSettings('apply')
+    return res.message
   })
 
   orca.commands.register('testAlert', async () => {

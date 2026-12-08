@@ -4,7 +4,7 @@
 **Orca 零 Token 常驻 7 维生态体检、免 SSH 配对机器与重度工作区监控、白名单一键自愈及双语遥测面板。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.1.1-60a5fa.svg)](orca-plugin.json)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.2.0-60a5fa.svg)](orca-plugin.json)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -23,6 +23,11 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
   <source media="(prefers-color-scheme: light)" srcset="assets/screenshot-light.png">
   <img src="assets/screenshot-en.png" alt="Doctor for Orca Telemetry Overview">
 </picture>
+
+### What's New in v1.2.0
+
+- **1-Click Safe Performance Optimizer**: Scores Orca UI/process smoothness (0–100) and executes 5 non-disruptive online cleanups cleanly (`trim_rotated_logs:auto` to Trash, `hide_stale_repos:auto` for clean ≥14d repos, `release_settled_workers:auto` for official `reclaimable` workers, `run_workspace_cleanup:auto`, and `sweep_orphan_mcps:auto`) via the **Performance Optimizer** card, `Doctor: 1-Click Safe Optimize`, or CLI `optimize`.
+- **Safe Offline Auto-Tune for 5 Client Settings (`Doctor: Apply 5 Performance Settings & Restart Orca`)**: Audits 6 client settings (`windowMaterial`/`windowBackgroundBlur`/`reduceVisualEffects`, `aiVaultSearch.historyDays`, `nativeChatIdleStopMinutes`/`agentHibernationIdleMs`, `showGitIgnoredFiles`, `prAutoRefresh`, and open `unifiedTabs` bloat) and offers an inline-confirmed **Auto-Tune & Restart Orca** button that takes a SQLite backup, quits Orca gracefully, updates only the `settings` row with valid SHA-256 `content_hash` & `revision`, verifies integrity, and relaunches Orca—plus **Restore Settings Backup** rollback without touching chats or worktrees.
 
 ### What's New in v1.1.1
 
@@ -99,7 +104,10 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py audit --lang en --json
 ### 核心能力
 
 1. **零 Token 7 维自检**：不调用大模型、不直写 Orca SQLite（全链路 `?mode=ro` 只读探测），面板打开 `15s` 实时刷新 / 后台自动降档 `60s` 省流 + 状态栏实时绿/黄/红灯与 5m 平均温度提示。
-2. **免 SSH 编队与工作区监控（v1.1.1 新增）**：
+2. **流畅度体检与一键优化（v1.2.0 新增）**：
+   - 在线零中断安全优化：轮转日志与冗余库备份安全移入废纸篓（保留最新 2 份）、侧栏隐藏 ≥14 天无未提交改动的闲置 Git 仓库（可 `unhide` 恢复）、释放官方 `reclaimable` 滞留 Worker、预览清理过期 worktree、二次 `ps` 校验清退孤儿进程；
+   - 客户端 5 项高卡顿设置一键自动调优：先用 `sqlite3.backup()` 备份再优雅退出 Orca，离线更新 `windowMaterial: "off"`、`aiVaultSearch.historyDays: 30`、空闲/休眠 `10m`、关闭 `showGitIgnoredFiles`、设 `prAutoRefresh: "off"` 并校验 SHA-256 哈希与完整性后自动拉起 Orca，支持只回滚 `settings` 不丢其他工作区数据。
+3. **免 SSH 编队与工作区监控（v1.1.1 新增）**：
    - 自动汇总本机 **Orca 三进程（Main / 渲染 / Helpers）**内存拆解与 Top 5 重度活跃工作区负载；
    - 通过 Orca 原生配对通道探测所有远程服务器（自动剔除本机自回环与重复 `runtimeId`），远程节点离线时自动保留断连前最后一次 CPU/RAM 读数；
    - 新增 **发送测试通知（Test Alert）** 按钮与命令，以及睡眠唤醒 45s 宽限期与每小时 6 条通知防打扰限流。

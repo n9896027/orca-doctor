@@ -145,6 +145,83 @@ export interface DoctorFleetNode {
   lastReadingText?: string
 }
 
+export type DoctorOptimizerLevel = 'smooth' | 'moderate' | 'strained'
+
+export interface DoctorOptimizerAction {
+  id: string
+  action: string
+  title: string
+  detail: string
+  count: number
+  reclaimMb: number
+  reversible: boolean
+}
+
+export interface DoctorOptimizerSettingCheck {
+  id: string
+  status: 'ok' | 'warn'
+  title: string
+  current: string
+  recommended: string
+  path: string
+}
+
+export interface DoctorOptimizerMetrics {
+  totalTabs: number
+  agentTabs: number
+  busiestTabWorkspace: string | null
+  busiestTabCount: number
+  sessionDbMb: number
+  sessionWalMb: number
+  aiVaultDbMb: number
+  mainMb: number
+  rendererMb: number
+  idleRepoCount: number
+  rotatedLogMb: number
+  releasableWorkerCount: number
+}
+
+export interface DoctorOptimizerState {
+  score: number
+  level: DoctorOptimizerLevel
+  summary: string
+  actionableCount: number
+  totalReclaimMb: number
+  warnSettingsCount: number
+  tunableSettingsCount?: number
+  canRestoreSettings?: boolean
+  lastTuneSummary?: string | null
+  metrics: DoctorOptimizerMetrics
+  autoActions: DoctorOptimizerAction[]
+  settingChecks: DoctorOptimizerSettingCheck[]
+}
+
+export interface DoctorTuneSettingsResponse {
+  ok: boolean
+  mode: 'apply' | 'restore'
+  scheduled: boolean
+  message: string
+  changedKeys?: string[]
+  snapshot?: DoctorSnapshot | null
+}
+
+export interface DoctorOptimizeStep {
+  action: string
+  ok: boolean
+  message: string
+  reclaimedMb?: number
+}
+
+export interface DoctorOptimizeResponse {
+  ok: boolean
+  action: string
+  message: string
+  steps?: DoctorOptimizeStep[]
+  totalReclaimedMb?: number
+  appliedCount?: number
+  snapshot: DoctorSnapshot | null
+}
+
 export interface DoctorTelemetry {
   macHistory: DoctorMacSample[]
   memoryBuckets: DoctorMemoryBucket[]
@@ -153,6 +230,7 @@ export interface DoctorTelemetry {
   orcaProcess?: DoctorOrcaProcessVitals | null
   busiestWorkspaces?: DoctorWorkspaceLoad[]
   fleetNodes?: DoctorFleetNode[]
+  optimizer?: DoctorOptimizerState | null
 }
 
 export interface DoctorSnapshot {
@@ -216,6 +294,8 @@ declare module 'orca' {
     'doctor.heartbeat': { input?: { visible?: boolean } | null; output: { ok: boolean; pollMode: 'fast' | 'slow'; intervalSeconds: number } }
     'doctor.setLanguage': { input: { language: DoctorLang }; output: DoctorSnapshot }
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
+    'doctor.optimize': { input?: { action?: string } | null; output: DoctorOptimizeResponse }
+    'doctor.tuneSettings': { input: { mode: 'apply' | 'restore' }; output: DoctorTuneSettingsResponse }
     'doctor.consult': { input: { symptom: string; findingId?: string }; output: DoctorConsultResponse }
     'doctor.proposeBot': { output: DoctorProposeBotResponse }
     'doctor.testAlert': { output: DoctorTestAlertResponse }
