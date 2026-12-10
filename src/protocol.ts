@@ -94,6 +94,23 @@ export interface DoctorBotChatLoad {
   forkCount: number
 }
 
+export interface DoctorGroupChatLoad {
+  groupId: string
+  groupName: string
+  botId: string
+  botName: string
+  agent: string
+  sessionId: string
+  scope?: 'group' | 'thread'
+  threadName?: string | null
+  items: number
+  kb: number
+  blobKb?: number
+  warnKb: number
+  errKb: number
+  status: DimensionStatus
+}
+
 export interface DoctorCronJob {
   name: string
   agent: string
@@ -226,6 +243,7 @@ export interface DoctorTelemetry {
   macHistory: DoctorMacSample[]
   memoryBuckets: DoctorMemoryBucket[]
   botChats: DoctorBotChatLoad[]
+  groupChats?: DoctorGroupChatLoad[]
   automations: DoctorAutomationTelemetry
   orcaProcess?: DoctorOrcaProcessVitals | null
   busiestWorkspaces?: DoctorWorkspaceLoad[]

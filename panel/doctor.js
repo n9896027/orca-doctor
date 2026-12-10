@@ -453,7 +453,7 @@ function renderHeaderAndMatrix(snap) {
     .join('')
 }
 
-function parseEvidenceForDisplay(finding, botChats) {
+function parseEvidenceForDisplay(finding, botChats, groupChats) {
   const dict = t()
   const raw = String(finding.evidence || '').trim()
   const chips = []
@@ -485,13 +485,24 @@ function parseEvidenceForDisplay(finding, botChats) {
   }
 
   let meter = null
-  if (finding.dimension === 'home_chat_bloat' && finding.id?.startsWith('chat-bloat-')) {
+  const isHomeBloat = finding.id?.startsWith('chat-bloat-')
+  const isGroupBloat = finding.id?.startsWith('group-chat-bloat-')
+  if (finding.dimension === 'home_chat_bloat' && (isHomeBloat || isGroupBloat)) {
     const mTitleKb = /\(([0-9.]+)\s*KB\)/i.exec(finding.title || '')
-    const mThreshKb = /([0-9.]+)\s*KB/i.exec(raw)
+    const mThreshKb = /(?:阈值|建议\s*<|limit|target\s*<)\s*([0-9.]+)\s*KB/i.exec(raw) || /([0-9.]+)\s*KB/i.exec(raw)
     let curKb = mTitleKb ? Number(mTitleKb[1]) : null
     let limitKb = mThreshKb ? Number(mThreshKb[1]) : null
-    if ((curKb == null || limitKb == null) && Array.isArray(botChats)) {
+    if ((curKb == null || limitKb == null) && isHomeBloat && Array.isArray(botChats)) {
       const matched = botChats.find((b) => (finding.title || '').startsWith(b.name))
+      if (matched) {
+        curKb = matched.kb
+        limitKb = finding.severity === 'error' ? matched.errKb : matched.warnKb
+      }
+    }
+    if ((curKb == null || limitKb == null) && isGroupBloat && Array.isArray(groupChats)) {
+      const matched = groupChats.find(
+        (g) => (finding.title || '').includes(g.groupName) && (finding.title || '').includes(g.botName),
+      )
       if (matched) {
         curKb = matched.kb
         limitKb = finding.severity === 'error' ? matched.errKb : matched.warnKb
@@ -533,6 +544,7 @@ function renderFindings(snap) {
   const meta = $('findingsMeta')
   const listEl = $('findingsBody')
   const botChats = snap.telemetry?.botChats || []
+  const groupChats = snap.telemetry?.groupChats || []
 
   meta.textContent =
     errorCount + warningCount === 0
@@ -566,7 +578,7 @@ function renderFindings(snap) {
       const consulted = getConsultedRecord(snap, f.id)
       const isConfirmingReconsult = confirmReconsultFindingId === f.id
 
-      const parsed = parseEvidenceForDisplay(f, botChats)
+      const parsed = parseEvidenceForDisplay(f, botChats, groupChats)
       const chipsHtml = parsed.chips.length
         ? `<div class="finding-chips">${parsed.chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')}</div>`
         : ''
