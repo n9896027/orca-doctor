@@ -1043,3 +1043,94 @@ test('doctor.consult skips recording failed sends, deduplicates free-text sympto
     ),
   )
 })
+
+test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate consultations by stable findingId', async () => {
+  const host = makeHost()
+  const cliCalls: string[][] = []
+  const groupFinding = {
+    id: 'group-chat-bloat-grp00001-alpha-bot',
+    dimension: 'home_chat_bloat',
+    severity: 'error' as const,
+    title: '群聊「测试群」alpha-bot 会话严重膨胀 (4200.0 KB)',
+    evidence: 'session=bot-group-member-demo0001, items=3200, bytes=4300800 (阈值 3500 KB), 请移出再加回刷新',
+    fixable: false,
+    fixAction: null,
+    fixLabel: null,
+  }
+  const snap = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 0, fixableCount: 0 },
+    findings: [groupFinding],
+    telemetry: {
+      macHistory: [],
+      memoryBuckets: [],
+      botChats: [],
+      groupChats: [
+        {
+          groupId: 'grp00001-demo',
+          groupName: '测试群',
+          botId: 'bot-1',
+          botName: 'alpha-bot',
+          agent: 'antigravity',
+          sessionId: 'bot-group-member-demo0001',
+          scope: 'group',
+          threadName: null,
+          items: 3200,
+          kb: 4200.0,
+          blobKb: 1100.0,
+          warnKb: 1500,
+          errKb: 3500,
+          status: 'error',
+        },
+      ],
+      automations: {
+        enabledCount: 0,
+        cronCount: 0,
+        eventCount: 0,
+        onceCount: 0,
+        cronJobs: [],
+        collidingMinutes: [],
+      },
+    },
+  })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          orcaBin: '/tmp/fake_orca',
+          runCli: async (args) => {
+            cliCalls.push(args)
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(snap), stderr: '', exitCode: 2 }
+            }
+            return { stdout: JSON.stringify({ ok: true, result: { chatId: 'chat:group-bloat-1' } }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
+  )
+
+  const res = await activeWorker.request('doctor.snapshot')
+  assert.equal(res.summary.totalDimensions, 7)
+  assert.equal(res.telemetry?.groupChats?.length, 1)
+  assert.equal(res.telemetry?.groupChats?.[0]?.kb, 4200.0)
+
+  const c1 = await activeWorker.request('doctor.consult', {
+    symptom: groupFinding.title,
+    findingId: groupFinding.id,
+  })
+  assert.equal(c1.ok, true)
+  assert.equal(c1.alreadyDispatched, false)
+
+  const sendsBefore = cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length
+  const c2 = await activeWorker.request('doctor.consult', {
+    symptom: groupFinding.title,
+    findingId: groupFinding.id,
+  })
+  assert.equal(c2.ok, true)
+  assert.equal(c2.alreadyDispatched, true)
+  assert.equal(cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length, sendsBefore)
+})

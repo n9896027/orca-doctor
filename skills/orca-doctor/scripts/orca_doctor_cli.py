@@ -65,6 +65,10 @@ GROUP_REPLY_SWALLOWED_WINDOW_MS = 6 * 3600 * 1000
 GROUP_REPLY_SWALLOWED_MSG_LIMIT = 300
 GROUP_REPLY_SWALLOWED_MAX_DELTA_MS = 5000
 GROUP_REPLY_SWALLOWED_MIN_PROSE_CHARS = 20
+GROUP_CHAT_WARN_KB = 1500.0
+GROUP_CHAT_ERR_KB = 3500.0
+GROUP_CHAT_PI_WARN_KB = 800.0
+GROUP_CHAT_PI_ERR_KB = 1800.0
 RE_OP_TOKEN = re.compile(r"(\d{13}-[0-9a-f]{16,})")
 RE_OP_TS_PREFIX = re.compile(r"^(\d{13})(?:-|$)")
 
@@ -204,6 +208,21 @@ def _run_orca_envelope(paths: DoctorPaths, args: list[str], timeout: int = 12) -
 def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tuple[bool, Any, str]:
     ok, res, _, err = _run_orca_envelope(paths, args, timeout=timeout)
     return ok, res, err
+
+
+def _resolve_support_file(paths: DoctorPaths, *parts: str) -> Path:
+    """Resolve a file inside Orca's support directory with Orca/orca case fallback."""
+    primary = paths.orca_support_dir.joinpath(*parts)
+    if primary.exists():
+        return primary
+    dir_name = paths.orca_support_dir.name
+    if dir_name in ("Orca", "orca"):
+        alt_name = "orca" if dir_name == "Orca" else "Orca"
+        alt = paths.orca_support_dir.parent / alt_name
+        candidate = alt.joinpath(*parts)
+        if candidate.exists():
+            return candidate
+    return primary
 
 
 def _open_sqlite_ro(db_path: Path) -> sqlite3.Connection | None:
@@ -687,16 +706,323 @@ def _load_profile_bots(profile_conn: sqlite3.Connection) -> list[dict[str, Any]]
     return bots
 
 
+def _extract_string_set(raw: Any) -> set[str]:
+    """Extract non-empty trimmed strings from a list or dict value."""
+    out: set[str] = set()
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                out.add(item.strip())
+    elif isinstance(raw, dict):
+        for val in raw.values():
+            if isinstance(val, str) and val.strip():
+                out.add(val.strip())
+    return out
+
+
+def _short_group_session_id(sid: str) -> str:
+    """Shorten a group member session ID while keeping its unique suffix visible."""
+    clean = sid.strip()
+    if clean.startswith("bot-group-member-"):
+        return clean[:25]
+    return clean[:16]
+
+
+def _check_active_group_member_bloat(
+    paths: DoctorPaths,
+    s_conn: sqlite3.Connection,
+    bot_by_id: dict[str, dict[str, str]],
+    lang: str = "zh",
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]], int, float]:
+    """Read-only bloat audit for active bot-group-member-* sessions (excluding formerSessionIds)."""
+    orch_db = _resolve_support_file(paths, "orchestration.db")
+    orch_conn = _open_sqlite_ro(orch_db)
+    if orch_conn is None:
+        return [], [], [], 0, 0.0
+
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    group_chats: list[dict[str, Any]] = []
+    active_entries: list[dict[str, Any]] = []
+    seen_sids: set[str] = set()
+    max_kb = 0.0
+
+    try:
+        bg_cols = _sqlite_table_columns(orch_conn, "bot_groups")
+        journal_cols = _sqlite_table_columns(s_conn, "journal_items")
+        if (
+            not {"id", "record"}.issubset(bg_cols)
+            or not {"session_id", "payload_json"}.issubset(journal_cols)
+        ):
+            return [], [], [], 0, 0.0
+
+        has_output_blob = "output_blob" in journal_cols
+        rows = orch_conn.execute("SELECT id, record FROM bot_groups ORDER BY id").fetchall()
+        for gid_col, rec_s in rows:
+            try:
+                rec = json.loads(rec_s)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            group_id = str(rec.get("id") or gid_col or "").strip()
+            group_name = str(rec.get("name") or (group_id[:8] if group_id else "unknown")).strip()
+            former_sids = _extract_string_set(rec.get("formerSessionIds"))
+
+            def _collect_members(
+                members_raw: Any,
+                excluded_sids: set[str],
+                thread_id: str | None = None,
+                thread_name: str | None = None,
+            ) -> None:
+                if not isinstance(members_raw, list):
+                    return
+                for mem in members_raw:
+                    if not isinstance(mem, dict):
+                        continue
+                    sid = str(mem.get("sessionId") or "").strip()
+                    if not sid or sid in excluded_sids or sid in seen_sids:
+                        continue
+                    seen_sids.add(sid)
+                    active_entries.append(
+                        {
+                            "group_id": group_id,
+                            "group_name": group_name,
+                            "bot_id": str(mem.get("botId") or "").strip(),
+                            "bot_name_hint": str(mem.get("botName") or "").strip(),
+                            "session_id": sid,
+                            "thread_id": thread_id,
+                            "thread_name": thread_name,
+                        }
+                    )
+
+            _collect_members(rec.get("members"), former_sids)
+
+            threads_raw = rec.get("threads")
+            if isinstance(threads_raw, list):
+                for th in threads_raw:
+                    if not isinstance(th, dict):
+                        continue
+                    if th.get("archived") or th.get("deleted") or th.get("closed"):
+                        continue
+                    th_id = str(th.get("id") or "").strip()
+                    th_name = str(th.get("name") or th.get("title") or (th_id[:8] if th_id else "thread")).strip()
+                    th_former = former_sids | _extract_string_set(th.get("formerSessionIds"))
+                    _collect_members(th.get("members"), th_former, thread_id=th_id or "thread", thread_name=th_name)
+
+        if not active_entries:
+            return [], [], [], 0, 0.0
+
+        measured: list[dict[str, Any]] = []
+        for entry in active_entries:
+            sid = entry["session_id"]
+            if has_output_blob:
+                cnt_row = s_conn.execute(
+                    "SELECT count(*), coalesce(sum(length(payload_json)), 0), "
+                    "coalesce(sum(length(output_blob)), 0) "
+                    "FROM journal_items WHERE session_id=?",
+                    (sid,),
+                ).fetchone()
+            else:
+                cnt_row = s_conn.execute(
+                    "SELECT count(*), coalesce(sum(length(payload_json)), 0), 0 "
+                    "FROM journal_items WHERE session_id=?",
+                    (sid,),
+                ).fetchone()
+
+            item_cnt = int(cnt_row[0] or 0) if cnt_row else 0
+            total_bytes = int(cnt_row[1] or 0) if cnt_row else 0
+            blob_bytes = int(cnt_row[2] or 0) if cnt_row else 0
+            kb = round(total_bytes / 1024.0, 1)
+            blob_kb = round(blob_bytes / 1024.0, 1)
+            if kb > max_kb:
+                max_kb = kb
+
+            bot_id = entry["bot_id"]
+            binfo = bot_by_id.get(bot_id, {})
+            bot_name = str(
+                binfo.get("name")
+                or entry["bot_name_hint"]
+                or binfo.get("folder")
+                or (bot_id[:8] if bot_id else "unknown")
+            ).strip()
+            bot_folder = str(binfo.get("folder") or "").strip()
+            agent = str(binfo.get("agent") or "unknown").strip() or "unknown"
+
+            warn_kb = GROUP_CHAT_PI_WARN_KB if agent == "pi" else GROUP_CHAT_WARN_KB
+            err_kb = GROUP_CHAT_PI_ERR_KB if agent == "pi" else GROUP_CHAT_ERR_KB
+            member_status = "error" if kb >= err_kb else ("warning" if kb >= warn_kb else "ok")
+
+            measured.append(
+                {
+                    **entry,
+                    "bot_name": bot_name,
+                    "bot_folder": bot_folder,
+                    "agent": agent,
+                    "items": item_cnt,
+                    "bytes": total_bytes,
+                    "kb": kb,
+                    "blob_kb": blob_kb,
+                    "warn_kb": warn_kb,
+                    "err_kb": err_kb,
+                    "status": member_status,
+                }
+            )
+
+        measured.sort(key=lambda x: (-float(x["kb"]), -int(x["items"]), str(x["group_name"]), str(x["bot_name"])))
+        used_fids: set[str] = set()
+
+        for m in measured:
+            safe_gname = redact_text(m["group_name"])
+            safe_bname = redact_text(m["bot_name"])
+            safe_tname = redact_text(m["thread_name"]) if m["thread_name"] else None
+            sid_short = _short_group_session_id(m["session_id"])
+
+            if m["items"] > 0 or m["kb"] > 0:
+                group_chats.append(
+                    {
+                        "groupId": m["group_id"],
+                        "groupName": safe_gname,
+                        "botId": m["bot_id"],
+                        "botName": safe_bname,
+                        "agent": m["agent"],
+                        "sessionId": sid_short,
+                        "scope": "thread" if m["thread_id"] else "group",
+                        "threadName": safe_tname,
+                        "items": m["items"],
+                        "kb": m["kb"],
+                        "blobKb": m["blob_kb"],
+                        "warnKb": m["warn_kb"],
+                        "errKb": m["err_kb"],
+                        "status": m["status"],
+                    }
+                )
+
+            if m["status"] == "ok":
+                continue
+
+            short_gid = (
+                _sanitize_slug(m["group_id"][:8])
+                or hashlib.sha256(m["group_name"].encode("utf-8")).hexdigest()[:8]
+            )
+            bot_slug = (
+                _sanitize_slug(m["bot_folder"])
+                or _sanitize_slug(m["bot_name"])
+                or _sanitize_slug(m["bot_id"][:8])
+                or hashlib.sha256(f"{m['group_id']}:{m['bot_id']}:{m['session_id']}".encode("utf-8")).hexdigest()[:8]
+            )
+            if m["thread_id"]:
+                short_tid = (
+                    _sanitize_slug(m["thread_id"][:8])
+                    or hashlib.sha256((m["thread_name"] or "").encode("utf-8")).hexdigest()[:6]
+                )
+                fid = f"group-chat-bloat-{short_gid}-t{short_tid}-{bot_slug}"
+            else:
+                fid = f"group-chat-bloat-{short_gid}-{bot_slug}"
+            if fid in used_fids:
+                suffix = (
+                    _sanitize_slug(m["session_id"][-6:])
+                    or hashlib.sha256(m["session_id"].encode("utf-8")).hexdigest()[:6]
+                )
+                fid = f"{fid}-{suffix}"
+            used_fids.add(fid)
+
+            scope_zh = (
+                f"群聊「{safe_gname}」子话题「{safe_tname}」"
+                if safe_tname
+                else f"群聊「{safe_gname}」"
+            )
+            scope_en = (
+                f'Group "{safe_gname}" thread "{safe_tname}"'
+                if safe_tname
+                else f'Group "{safe_gname}"'
+            )
+            blob_note_zh = f"（含 tool output_blob {m['blob_kb']} KB）" if m["blob_kb"] > 0 else ""
+            blob_note_en = f" (incl. tool output_blob {m['blob_kb']} KB)" if m["blob_kb"] > 0 else ""
+            is_err = m["status"] == "error"
+            limit_tag_zh = f"阈值 {int(m['err_kb'])} KB" if is_err else f"建议 < {int(m['warn_kb'])} KB"
+            limit_tag_en = f"limit {int(m['err_kb'])} KB" if is_err else f"target < {int(m['warn_kb'])} KB"
+
+            findings.append(
+                {
+                    "id": fid,
+                    "dimension": "home_chat_bloat",
+                    "severity": "error" if is_err else "warning",
+                    "title": tr(
+                        lang,
+                        f"{scope_zh}{safe_bname} 会话严重膨胀 ({m['kb']} KB)"
+                        if is_err
+                        else f"{scope_zh}{safe_bname} 会话体积偏高 ({m['kb']} KB)",
+                        f"{scope_en} {safe_bname} session critically bloated ({m['kb']} KB)"
+                        if is_err
+                        else f"{scope_en} {safe_bname} session growing large ({m['kb']} KB)",
+                    ),
+                    "evidence": tr(
+                        lang,
+                        f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_zh}), "
+                        f"{scope_zh}成员 {safe_bname}（{m['agent']}）当前 {m['kb']} KB / {m['items']} 条{blob_note_zh}"
+                        f"（建议上限 < {int(m['warn_kb'])} KB / 严重阈值 {int(m['err_kb'])} KB）；"
+                        f"请在群设置中将该 Bot 移出群聊再重新加回（若为群默认回复人则重新选回），"
+                        f"即可在完整保留群历史消息的前提下刷新为 0 KB 新会话；重施工任务请改走独立 worker 或 --chat new。",
+                        f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_en}), "
+                        f"{scope_en} member {safe_bname} ({m['agent']}) is at {m['kb']} KB / {m['items']} items{blob_note_en} "
+                        f"(target < {int(m['warn_kb'])} KB; critical >= {int(m['err_kb'])} KB). "
+                        f"Remove this bot from the group in Group Settings and add it back "
+                        f"(re-select it if it is the default replier) to reset its session to 0 KB "
+                        f"while preserving full group history; route heavy tasks to an isolated worker or --chat new.",
+                    ),
+                    "fixable": False,
+                    "fixAction": None,
+                    "fixLabel": None,
+                }
+            )
+
+        active_count = len(measured)
+        details.append(
+            tr(
+                lang,
+                f"现役群成员会话: 已巡检 {active_count} 个（最大 {round(max_kb, 1)} KB，告警 {len(findings)} 项）",
+                f"Active group member sessions: audited {active_count} (max {round(max_kb, 1)} KB, {len(findings)} alert(s))",
+            )
+        )
+        detail_rows = [m for m in measured if m["status"] != "ok"]
+        if not detail_rows:
+            detail_rows = [m for m in measured if m["items"] > 0 or m["kb"] > 0][:3]
+        for m in detail_rows:
+            safe_gname = redact_text(m["group_name"])
+            safe_bname = redact_text(m["bot_name"])
+            safe_tname = redact_text(m["thread_name"]) if m["thread_name"] else None
+            scope_zh = f"群聊「{safe_gname}」子话题「{safe_tname}」" if safe_tname else f"群聊「{safe_gname}」"
+            scope_en = f'Group "{safe_gname}" thread "{safe_tname}"' if safe_tname else f'Group "{safe_gname}"'
+            blob_suffix = f", blob {m['blob_kb']} KB" if m["blob_kb"] > 0 else ""
+            details.append(
+                tr(
+                    lang,
+                    f"  ↳ {scope_zh}{safe_bname} ({m['agent']}): {m['items']} 条 / {m['kb']} KB{blob_suffix} (上限 {int(m['warn_kb'])}/{int(m['err_kb'])} KB)",
+                    f"  ↳ {scope_en} {safe_bname} ({m['agent']}): {m['items']} items / {m['kb']} KB{blob_suffix} (limit {int(m['warn_kb'])}/{int(m['err_kb'])} KB)",
+                )
+            )
+    except sqlite3.Error:
+        return [], [], [], 0, 0.0
+    finally:
+        orch_conn.close()
+
+    return findings, details, group_chats, len(active_entries), max_kb
+
+
 def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
-    profile_db = paths.orca_support_dir / "profiles" / "local-default" / "profile-state.db"
-    session_db = paths.orca_support_dir / "agent-session-domain.db"
+    profile_db = _resolve_support_file(paths, "profiles", "local-default", "profile-state.db")
+    session_db = _resolve_support_file(paths, "agent-session-domain.db")
     p_conn = _open_sqlite_ro(profile_db)
     s_conn = _open_sqlite_ro(session_db)
 
     findings: list[dict[str, Any]] = []
     details: list[str] = []
     bot_chats: list[dict[str, Any]] = []
+    group_chats: list[dict[str, Any]] = []
     bot_count = 0
+    group_member_count = 0
+    group_max_kb = 0.0
     doctor_bot_name: str | None = None
     fallback_bot_name: str | None = None
 
@@ -708,7 +1034,7 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         return (
             {
                 "id": "home_chat_bloat",
-                "title": tr(lang, "Bot 主聊天与分叉标签", "Bot Home Chats & Fork Tabs"),
+                "title": tr(lang, "Bot 主聊天与群成员会话", "Bot Home & Group Chats"),
                 "status": "warning",
                 "summary": tr(lang, "未能只读打开 Orca 本地会话库", "Unable to open Orca session DB (read-only)"),
                 "details": [f"profile_db={profile_db.is_file()}, session_db={session_db.is_file()}"],
@@ -720,17 +1046,27 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                 "doctorBotName": None,
                 "fallbackBotName": None,
                 "botChats": [],
+                "groupChats": [],
             },
         )
 
     try:
         bots = _load_profile_bots(p_conn)
         bot_count = len(bots)
+        bot_by_id: dict[str, dict[str, str]] = {}
         first_regular_name: str | None = None
         max_kb = 0.0
         for b in bots:
-            bname = str(b.get("name") or b.get("folder") or b.get("id") or "")
+            bid = str(b.get("id") or "").strip()
+            bname = str(b.get("name") or b.get("folder") or bid or "")
             bfolder = str(b.get("folder") or "")
+            agent = str(b.get("agent") or "")
+            if bid:
+                bot_by_id[bid] = {
+                    "name": bname,
+                    "folder": bfolder,
+                    "agent": agent,
+                }
             if bname.lower() in ("orca-doctor", "doctor"):
                 doctor_bot_name = bname
             elif bname:
@@ -739,7 +1075,6 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                 if first_regular_name is None:
                     first_regular_name = bname
 
-            agent = str(b.get("agent") or "")
             home_sid = str(b.get("chatSessionId") or "")
             folder_ws_id = str(b.get("folderWorkspaceId") or "")
             if not home_sid:
@@ -878,11 +1213,17 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         bot_chats.sort(key=lambda x: (-float(x["kb"]), -int(x["items"]), str(x["name"])))
         if fallback_bot_name is None:
             fallback_bot_name = first_regular_name
+
+        grp_findings, grp_details, group_chats, group_member_count, group_max_kb = (
+            _check_active_group_member_bloat(paths, s_conn, bot_by_id, lang=lang)
+        )
+        findings.extend(grp_findings)
+        details.extend(grp_details)
     except sqlite3.Error as exc:
         return (
             {
                 "id": "home_chat_bloat",
-                "title": tr(lang, "Bot 主聊天与分叉标签", "Bot Home Chats & Fork Tabs"),
+                "title": tr(lang, "Bot 主聊天与群成员会话", "Bot Home & Group Chats"),
                 "status": "warning",
                 "summary": tr(
                     lang,
@@ -898,6 +1239,7 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                 "doctorBotName": doctor_bot_name,
                 "fallbackBotName": fallback_bot_name,
                 "botChats": bot_chats,
+                "groupChats": group_chats,
             },
         )
     finally:
@@ -909,23 +1251,35 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         dim_status = "error"
     elif findings:
         dim_status = "warning"
-    summary = (
-        tr(
+    if dim_status == "ok":
+        if group_member_count > 0:
+            summary = tr(
+                lang,
+                f"已巡检 {bot_count} 个 Bot 主聊天（最大 {round(max_kb, 1)} KB）与 {group_member_count} 个现役群成员会话（最大 {round(group_max_kb, 1)} KB），无膨胀",
+                f"Audited {bot_count} bot Home Chats (max {round(max_kb, 1)} KB) & {group_member_count} active group sessions (max {round(group_max_kb, 1)} KB), healthy",
+            )
+        else:
+            summary = tr(
+                lang,
+                f"已巡检 {bot_count} 个 Bot 主聊天（最大 {round(max_kb, 1)} KB），无膨胀",
+                f"Audited {bot_count} bot Home Chats (max {round(max_kb, 1)} KB), healthy",
+            )
+    elif group_member_count > 0:
+        summary = tr(
             lang,
-            f"已巡检 {bot_count} 个 Bot 主聊天（最大 {round(max_kb, 1)} KB），无膨胀",
-            f"Audited {bot_count} bot Home Chats (max {round(max_kb, 1)} KB), healthy",
+            f"{bot_count} 个 Bot 与 {group_member_count} 个现役群成员会话中检出 {len(findings)} 项膨胀/标签提醒",
+            f"{len(findings)} chat bloat / tab alert(s) across {bot_count} bots & {group_member_count} active group sessions",
         )
-        if dim_status == "ok"
-        else tr(
+    else:
+        summary = tr(
             lang,
             f"{bot_count} 个 Bot 中检出 {len(findings)} 项主聊天/标签提醒",
             f"{len(findings)} Home Chat / tab alert(s) across {bot_count} bots",
         )
-    )
     return (
         {
             "id": "home_chat_bloat",
-            "title": tr(lang, "Bot 主聊天与分叉标签", "Bot Home Chats & Fork Tabs"),
+            "title": tr(lang, "Bot 主聊天与群成员会话", "Bot Home & Group Chats"),
             "status": dim_status,
             "summary": summary,
             "details": details,
@@ -937,6 +1291,7 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
             "doctorBotName": doctor_bot_name,
             "fallbackBotName": fallback_bot_name,
             "botChats": bot_chats,
+            "groupChats": group_chats,
         },
     )
 
@@ -3783,6 +4138,7 @@ def run_audit(
             dim_mac.setdefault("details", []).append(f"{ef['title']} ({ef['evidence']})")
 
     bot_chats = bot_vitals.pop("botChats", [])
+    group_chats = bot_vitals.pop("groupChats", [])
     mac_history = mac_vitals.pop("history30m", [])
     memory_buckets = mac_vitals.pop("memoryBuckets", [])
 
@@ -3829,6 +4185,7 @@ def run_audit(
             "macHistory": mac_history,
             "memoryBuckets": memory_buckets,
             "botChats": bot_chats,
+            "groupChats": group_chats,
             "automations": auto_telemetry,
             "orcaProcess": orca_process,
             "busiestWorkspaces": busiest_workspaces,

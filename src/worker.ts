@@ -341,6 +341,9 @@ function trimSnapshotForPost(snap: DoctorSnapshot): DoctorSnapshot {
       ? {
           ...snap.telemetry,
           botChats: (snap.telemetry.botChats || []).slice(0, 12),
+          ...(Array.isArray(snap.telemetry.groupChats)
+            ? { groupChats: snap.telemetry.groupChats.slice(0, 12) }
+            : {}),
         }
       : undefined,
     dimensions: (snap.dimensions || []).map((d) => ({

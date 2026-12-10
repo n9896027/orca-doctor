@@ -1202,6 +1202,365 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(len(snap["dimensions"]), 7)
             self.assertFalse(any(f["id"].startswith("group-reply-swallowed-") for f in snap["findings"]))
 
+    def _setup_group_bloat_fixture(
+        self,
+        root: Path,
+        *,
+        profile_bots: list[dict],
+        groups: list[tuple[str, dict | str]] | None = None,
+        journal_items: list[tuple[str, int, int, str]] | None = None,
+        create_orch_db: bool = True,
+        include_bot_groups_table: bool = True,
+        include_output_blob_col: bool = True,
+        support_subdir: str | None = None,
+        orch_subdir: str | None = None,
+    ) -> cli.DoctorPaths:
+        sup_dir = root / support_subdir if support_subdir else root
+        orch_dir = root / orch_subdir if orch_subdir else sup_dir
+        prof_dir = sup_dir / "profiles" / "local-default"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        orch_dir.mkdir(parents=True, exist_ok=True)
+        (root / "bots").mkdir(exist_ok=True)
+        (sup_dir / "logs").mkdir(exist_ok=True)
+
+        p_conn = sqlite3.connect(prof_dir / "profile-state.db")
+        p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+        p_conn.execute("CREATE TABLE profile_state_document_parts (domain TEXT, part_key TEXT, payload TEXT)")
+        p_conn.execute(
+            "INSERT INTO profile_state_documents (domain, payload) VALUES ('bots', ?)",
+            (json.dumps(profile_bots),),
+        )
+        p_conn.commit()
+        p_conn.close()
+
+        s_conn = sqlite3.connect(sup_dir / "agent-session-domain.db")
+        if include_output_blob_col:
+            s_conn.execute("CREATE TABLE journal_items (session_id TEXT, payload_json TEXT, output_blob BLOB)")
+        else:
+            s_conn.execute("CREATE TABLE journal_items (session_id TEXT, payload_json TEXT)")
+        s_conn.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
+        for sid, payload_bytes, blob_bytes, sentinel in (journal_items or []):
+            # Split across 2 rows when payload_bytes > 0 to exercise COUNT(*) and SUM(LENGTH(...))
+            if payload_bytes > 0:
+                prefix = f'{{"text":"{sentinel}:'
+                suffix = '"}'
+                half = max(len(prefix) + len(suffix) + 1, payload_bytes // 2)
+                row1 = prefix + ("a" * max(0, half - len(prefix) - len(suffix))) + suffix
+                rem = max(len(prefix) + len(suffix) + 1, payload_bytes - len(row1))
+                row2 = prefix + ("b" * max(0, rem - len(prefix) - len(suffix))) + suffix
+                rows_to_insert = [(row1, b"x" * blob_bytes), (row2, b"")]
+            else:
+                rows_to_insert = []
+            for pjson, blob in rows_to_insert:
+                if include_output_blob_col:
+                    s_conn.execute("INSERT INTO journal_items VALUES (?, ?, ?)", (sid, pjson, blob))
+                else:
+                    s_conn.execute("INSERT INTO journal_items VALUES (?, ?)", (sid, pjson))
+        s_conn.commit()
+        s_conn.close()
+
+        if create_orch_db:
+            o_conn = sqlite3.connect(orch_dir / "orchestration.db")
+            if include_bot_groups_table:
+                o_conn.execute("CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT)")
+                for gid, rec in (groups or []):
+                    raw = rec if isinstance(rec, str) else json.dumps(rec)
+                    o_conn.execute("INSERT INTO bot_groups VALUES (?, ?)", (gid, raw))
+            o_conn.commit()
+            o_conn.close()
+
+        return cli.DoctorPaths(
+            orca_bin="/nonexistent-orca-bin",
+            cleannest_bin="/nonexistent-cleannest-bin",
+            orca_support_dir=sup_dir,
+            orca_bots_dir=root / "bots",
+            codex_config_path=root / "missing.toml",
+            cleannest_metrics_db=root / "missing.sqlite3",
+        )
+
+    def test_group_member_bloat_detects_warn_error_and_ignores_former_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_bloat_fixture(
+                Path(td),
+                profile_bots=[
+                    {
+                        "id": "bot-alpha-id",
+                        "name": "AlphaBot",
+                        "folder": "alpha-bot",
+                        "agent": "antigravity",
+                        "chatSessionId": "home-alpha-1",
+                    },
+                    {
+                        "id": "bot-kimi-id",
+                        "name": "BetaBot",
+                        "folder": "beta-bot",
+                        "agent": "kimi",
+                        "chatSessionId": "home-kimi-1",
+                    },
+                ],
+                groups=[
+                    (
+                        "grp11111-aaaa-1111-2222-333333333333",
+                        {
+                            "id": "grp11111-aaaa-1111-2222-333333333333",
+                            "name": "Growth Ops",
+                            "formerSessionIds": ["bot-group-member-former-huge-9999"],
+                            "members": [
+                                {"botId": "bot-alpha-id", "sessionId": "bot-group-member-alpha-err-0001"},
+                                {"botId": "bot-kimi-id", "sessionId": "bot-group-member-kimi-warn-0002"},
+                            ],
+                            "threads": [
+                                {
+                                    "id": "th-active-1111",
+                                    "name": "Launch Sprint",
+                                    "members": [
+                                        {"botId": "bot-alpha-id", "sessionId": "bot-group-member-thread-warn-0003"},
+                                    ],
+                                },
+                                {
+                                    "id": "th-arch-2222",
+                                    "name": "Old Archive",
+                                    "archived": True,
+                                    "members": [
+                                        {"botId": "bot-alpha-id", "sessionId": "bot-group-member-thread-arch-0004"},
+                                    ],
+                                },
+                            ],
+                        },
+                    ),
+                    (
+                        "grp22222-bbbb-4444-5555-666666666666",
+                        {
+                            "id": "grp22222-bbbb-4444-5555-666666666666",
+                            "name": "Trading Desk",
+                            "members": [
+                                {"botId": "bot-alpha-id", "sessionId": "bot-group-member-alpha-warn-0005"},
+                                {"botId": "bot-kimi-id", "sessionId": "bot-group-member-kimi-ok-0006"},
+                            ],
+                        },
+                    ),
+                ],
+                journal_items=[
+                    ("home-alpha-1", 100 * 1024, 0, "HOME_SECRET"),
+                    ("home-kimi-1", 80 * 1024, 0, "HOME_SECRET_2"),
+                    # Active critical bloat (~4000 KB) + tool blob (~1200 KB)
+                    ("bot-group-member-alpha-err-0001", 4000 * 1024, 1200 * 1024, "SECRET_ERR_PROSE"),
+                    # Active warning bloat (~2000 KB)
+                    ("bot-group-member-kimi-warn-0002", 2000 * 1024, 300 * 1024, "SECRET_WARN_PROSE"),
+                    # Active thread warning bloat (~1600 KB)
+                    ("bot-group-member-thread-warn-0003", 1600 * 1024, 0, "SECRET_THREAD_PROSE"),
+                    # Archived thread (~5000 KB) -> MUST NOT alert
+                    ("bot-group-member-thread-arch-0004", 5000 * 1024, 0, "SECRET_ARCH_THREAD"),
+                    # Same bot in second group (~1800 KB) -> distinct finding ID
+                    ("bot-group-member-alpha-warn-0005", 1800 * 1024, 0, "SECRET_G2_PROSE"),
+                    # Healthy member (~500 KB) -> MUST NOT alert
+                    ("bot-group-member-kimi-ok-0006", 500 * 1024, 0, "SECRET_OK_PROSE"),
+                    # Archived in formerSessionIds (~9000 KB) -> MUST NOT alert
+                    ("bot-group-member-former-huge-9999", 9000 * 1024, 3000 * 1024, "SECRET_FORMER_PROSE"),
+                    # Unreferenced orphan bot-group-member-* (~8000 KB) -> MUST NOT alert
+                    ("bot-group-member-orphan-unlinked-8888", 8000 * 1024, 0, "SECRET_ORPHAN_PROSE"),
+                ],
+            )
+
+            dim, findings, vitals = cli._check_home_chat_bloat(paths, lang="zh")
+            self.assertEqual(dim["id"], "home_chat_bloat")
+            self.assertEqual(dim["status"], "error")
+
+            f_by_id = {f["id"]: f for f in findings}
+            self.assertEqual(len(findings), 4)
+            self.assertEqual(len(f_by_id), 4)
+            self.assertIn("group-chat-bloat-grp11111-alpha-bot", f_by_id)
+            self.assertIn("group-chat-bloat-grp11111-beta-bot", f_by_id)
+            self.assertIn("group-chat-bloat-grp11111-tth-activ-alpha-bot", f_by_id)
+            self.assertIn("group-chat-bloat-grp22222-alpha-bot", f_by_id)
+
+            f_err = f_by_id["group-chat-bloat-grp11111-alpha-bot"]
+            self.assertEqual(f_err["severity"], "error")
+            self.assertEqual(f_err["dimension"], "home_chat_bloat")
+            self.assertIs(f_err["fixable"], False)
+            self.assertIsNone(f_err["fixAction"])
+            self.assertIsNone(f_err["fixLabel"])
+            self.assertIn("Growth Ops", f_err["title"])
+            self.assertIn("AlphaBot", f_err["title"])
+            self.assertIn("4000.0 KB", f_err["title"])
+            self.assertIn("output_blob 1200.0 KB", f_err["evidence"])
+            self.assertIn("移出群聊再重新加回", f_err["evidence"])
+            self.assertIn("--chat new", f_err["evidence"])
+
+            self.assertEqual(f_by_id["group-chat-bloat-grp11111-beta-bot"]["severity"], "warning")
+            self.assertEqual(f_by_id["group-chat-bloat-grp11111-tth-activ-alpha-bot"]["severity"], "warning")
+            self.assertEqual(f_by_id["group-chat-bloat-grp22222-alpha-bot"]["severity"], "warning")
+
+            # Verify zero leakage of chat prose & zero inclusion of former/orphan sessions
+            serialized = json.dumps({"dim": dim, "findings": findings, "vitals": vitals}, ensure_ascii=False)
+            self.assertNotIn("SECRET_", serialized)
+            self.assertNotIn("former-huge", serialized)
+            self.assertNotIn("orphan-unlinked", serialized)
+            self.assertNotIn("thread-arch", serialized)
+
+            # Verify telemetry.groupChats sorted descending and excludes former/orphan/archived
+            gchats = vitals["groupChats"]
+            self.assertEqual(len(gchats), 5)
+            self.assertEqual(gchats[0]["kb"], 4000.0)
+            self.assertEqual(gchats[0]["blobKb"], 1200.0)
+            self.assertEqual(gchats[-1]["kb"], 500.0)
+            self.assertEqual(gchats[-1]["status"], "ok")
+
+    def test_group_member_bloat_pi_vs_cloud_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_bloat_fixture(
+                Path(td),
+                profile_bots=[
+                    {"id": "pi-1", "name": "LocalOk", "folder": "local-ok", "agent": "pi", "chatSessionId": "h-pi-1"},
+                    {"id": "pi-2", "name": "LocalWarn", "folder": "local-warn", "agent": "pi", "chatSessionId": "h-pi-2"},
+                    {"id": "pi-3", "name": "LocalErr", "folder": "local-err", "agent": "pi", "chatSessionId": "h-pi-3"},
+                    {"id": "cloud-1", "name": "CloudBot", "folder": "cloud-bot", "agent": "antigravity", "chatSessionId": "h-cl-1"},
+                ],
+                groups=[
+                    (
+                        "grp-thresh-01",
+                        {
+                            "id": "grp-thresh-01",
+                            "name": "Threshold Lab",
+                            "members": [
+                                {"botId": "pi-1", "sessionId": "bot-group-member-pi-ok"},
+                                {"botId": "pi-2", "sessionId": "bot-group-member-pi-warn"},
+                                {"botId": "pi-3", "sessionId": "bot-group-member-pi-err"},
+                                {"botId": "cloud-1", "sessionId": "bot-group-member-cloud-ok"},
+                            ],
+                        },
+                    )
+                ],
+                journal_items=[
+                    ("bot-group-member-pi-ok", 750 * 1024, 0, "PI_OK"),
+                    ("bot-group-member-pi-warn", 900 * 1024, 0, "PI_WARN"),
+                    ("bot-group-member-pi-err", 1900 * 1024, 0, "PI_ERR"),
+                    # 1200 KB is above pi warn (800 KB) but below cloud warn (1500 KB)
+                    ("bot-group-member-cloud-ok", 1200 * 1024, 0, "CL_OK"),
+                ],
+            )
+            dim, findings, _ = cli._check_home_chat_bloat(paths, lang="en")
+            self.assertEqual(dim["status"], "error")
+            sev_by_id = {f["id"]: f["severity"] for f in findings}
+            self.assertEqual(
+                sev_by_id,
+                {
+                    "group-chat-bloat-grp-thre-local-warn": "warning",
+                    "group-chat-bloat-grp-thre-local-err": "error",
+                },
+            )
+            warn_f = next(f for f in findings if f["id"] == "group-chat-bloat-grp-thre-local-warn")
+            err_f = next(f for f in findings if f["id"] == "group-chat-bloat-grp-thre-local-err")
+            self.assertIn("target < 800 KB", warn_f["evidence"])
+            self.assertIn("limit 1800 KB", err_f["evidence"])
+
+    def test_group_member_bloat_graceful_degradation_and_case_fallback(self) -> None:
+        base_bots = [{"id": "b1", "name": "Alpha", "folder": "alpha", "agent": "antigravity", "chatSessionId": "h1"}]
+
+        # 1. Missing orchestration.db, missing table, empty groups, corrupt JSON, missing output_blob col
+        degraded_cases = [
+            {"create_orch_db": False},
+            {"create_orch_db": True, "include_bot_groups_table": False},
+            {"create_orch_db": True, "groups": []},
+            {"create_orch_db": True, "groups": [("g-bad", "{not-json"), ("g-empty", {"name": "Empty"})]},
+            {
+                "create_orch_db": True,
+                "include_output_blob_col": False,
+                "groups": [("g-noblob", {"id": "g-noblob", "name": "NoBlob", "members": [{"botId": "b1", "sessionId": "bot-group-member-nb1"}]})],
+                "journal_items": [("bot-group-member-nb1", 200 * 1024, 0, "OK")],
+            },
+        ]
+        for cfg in degraded_cases:
+            with self.subTest(cfg=cfg), tempfile.TemporaryDirectory() as td:
+                paths = self._setup_group_bloat_fixture(Path(td), profile_bots=base_bots, **cfg)
+                dim, findings, vitals = cli._check_home_chat_bloat(paths, lang="en")
+                self.assertEqual(dim["id"], "home_chat_bloat")
+                self.assertEqual(dim["status"], "ok")
+                self.assertEqual(findings, [])
+                self.assertIn("botChats", vitals)
+                self.assertIn("groupChats", vitals)
+
+        # 2. Orca/orca case fallback when orchestration.db lives under lowercase sibling dir
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_bloat_fixture(
+                Path(td),
+                profile_bots=base_bots,
+                support_subdir="Orca",
+                orch_subdir="orca",
+                groups=[
+                    (
+                        "g-case-1",
+                        {
+                            "id": "g-case-1",
+                            "name": "CaseGroup",
+                            "members": [{"botId": "b1", "sessionId": "bot-group-member-case-01"}],
+                        },
+                    )
+                ],
+                journal_items=[("bot-group-member-case-01", 1700 * 1024, 0, "CASE_SENTINEL")],
+            )
+            dim, findings, _ = cli._check_home_chat_bloat(paths, lang="en")
+            self.assertEqual(dim["status"], "warning")
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["id"], "group-chat-bloat-g-case-1-alpha")
+
+    def test_group_member_bloat_bilingual_and_full_audit_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_bloat_fixture(
+                Path(td),
+                profile_bots=[
+                    {
+                        "id": "b-main",
+                        "name": "CoordBot",
+                        "folder": "bot",
+                        "agent": "antigravity",
+                        "chatSessionId": "home-main-1",
+                    }
+                ],
+                groups=[
+                    (
+                        "grp33333-cccc-0000-0000-000000000000",
+                        {
+                            "id": "grp33333-cccc-0000-0000-000000000000",
+                            "name": "Ops Briefing",
+                            "members": [{"botId": "b-main", "sessionId": "bot-group-member-demo0001"}],
+                        },
+                    )
+                ],
+                journal_items=[
+                    ("home-main-1", 120 * 1024, 0, "HOME_SAFE"),
+                    ("bot-group-member-demo0001", 1720 * 1024, 700 * 1024, "GROUP_PRIVATE_TEXT"),
+                ],
+            )
+            snap_zh = cli.run_audit(paths, lang="zh", include_fleet=False)
+            snap_en = cli.run_audit(paths, lang="en", include_fleet=False)
+
+            for snap in (snap_zh, snap_en):
+                self.assertEqual(snap["summary"]["totalDimensions"], 7)
+                self.assertEqual(len(snap["dimensions"]), 7)
+                self.assertEqual(len(snap["telemetry"]["botChats"]), 1)
+                self.assertEqual(snap["telemetry"]["botChats"][0]["name"], "CoordBot")
+                self.assertEqual(len(snap["telemetry"]["groupChats"]), 1)
+                self.assertEqual(snap["telemetry"]["groupChats"][0]["groupName"], "Ops Briefing")
+
+            f_zh = next(f for f in snap_zh["findings"] if f["id"] == "group-chat-bloat-grp33333-bot")
+            self.assertIn("Ops Briefing", f_zh["title"])
+            self.assertIn("CoordBot", f_zh["title"])
+            self.assertIn("移出群聊再重新加回", f_zh["evidence"])
+            self.assertIn("0 KB 新会话", f_zh["evidence"])
+            self.assertIn("--chat new", f_zh["evidence"])
+
+            f_en = next(f for f in snap_en["findings"] if f["id"] == "group-chat-bloat-grp33333-bot")
+            self.assertIn("Ops Briefing", f_en["title"])
+            self.assertIn("CoordBot", f_en["title"])
+            self.assertIn("Remove this bot from the group in Group Settings", f_en["evidence"])
+            self.assertIn("0 KB", f_en["evidence"])
+            self.assertIn("--chat new", f_en["evidence"])
+
+            combined = json.dumps({"zh": snap_zh, "en": snap_en}, ensure_ascii=False)
+            self.assertNotIn("GROUP_PRIVATE_TEXT", combined)
+            self.assertNotIn("HOME_SAFE", combined)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
