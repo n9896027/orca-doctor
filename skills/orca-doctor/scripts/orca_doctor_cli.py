@@ -1052,30 +1052,23 @@ def _check_active_group_member_bloat(
                     "fixable": False,
                     "fixAction": None,
                     "fixLabel": None,
-                    "groupKey": f"group-chat-bloat:{m['group_id'] or short_gid}",
-                    "groupTitle": tr(
-                        lang,
-                        f"{scope_zh}成员会话膨胀",
-                        f"{scope_en}: member sessions bloated",
-                    ),
+                    "groupKey": "group-chat-bloat",
+                    "groupTitle": tr(lang, "Bot 群聊会话过大", "Bot group sessions too large"),
                     "summary": tr(
                         lang,
-                        f"{safe_bname}（{m['agent']}）{_fmt_size_kb(m['kb'])} · {m['items']} 条"
-                        + (f" · 工具输出 {_fmt_size_kb(m['blob_kb'])}" if m["blob_kb"] > 0 else ""),
-                        f"{safe_bname} ({m['agent']}) {_fmt_size_kb(m['kb'])} · {m['items']} items"
-                        + (f" · tool output {_fmt_size_kb(m['blob_kb'])}" if m["blob_kb"] > 0 else ""),
+                        f"{safe_bname} · {safe_gname}" + (f" / {safe_tname}" if safe_tname else ""),
+                        f"{safe_bname} · {safe_gname}" + (f" / {safe_tname}" if safe_tname else ""),
+                    ),
+                    "hint": tr(
+                        lang,
+                        "在群设置里把它移出再加回：会话清零、群历史保留，每个约 30 秒（默认回复人加回后要重新选它）",
+                        "Remove it from the group and add it back in Group Settings: session resets, history stays, ~30s each (re-select it if it was the default replier)",
                     ),
                     "steps": [
-                        tr(lang, f"打开{scope_zh}的群设置", f"Open Group Settings for {scope_en}"),
                         tr(
                             lang,
-                            f"把「{safe_bname}」移出群聊，再重新加回（若它是默认回复人，加回后重新选它）",
-                            f'Remove "{safe_bname}" from the group, then add it back (re-select it if it was the default replier)',
-                        ),
-                        tr(
-                            lang,
-                            "群历史消息会保留，它的会话会从 0 KB 重新开始；回到 Doctor 点「立即体检」确认",
-                            "Group history is kept and its session restarts at 0 KB; click Scan in Doctor to confirm",
+                            f"{scope_zh}：把「{safe_bname}」移出再加回",
+                            f'{scope_en}: remove "{safe_bname}" and add it back',
                         ),
                     ],
                     "metric": {
@@ -2093,6 +2086,11 @@ def _check_group_reply_swallowed(
                         "群聊回复疑被吞（Orca 自身问题）",
                         "Group replies possibly dropped (Orca-side issue)",
                     ),
+                    "hint": tr(
+                        lang,
+                        "Orca 自己的问题，Doctor 修不了；需要时复制匿名报告发给 Orca",
+                        "An Orca-side bug Doctor cannot fix; copy the anonymized report for Orca if needed",
+                    ),
                     "summary": tr(
                         lang,
                         f"群聊「{safe_gname}」{safe_bname}：近 6h {cnt} 次，最新 {latest_str[11:16]}",
@@ -2652,6 +2650,11 @@ def _check_mac_vitals_and_orphans(
                 "fixable": False,
                 "fixAction": None,
                 "fixLabel": None,
+                "hint": tr(
+                    lang,
+                    "温度降下来会自动消失；长时间偏热可暂停不用的本地模型或重任务",
+                    "Clears once the Mac cools down; if it stays hot, pause unused local models or heavy jobs",
+                ),
             }
         )
     if mem_p not in ("normal", "nominal", "unknown"):

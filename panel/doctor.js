@@ -36,6 +36,9 @@ let optimizingAction = ''
 let optimizerSettingsAutoOpened = false
 let confirmTuneMode = ''
 let tuningSettings = false
+let fixingAll = false
+const openMoreKeys = new Set()
+let laterTierOpen = false
 
 const I18N = {
   zh: {
@@ -88,6 +91,24 @@ const I18N = {
     quickFixBusy: '处理中…',
     trendChip: (h, d) => `会话库 ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
     trendCollecting: (h) => `趋势采集中（${h}/6h）`,
+    verdictYou: (n) => `需要你处理 ${n} 件`,
+    verdictAuto: (n) => `Doctor 能代劳 ${n} 件，点一下就好`,
+    verdictLater: (n) => `没有急事，${n} 件可以稍后看`,
+    verdictAllClear: '一切正常，不用管',
+    verdictSubAuto: (n) => `Doctor 能代劳 ${n} 件`,
+    verdictSubLater: (n) => `${n} 件可以稍后`,
+    tierAuto: 'Doctor 能代劳',
+    tierLater: (n) => `可以稍后（${n}）`,
+    fixAllBtn: '全部处理',
+    fixAllBusy: '处理中…',
+    fixAllDone: (ok, total) => `已处理 ${ok}/${total} 件`,
+    howTo: '怎么做',
+    more: '详情',
+    rowLimit: (cur, lim) => `${cur} / 上限 ${lim}`,
+    rowLater: '可稍后',
+    moreRows: (n) => `还有 ${n} 项`,
+    countBadge: (e, w) => (e && w ? `${e} 严重 · ${w} 可稍后` : e ? `${e} 严重` : `${w} 项`),
+    findingsTotal: (n) => `共 ${n} 项`,
     openConsultErr: (e) => `打开会诊会话失败：${e}`,
     meterCur: (v) => `当前 ${v} KB`,
     meterLimit: (v, pct) => `阈值 ${v} KB (${pct}%)`,
@@ -257,6 +278,24 @@ const I18N = {
     quickFixBusy: 'Fixing…',
     trendChip: (h, d) => `Session DB ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
     trendCollecting: (h) => `Collecting trend (${h}/6h)`,
+    verdictYou: (n) => `${n} thing${n > 1 ? 's' : ''} need${n > 1 ? '' : 's'} you`,
+    verdictAuto: (n) => `Doctor can handle ${n} item${n > 1 ? 's' : ''} in one click`,
+    verdictLater: (n) => `Nothing urgent · ${n} can wait`,
+    verdictAllClear: 'All good, nothing to do',
+    verdictSubAuto: (n) => `Doctor can handle ${n}`,
+    verdictSubLater: (n) => `${n} can wait`,
+    tierAuto: 'Doctor can handle',
+    tierLater: (n) => `Can wait (${n})`,
+    fixAllBtn: 'Fix all',
+    fixAllBusy: 'Fixing…',
+    fixAllDone: (ok, total) => `Handled ${ok}/${total}`,
+    howTo: 'How to fix',
+    more: 'Details',
+    rowLimit: (cur, lim) => `${cur} / limit ${lim}`,
+    rowLater: 'can wait',
+    moreRows: (n) => `${n} more`,
+    countBadge: (e, w) => (e && w ? `${e} critical · ${w} can wait` : e ? `${e} critical` : `${w} items`),
+    findingsTotal: (n) => `${n} total`,
     openConsultErr: (e) => `Failed to open diagnostic chat: ${e}`,
     meterCur: (v) => `Current ${v} KB`,
     meterLimit: (v, pct) => `Limit ${v} KB (${pct}%)`,
@@ -578,13 +617,13 @@ function groupFindings(findings) {
     g.items.push(f)
   }
   for (const g of groups) {
-    g.severity = g.items.some((f) => f.severity === 'error') ? 'error' : 'warning'
-    g.lead = g.items.find((f) => f.severity === 'error') || g.items[0]
+    g.items.sort((a, b) => (a.severity === 'error' ? 0 : 1) - (b.severity === 'error' ? 0 : 1))
+    g.errorCount = g.items.filter((f) => f.severity === 'error').length
+    g.severity = g.errorCount > 0 ? 'error' : 'warning'
+    g.lead = g.items[0]
+    g.fixable = g.items.every((f) => f.fixable && f.fixAction)
   }
   return groups
-    .map((g, idx) => ({ g, idx }))
-    .sort((a, b) => (a.g.severity === 'error' ? 0 : 1) - (b.g.severity === 'error' ? 0 : 1) || a.idx - b.idx)
-    .map((x) => x.g)
 }
 
 function mergeGroupSteps(items) {
@@ -603,40 +642,30 @@ function mergeGroupSteps(items) {
   return out
 }
 
-function findingMeter(f, parsed) {
-  const m = f.metric
-  if (m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0) {
-    const curKb = Number(m.currentKb)
-    const limitKb = Number(m.limitKb)
-    const scaleMax = Math.max(limitKb * 1.45, curKb * 1.05)
-    return {
-      curKb,
-      limitKb,
-      pct: Math.round((curKb / limitKb) * 100),
-      fillPct: Math.min(100, Math.round((curKb / scaleMax) * 100)),
-      tickPct: Math.min(98, Math.round((limitKb / scaleMax) * 100)),
-    }
-  }
-  return parsed ? parsed.meter : null
+function fmtKb(kb) {
+  const n = Number(kb) || 0
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} MB` : `${Math.round(n)} KB`
 }
 
-function meterHtmlFor(meter, isErr, compact) {
-  if (!meter) return ''
-  const dict = t()
-  const labels = compact
-    ? ''
-    : `
-      <div class="finding-meter-labels">
-        <span>${escapeHtml(dict.meterCur(meter.curKb))}</span>
-        <span>${escapeHtml(dict.meterLimit(meter.limitKb, meter.pct))}</span>
-      </div>`
-  return `
-    <div class="finding-meter ${compact ? 'is-compact' : ''}">
-      <div class="finding-meter-track">
-        <div class="finding-meter-fill ${isErr ? 'is-error' : ''}" style="width:${meter.fillPct}%"></div>
-        <div class="finding-meter-tick" style="left:${meter.tickPct}%" title="${escapeHtml(dict.botLimitTip(meter.limitKb))}"></div>
-      </div>${labels}
-    </div>`
+/** Sort every finding into: Doctor can do it / needs you / can wait. */
+function triageFindings(snap) {
+  const groups = groupFindings(snap.findings)
+  const autoItems = []
+  const you = []
+  const later = []
+  for (const g of groups) {
+    if (g.fixable) {
+      for (const f of g.items) autoItems.push({ kind: 'fix', label: f.summary || f.title, action: f.fixAction })
+    } else if (g.severity === 'error') {
+      you.push(g)
+    } else {
+      later.push(g)
+    }
+  }
+  for (const a of snap.telemetry?.optimizer?.autoActions || []) {
+    autoItems.push({ kind: 'optimize', label: a.title, action: a.action })
+  }
+  return { autoItems, you, later }
 }
 
 function fixButtonHtml(f) {
@@ -690,138 +719,210 @@ function consultActionsHtml(f, snap) {
   return { actionHtml, confirmHtml, consultFailMsg }
 }
 
-function renderQuickFixBar(snap) {
+function renderVerdict(tri, total) {
   const dict = t()
-  const actions = snap.telemetry?.optimizer?.autoActions || []
-  if (!actions.length) return ''
-  const busy = Boolean(optimizingAction)
-  const text = actions.map((a) => a.title).join(' · ')
+  const nYou = tri.you.length
+  const nAuto = tri.autoItems.length
+  const nLater = tri.later.length
+  let tone = 'ok'
+  let headline = dict.verdictAllClear
+  const subs = []
+  if (nYou) {
+    tone = 'err'
+    headline = dict.verdictYou(nYou)
+    if (nAuto) subs.push(dict.verdictSubAuto(nAuto))
+    if (nLater) subs.push(dict.verdictSubLater(nLater))
+  } else if (nAuto) {
+    tone = 'auto'
+    headline = dict.verdictAuto(nAuto)
+    if (nLater) subs.push(dict.verdictSubLater(nLater))
+  } else if (nLater) {
+    tone = 'calm'
+    headline = dict.verdictLater(nLater)
+  }
+  if (!total && !nAuto) tone = 'ok'
   return `
-    <div class="quickfix-bar">
-      <span class="quickfix-text">${escapeHtml(dict.quickFixBar(text))}</span>
-      <button type="button" class="btn btn-primary btn-compact" data-quickfix="1" ${busy ? 'disabled' : ''}>${escapeHtml(busy ? dict.quickFixBusy : dict.quickFixBtn)}</button>
+    <div class="verdict is-${tone}">
+      <span class="verdict-dot" aria-hidden="true"></span>
+      <span class="verdict-text"><strong>${escapeHtml(headline)}</strong>${subs.length ? `<span class="verdict-sub">${escapeHtml(subs.join(' · '))}</span>` : ''}</span>
     </div>`
 }
 
-function renderFindingGroup(g, snap, botChats, groupChats) {
+function renderAutoTier(tri) {
   const dict = t()
-  const isErr = g.severity === 'error'
-  const lead = g.lead
-  const multi = g.items.length > 1
-  const hasStructured = g.items.some((f) => f.summary || (Array.isArray(f.steps) && f.steps.length))
+  if (!tri.autoItems.length) return ''
+  const shown = tri.autoItems.slice(0, 3).map((a) => a.label)
+  const extra = tri.autoItems.length - shown.length
+  const busy = fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
+  return `
+    <section class="tier tier-auto">
+      <div class="tier-row">
+        <div class="tier-main">
+          <span class="tier-label">${escapeHtml(dict.tierAuto)}</span>
+          <span class="tier-line">${escapeHtml(shown.join(' · '))}${extra > 0 ? escapeHtml(` · ${dict.moreRows(extra)}`) : ''}</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-compact" data-fix-all="1" ${busy ? 'disabled' : ''}>${escapeHtml(busy ? dict.fixAllBusy : dict.fixAllBtn)}</button>
+      </div>
+    </section>`
+}
 
-  const title = multi ? `${lead.groupTitle || lead.title} · ${dict.groupCount(g.items.length)}` : lead.title
+function rowsHtml(g, maxRows) {
+  const dict = t()
+  const rows = g.items.slice(0, maxRows)
+  const rest = g.items.length - rows.length
+  return `
+    <ul class="tri-rows">
+      ${rows
+        .map((f) => {
+          const isErr = f.severity === 'error'
+          const m = f.metric
+          const size = m && Number(m.currentKb) > 0 ? dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)) : ''
+          const laterTag = !isErr && g.errorCount > 0 ? `<span class="tri-later-tag">${escapeHtml(dict.rowLater)}</span>` : ''
+          return `
+            <li class="tri-row">
+              <i class="tri-dot ${isErr ? 'is-err' : 'is-warn'}" aria-hidden="true"></i>
+              <span class="tri-row-text">${escapeHtml(f.summary || f.title)}${laterTag}</span>
+              ${size ? `<span class="tri-row-size">${escapeHtml(size)}</span>` : ''}
+            </li>`
+        })
+        .join('')}
+      ${rest > 0 ? `<li class="tri-row tri-row-more">${escapeHtml(dict.moreRows(rest))}</li>` : ''}
+    </ul>`
+}
 
-  let bodyHtml = ''
-  if (!hasStructured && !multi) {
-    // Legacy finding without structured fields: keep the original chips/prose/meter layout
-    const parsed = parseEvidenceForDisplay(lead, botChats, groupChats)
-    const chipsHtml = parsed.chips.length
-      ? `<div class="finding-chips">${parsed.chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')}</div>`
-      : ''
-    const proseHtml = parsed.prose ? `<p class="finding-evidence">${escapeHtml(parsed.prose)}</p>` : ''
-    bodyHtml = `${chipsHtml}${proseHtml}${meterHtmlFor(findingMeter(lead, parsed), isErr, false)}`
-  } else if (!multi) {
-    bodyHtml = `
-      <p class="finding-summary">${escapeHtml(lead.summary || lead.title)}</p>
-      ${meterHtmlFor(findingMeter(lead, null), isErr, false)}`
-  } else {
-    bodyHtml = `
-      <ul class="finding-rows">
-        ${g.items
-          .map((f) => {
-            const rowErr = f.severity === 'error'
-            return `
-              <li class="finding-row ${rowErr ? 'is-error' : ''}">
-                <div class="finding-row-top">
-                  <span class="finding-row-text">${escapeHtml(f.summary || f.title)}</span>
-                  ${fixButtonHtml(f)}
-                </div>
-                ${meterHtmlFor(findingMeter(f, null), rowErr, true)}
-              </li>`
-          })
-          .join('')}
-      </ul>`
-  }
-
+function detailsHtml(g, snap, label, openByDefault) {
+  const dict = t()
   const steps = mergeGroupSteps(g.items)
-  const stepsHtml = steps.length
-    ? `
-      <details class="finding-steps" ${isErr ? 'open' : ''}>
-        <summary>${escapeHtml(dict.stepsTitle)}</summary>
-        <ol>${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>
-      </details>`
-    : ''
-
-  const evidenceHtml = hasStructured || multi
-    ? `
-      <details class="finding-evidence-fold">
-        <summary>${escapeHtml(dict.evidenceTitle)}</summary>
-        ${g.items.map((f) => `<p class="finding-evidence">${escapeHtml(f.evidence)}</p>`).join('')}
-      </details>`
-    : ''
-
   const issueDraft = g.items.map((f) => f.issueDraft).find((d) => d && d.title && d.body)
-  const consult = consultActionsHtml(lead, snap)
-  const failMsg = lead.fixAction ? failedFixMessages.get(lead.fixAction) : ''
-  const failHint = failMsg
-    ? `<span class="finding-fail-hint">${escapeHtml(dict.lastFixFailed(failMsg))}</span>`
-    : consult.consultFailMsg
-      ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consult.consultFailMsg))}</span>`
-      : ''
-
+  const consult = consultActionsHtml(g.lead, snap)
+  const failHint = consult.consultFailMsg
+    ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consult.consultFailMsg))}</span>`
+    : ''
   const buttons = [
-    multi ? '' : fixButtonHtml(lead),
     steps.length ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
     issueDraft ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-issue="${escapeHtml(g.key)}">${escapeHtml(dict.copyIssue)}</button>` : '',
     consult.actionHtml,
   ]
     .filter(Boolean)
     .join('')
-
   return `
-    <article class="finding-card ${isErr ? 'is-error' : ''}">
-      <div class="finding-top">
-        <h3 class="finding-title">${escapeHtml(title)}</h3>
-        <span class="sev-tag ${isErr ? 'is-error' : 'is-warning'}">${isErr ? dict.sevErr : dict.sevWarn}</span>
-      </div>
-      ${bodyHtml}
-      ${stepsHtml}
-      ${evidenceHtml}
+    <details class="tri-more" data-more-key="${escapeHtml(g.key)}" ${openByDefault ? 'open' : ''}>
+      <summary>${escapeHtml(label)}</summary>
+      ${steps.length ? `<ol class="tri-steps">${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>` : ''}
+      <details class="finding-evidence-fold">
+        <summary>${escapeHtml(dict.evidenceTitle)}</summary>
+        ${g.items.map((f) => `<p class="finding-evidence">${escapeHtml(f.evidence)}</p>`).join('')}
+      </details>
       ${failHint}
       <div class="finding-actions">${buttons}</div>
       ${consult.confirmHtml}
+    </details>`
+}
+
+function groupTitleOf(g) {
+  const dict = t()
+  if (g.items.length > 1) return `${g.lead.groupTitle || g.lead.title} · ${dict.groupCount(g.items.length)}`
+  return g.lead.groupTitle && g.lead.groupKey === 'group-chat-bloat' ? g.lead.groupTitle : g.lead.title
+}
+
+function countBadge(g) {
+  const dict = t()
+  const w = g.items.length - g.errorCount
+  return dict.countBadge(g.errorCount, w)
+}
+
+function renderYouCard(g, snap) {
+  const dict = t()
+  const isOpen = openMoreKeys.has(g.key)
+  return `
+    <article class="tri-card is-you">
+      <div class="tri-card-top">
+        <h3 class="tri-title">${escapeHtml(groupTitleOf(g))}</h3>
+        <span class="tri-badge">${escapeHtml(countBadge(g))}</span>
+      </div>
+      ${g.lead.hint ? `<p class="tri-hint">${escapeHtml(g.lead.hint)}</p>` : ''}
+      ${rowsHtml(g, 4)}
+      ${detailsHtml(g, snap, dict.howTo, isOpen)}
     </article>`
+}
+
+function renderLaterTier(tri, snap) {
+  const dict = t()
+  if (!tri.later.length) return ''
+  const items = tri.later
+    .map((g) => {
+      const isOpen = openMoreKeys.has(g.key)
+      const oneLine = g.lead.hint || g.lead.summary || ''
+      return `
+        <div class="tri-later-item">
+          <div class="tri-later-head">
+            <span class="tri-later-title">${escapeHtml(groupTitleOf(g))}</span>
+          </div>
+          ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
+          ${detailsHtml(g, snap, dict.more, isOpen)}
+        </div>`
+    })
+    .join('')
+  return `
+    <details class="tier tier-later" ${laterTierOpen ? 'open' : ''}>
+      <summary>${escapeHtml(dict.tierLater(tri.later.length))}</summary>
+      <div class="tier-later-body">${items}</div>
+    </details>`
 }
 
 function renderFindings(snap) {
   const dict = t()
-  const { errorCount, warningCount, fixableCount } = snap.summary
   const meta = $('findingsMeta')
   const listEl = $('findingsBody')
-  const botChats = snap.telemetry?.botChats || []
-  const groupChats = snap.telemetry?.groupChats || []
+  const total = snap.findings.length
+  const tri = triageFindings(snap)
+  meta.textContent = total ? dict.findingsTotal(total) : dict.findingsNone
 
-  meta.textContent =
-    errorCount + warningCount === 0
-      ? dict.findingsNone
-      : dict.findingsMeta(errorCount, warningCount, fixableCount)
+  const youHtml = tri.you.length
+    ? `<section class="tier tier-you">${tri.you.map((g) => renderYouCard(g, snap)).join('')}</section>`
+    : ''
+  listEl.innerHTML = renderVerdict(tri, total) + renderAutoTier(tri) + youHtml + renderLaterTier(tri, snap)
+}
 
-  const quickFixHtml = renderQuickFixBar(snap)
-
-  if (!snap.findings.length) {
-    listEl.innerHTML = `
-      ${quickFixHtml}
-      <div class="all-clear-bar">
-        <span class="all-clear-dot" aria-hidden="true"></span>
-        <span>${escapeHtml(dict.allClear)}</span>
-      </div>
-    `
-    return
+async function doFixAll() {
+  if (fixingAll || !api?.plugin || !snapshot) return
+  const dict = t()
+  const tri = triageFindings(snapshot)
+  if (!tri.autoItems.length) return
+  fixingAll = true
+  renderFindings(snapshot)
+  let ok = 0
+  let lastSnap = null
+  const failures = []
+  try {
+    for (const item of tri.autoItems.filter((a) => a.kind === 'fix')) {
+      try {
+        const res = await api.plugin.request('doctor.fix', { action: item.action })
+        if (res?.snapshot) lastSnap = res.snapshot
+        if (res?.ok) ok += 1
+        else failures.push(res?.message || item.label)
+      } catch (err) {
+        failures.push(err?.message || String(err))
+      }
+    }
+    if (tri.autoItems.some((a) => a.kind === 'optimize')) {
+      const optCount = tri.autoItems.filter((a) => a.kind === 'optimize').length
+      try {
+        const res = await api.plugin.request('doctor.optimize', { action: 'optimize_all:safe' })
+        if (res?.snapshot) lastSnap = res.snapshot
+        if (res?.ok) ok += optCount
+        else failures.push(res?.message || 'optimize')
+      } catch (err) {
+        failures.push(err?.message || String(err))
+      }
+    }
+  } finally {
+    fixingAll = false
+    if (lastSnap) renderAll(lastSnap)
+    else if (snapshot) renderFindings(snapshot)
   }
-
-  const groups = groupFindings(snap.findings)
-  listEl.innerHTML = quickFixHtml + groups.map((g) => renderFindingGroup(g, snap, botChats, groupChats)).join('')
+  const msg = dict.fixAllDone(ok, tri.autoItems.length)
+  showBanner(failures.length ? 'err' : 'ok', failures.length ? `${msg}：${failures[0]}` : msg)
 }
 
 async function copyQuiet(text, okMsg) {
@@ -1607,7 +1708,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.3.0'
+    const ver = snap.pluginVersion || '1.4.0'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -1981,9 +2082,9 @@ $('matrixStrip').addEventListener('click', (e) => {
 })
 
 $('findingsBody').addEventListener('click', (e) => {
-  const quickFixBtn = e.target.closest('[data-quickfix]')
-  if (quickFixBtn) {
-    void doOptimize('optimize_all:safe')
+  const fixAllBtn = e.target.closest('[data-fix-all]')
+  if (fixAllBtn) {
+    void doFixAll()
     return
   }
   const copyStepsBtn = e.target.closest('[data-copy-steps]')
@@ -2052,6 +2153,21 @@ $('findingsBody').addEventListener('click', (e) => {
     }
   }
 })
+
+$('findingsBody').addEventListener(
+  'toggle',
+  (e) => {
+    const el = e.target
+    if (!(el instanceof HTMLDetailsElement)) return
+    if (el.classList.contains('tier-later')) {
+      laterTierOpen = el.open
+    } else if (el.dataset.moreKey) {
+      if (el.open) openMoreKeys.add(el.dataset.moreKey)
+      else openMoreKeys.delete(el.dataset.moreKey)
+    }
+  },
+  true,
+)
 
 $('dimsList').addEventListener(
   'toggle',

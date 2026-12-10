@@ -4,7 +4,7 @@
 **Orca 零 Token 常驻 7 维生态体检、流畅度一键优化与客户端设置自动调优、免 SSH 配对机器与重度工作区监控、白名单原子自愈及双语遥测面板。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.3.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -25,15 +25,12 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.3.0 (2026-12-10)
+### What's New in v1.4.0 (2026-12-10)
 
-#### Added
-- **From Detect to Fix: One-Click Rerun for Failed Automations (`rerun_automation`)**: When an automation's latest run ended in `failed` / `dispatch_failed`, the finding now carries a **Run Again** button that calls the official `orca automations run --id <uuid> --json`, refusing malformed IDs and never starting a second run while one is still `queued` / `dispatching` / `running`.
-- **Active Group Member Session Bloat Check (PR #6)**: `home_chat_bloat` audits every active `bot-group-member-*` session (excluding `formerSessionIds`) strictly read-only, with tool `output_blob` size breakdown and separate cloud / local `pi` thresholds.
-- **Root-Cause Cards with Steps and Folded Evidence**: Findings now carry `summary`, `steps`, `groupKey`, and `metric`. The action queue merges findings that share a cause into one card (for example, all bloated members of the same group), shows a one-line summary with a size meter per member, lists ordered manual steps with **Copy steps**, and folds raw evidence by default.
-- **Quick-Fix Bar**: Pending safe online optimizations (such as rotated logs and old DB backups) surface at the top of the action queue with a single **Fix now** button.
-- **48h Trend Tracking and Early Warnings**: The worker records session DB (+WAL) and renderer memory at most every 30 minutes in plugin storage (14-day retention). After 6 hours of history it shows `Session DB 48h +N MB` and raises warnings when the session DB grows ≥ 80 MB/day or the renderer grows ≥ 500 MB to ≥ 1500 MB, keeping summary and dimension counts consistent.
-- **Anonymized Orca Issue Draft for Swallowed Group Replies**: `group_reply_swallowed` findings include a ready-to-file issue draft (Orca and macOS versions, hit counts, timing deltas) with **no group names, bot names, or message text**, available via **Copy issue draft**.
+#### Changed
+- **Triage-First Action Queue (lower decision load)**: The queue now opens with a single verdict line (for example, "1 thing needs you · Doctor can handle 1 · 1 can wait") and sorts every finding into three tiers: **Doctor can handle** (fixable findings plus pending safe optimizations, behind one **Fix all** button), **Needs you** (critical items Doctor cannot fix, expanded), and **Can wait** (collapsed into one line). Severity tags, per-card meters, and consult buttons move out of the default view.
+- **One Card per Root Cause Across Groups**: Every bloated bot group session now shares one `group-chat-bloat` card with one compact row per bot (`bot · group`, `size / limit`, critical vs. can-wait dot) and a one-line `hint` on what to do; steps (one line per bot), evidence, issue drafts, and consult live behind a single **How to fix** / **Details** toggle.
+- Findings gain an optional `hint` field (plain one-line next step) used by group bloat, swallowed replies, sustained Mac heat, and trend warnings. Expand/collapse state survives the 15-second live refresh.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
@@ -138,14 +135,16 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --restore --
 
 > 官方插件市场页：**[Doctor for Orca — Orca Plugins](https://orca.dev/plugins/n9896027/orca-doctor)**
 
+### 最近更新
+
+- **`v1.4.0` 先分拣、少决策**：异常队列顶部只给一句结论（如「需要你处理 1 件 · Doctor 能代劳 1 件 · 1 件可以稍后」），下面分三层：**Doctor 能代劳**（一个「全部处理」按钮）、**需要你动手**（默认展开，每个问题一行加一句怎么做）、**可以稍后**（默认收起）。所有群会话过大合成一张卡，步骤、证据和会诊都收在「怎么做 / 详情」里。
+- **`v1.3.0` 从「看病」到「治病」**：
+  - **失败的自动化一键重跑**：最新一次运行失败时直接给「重新运行」按钮（官方 `orca automations run`），已有运行在进行中时拒绝重复触发。
+  - **48 小时趋势预警**：每 30 分钟记一次会话库和渲染进程内存（只存在插件自己的存储里，保留 14 天），满 6 小时后显示增长量，会话库每天增长 ≥ 80 MB 或渲染进程涨到 1500 MB 以上时提前预警。
+  - **群聊回复被吞的 Issue 草稿**：自动生成给 Orca 官方的问题报告，已匿名，不含群名、Bot 名和消息内容。
+
 ### 核心能力
 
-0. **从「看病」到「治病」（`v1.3.0` 新增）**：
-   - **失败的自动化一键重跑**：最新一次运行失败时直接给「重新运行」按钮（官方 `orca automations run`），已有运行在进行中时拒绝重复触发。
-   - **同根因合并成一张卡**：同一个群里多个成员会话膨胀合并显示，每个成员一行摘要和体积条；卡片给出分步处理办法（可「复制步骤」），原始证据默认折叠。
-   - **一键处理条**：旧日志、旧库备份等可安全清理的项目直接显示在异常队列顶部。
-   - **48 小时趋势预警**：每 30 分钟记一次会话库和渲染进程内存（只存在插件自己的存储里，保留 14 天），满 6 小时后显示增长量，会话库每天增长 ≥ 80 MB 或渲染进程涨到 1500 MB 以上时提前预警。
-   - **群聊回复被吞的 Issue 草稿**：自动生成给 Orca 官方的问题报告，已匿名，不含群名、Bot 名和消息内容。
 1. **零 Token 7 维自检**：不调用大模型，常规巡检全程 `?mode=ro` 只读探测（停机切换窗口遇到无非空 `-wal` 的库时安全回退 `immutable=1`），面板打开 `15s` 实时刷新 / 后台自动降档 `60s` 省流，状态栏实时绿/黄/红灯与 5 分钟平均温度提示。
 2. **流畅度体检与一键优化（`v1.2.0 – v1.2.1` 新增）**：
    - **在线零中断 5 项安全优化（`Doctor: 1-Click Safe Optimize`）**：计算 0–100 流畅度评分并追踪标签页、`agent-session-domain.db`、AI Vault 与进程内存压力；一键安全将轮转日志与超出最新 2 份的旧库备份移入废纸篓、侧栏隐藏 ≥14 天无未提交改动的闲置 Git 仓库（可用 `orca repo unhide` 恢复）、释放官方 `reclaimable` 滞留 Worker 终端、按规则预览清理过期 worktree、二次 `ps` `ppid=1` 校验清退孤儿进程。
