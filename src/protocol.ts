@@ -3,6 +3,16 @@ export type DimensionStatus = 'ok' | 'warning' | 'error'
 export type OverallStatus = 'healthy' | 'warning' | 'error'
 export type DoctorLang = 'zh' | 'en'
 
+export interface DoctorIssueDraft {
+  title: string
+  body: string
+}
+
+export interface DoctorFindingMetric {
+  currentKb: number
+  limitKb: number
+}
+
 export interface DoctorFinding {
   id: string
   dimension: string
@@ -12,6 +22,29 @@ export interface DoctorFinding {
   fixable: boolean
   fixAction: string | null
   fixLabel: string | null
+  /** One-line plain summary shown on the card; evidence stays folded. */
+  summary?: string
+  /** Ordered manual steps when Doctor cannot apply the fix itself. */
+  steps?: string[]
+  /** Findings sharing a groupKey are merged into one card. */
+  groupKey?: string
+  groupTitle?: string
+  metric?: DoctorFindingMetric
+  /** Anonymized upstream issue draft for Orca-side bugs. */
+  issueDraft?: DoctorIssueDraft | null
+}
+
+export interface DoctorTrendState {
+  ready: boolean
+  samples: number
+  hoursCollected: number
+  windowHours: number
+  sessionNowMb: number
+  sessionDeltaMb: number
+  sessionPerDayMb: number
+  rendererNowMb: number
+  rendererBaseMb: number
+  rendererDeltaMb: number
 }
 
 export interface DoctorDimension {
@@ -249,6 +282,7 @@ export interface DoctorTelemetry {
   busiestWorkspaces?: DoctorWorkspaceLoad[]
   fleetNodes?: DoctorFleetNode[]
   optimizer?: DoctorOptimizerState | null
+  trend?: DoctorTrendState | null
 }
 
 export interface DoctorSnapshot {

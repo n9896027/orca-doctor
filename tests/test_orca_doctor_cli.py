@@ -1165,6 +1165,18 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertIn("+5ms~+28ms", f_en["evidence"])
             self.assertIn(f"{expected_max_len} chars", f_en["evidence"])
 
+            # v1.3 structured fields: shared group key, manual steps, anonymized issue draft
+            self.assertEqual(f_en["groupKey"], "group-reply-swallowed")
+            self.assertTrue(f_en["summary"])
+            self.assertGreaterEqual(len(f_en["steps"]), 2)
+            draft = f_en["issueDraft"]
+            self.assertIn("reply", draft["title"].lower())
+            self.assertIn("| Group #1 | 2 |", draft["body"])
+            draft_text = draft["title"] + draft["body"]
+            self.assertNotIn("Dev Council", draft_text)
+            self.assertNotIn("Chief Architect", draft_text)
+            self.assertNotIn("PRIVATE_PROSE_SENTINEL", draft_text)
+
             # Verify zh output and strict privacy redaction (zero prose leakage)
             dim_zh, findings_zh = cli._check_soul_and_groups(paths, lang="zh")
             self.assertEqual(len(findings_zh), 1)
@@ -1387,6 +1399,19 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertIn("移出群聊再重新加回", f_err["evidence"])
             self.assertIn("--chat new", f_err["evidence"])
 
+            # v1.3 structured fields: merge key per group, numeric meter, per-bot steps
+            f_beta = f_by_id["group-chat-bloat-grp11111-beta-bot"]
+            self.assertTrue(f_err["groupKey"].startswith("group-chat-bloat:"))
+            self.assertEqual(f_err["groupKey"], f_beta["groupKey"])
+            self.assertNotEqual(f_err["groupKey"], f_by_id["group-chat-bloat-grp22222-alpha-bot"]["groupKey"])
+            self.assertIn("Growth Ops", f_err["groupTitle"])
+            self.assertEqual(f_err["metric"]["currentKb"], 4000.0)
+            self.assertGreater(f_err["metric"]["limitKb"], 0)
+            self.assertIn("AlphaBot", f_err["summary"])
+            self.assertIn("MB", f_err["summary"])
+            self.assertEqual(len(f_err["steps"]), 3)
+            self.assertTrue(any("AlphaBot" in s for s in f_err["steps"]))
+
             self.assertEqual(f_by_id["group-chat-bloat-grp11111-beta-bot"]["severity"], "warning")
             self.assertEqual(f_by_id["group-chat-bloat-grp11111-tth-activ-alpha-bot"]["severity"], "warning")
             self.assertEqual(f_by_id["group-chat-bloat-grp22222-alpha-bot"]["severity"], "warning")
@@ -1405,6 +1430,77 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(gchats[0]["blobKb"], 1200.0)
             self.assertEqual(gchats[-1]["kb"], 500.0)
             self.assertEqual(gchats[-1]["status"], "ok")
+
+    def test_rerun_automation_validates_id_guards_active_runs_and_reruns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            aid = "a6fbc83e-9cdd-4c1c-be11-b488102e1fcb"
+
+            bad = cli.run_fix(paths, "rerun_automation:a6fbc83e", lang="en")
+            self.assertFalse(bad["ok"])
+            bad2 = cli.run_fix(paths, "rerun_automation:a6fbc83e-9cdd-4c1c-be11-b488102e1fcb;rm", lang="en")
+            self.assertFalse(bad2["ok"])
+
+            calls: list[list[str]] = []
+            latest_status = {"value": "running"}
+
+            def fake_orca(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                calls.append(args)
+                if args[:2] == ["automations", "runs"]:
+                    return True, {"runs": [{"status": latest_status["value"], "runNumber": 5}]}, ""
+                if args[:2] == ["automations", "run"]:
+                    return True, {"run": {"runNumber": 6, "status": "queued"}}, ""
+                return False, None, "unexpected"
+
+            with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
+                blocked = cli.run_fix(paths, f"rerun_automation:{aid}", lang="en")
+            self.assertFalse(blocked["ok"])
+            self.assertIn("in progress", blocked["message"])
+            self.assertFalse(any(c[:2] == ["automations", "run"] for c in calls))
+
+            calls.clear()
+            latest_status["value"] = "dispatch_failed"
+            with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
+                ok_res = cli.run_fix(paths, f"rerun_automation:{aid}", lang="zh")
+            self.assertTrue(ok_res["ok"])
+            self.assertIn("#6", ok_res["message"])
+            self.assertIn(["automations", "run", "--id", aid, "--json"], calls)
+
+    def test_failed_automation_finding_offers_rerun_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            aid = "11111111-2222-4333-8444-555555555555"
+
+            def fake_orca(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                if args[:2] == ["automations", "list"]:
+                    return True, {"automations": [{"id": aid, "name": "Daily Summary", "enabled": True, "on": [], "lastRunAt": "2026-12-10T08:00:00Z"}]}, ""
+                if args[:2] == ["automations", "runs"]:
+                    return True, {"runs": [{"id": "run-1", "runNumber": 5, "status": "dispatch_failed", "error": "Cancelled"}]}, ""
+                return True, {}, ""
+
+            with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
+                _dim, findings, _tele = cli._check_automation_health(paths, lang="en")
+            fail = [f for f in findings if f["id"].startswith("auto-fail-")]
+            self.assertEqual(len(fail), 1)
+            self.assertTrue(fail[0]["fixable"])
+            self.assertEqual(fail[0]["fixAction"], f"rerun_automation:{aid}")
+            self.assertIn("Run #5", fail[0]["summary"])
 
     def test_group_member_bloat_pi_vs_cloud_thresholds(self) -> None:
         with tempfile.TemporaryDirectory() as td:

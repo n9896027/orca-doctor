@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.3.0] - 2026-12-10
+
+### Added
+- **From Detect to Fix: One-Click Rerun for Failed Automations (`rerun_automation`)**: When an automation's latest run ended in `failed` / `dispatch_failed`, the finding now carries a **Run Again** button that calls the official `orca automations run --id <uuid> --json`, refusing malformed IDs and never starting a second run while one is still `queued` / `dispatching` / `running`.
+- **Active Group Member Session Bloat Check (PR #6)**: `home_chat_bloat` audits every active `bot-group-member-*` session (excluding `formerSessionIds`) strictly read-only, with tool `output_blob` size breakdown and separate cloud / local `pi` thresholds.
+- **Root-Cause Cards with Steps and Folded Evidence**: Findings now carry `summary`, `steps`, `groupKey`, and `metric`. The action queue merges findings that share a cause into one card (for example, all bloated members of the same group), shows a one-line summary with a size meter per member, lists ordered manual steps with **Copy steps**, and folds raw evidence by default.
+- **Quick-Fix Bar**: Pending safe online optimizations (such as rotated logs and old DB backups) surface at the top of the action queue with a single **Fix now** button.
+- **48h Trend Tracking and Early Warnings**: The worker records session DB (+WAL) and renderer memory at most every 30 minutes in plugin storage (14-day retention). After 6 hours of history it shows `Session DB 48h +N MB` and raises warnings when the session DB grows ≥ 80 MB/day or the renderer grows ≥ 500 MB to ≥ 1500 MB, keeping summary and dimension counts consistent.
+- **Anonymized Orca Issue Draft for Swallowed Group Replies**: `group_reply_swallowed` findings include a ready-to-file issue draft (Orca and macOS versions, hit counts, timing deltas) with **no group names, bot names, or message text**, available via **Copy issue draft**.
+
 ## [1.2.2] - 2026-12-10
 
 ### Added
