@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.1] - 2026-12-10
+
+### Added
+- **Detect Group `frozenItems` Overflow Blocking Orca Mobile**: `home_chat_bloat` now audits `orchestration.db` (`bot_group_messages.record.turns[].frozenItems`), flagging groups whose initial 40-message room payload exceeds Mobile WebView bridge delivery limits (`BridgeReplyUndeliverableError: reply-too-large`) and providing an anonymized upstream Orca issue draft.
+- **One-Click Safe Offline Snapshot Trim (`doctor.pruneGroupFrozen` / `prune-group-frozen`)**: Adds an explicit confirmation action on the card (`⚡ Trim Snapshots & Restart Orca`) that creates a full `sqlite3.backup()` copy, gracefully quits Orca, verifies zero open handles, strips redundant archived `turns[].frozenItems` tool blobs while keeping 100% of chat text and replies intact, checks `PRAGMA integrity_check` & `foreign_key_check`, and relaunches Orca.
+
 ## [1.4.0] - 2026-12-10
 
 ### Changed

@@ -4,7 +4,7 @@
 **Orca 零 Token 常驻 7 维生态体检、流畅度一键优化与客户端设置自动调优、免 SSH 配对机器与重度工作区监控、白名单原子自愈及双语遥测面板。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.1-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -25,12 +25,11 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.4.0 (2026-12-10)
+### What's New in v1.4.1 (2026-12-10)
 
-#### Changed
-- **Triage-First Action Queue (lower decision load)**: The queue now opens with a single verdict line (for example, "1 thing needs you · Doctor can handle 1 · 1 can wait") and sorts every finding into three tiers: **Doctor can handle** (fixable findings plus pending safe optimizations, behind one **Fix all** button), **Needs you** (critical items Doctor cannot fix, expanded), and **Can wait** (collapsed into one line). Severity tags, per-card meters, and consult buttons move out of the default view.
-- **One Card per Root Cause Across Groups**: Every bloated bot group session now shares one `group-chat-bloat` card with one compact row per bot (`bot · group`, `size / limit`, critical vs. can-wait dot) and a one-line `hint` on what to do; steps (one line per bot), evidence, issue drafts, and consult live behind a single **How to fix** / **Details** toggle.
-- Findings gain an optional `hint` field (plain one-line next step) used by group bloat, swallowed replies, sustained Mac heat, and trend warnings. Expand/collapse state survives the 15-second live refresh.
+#### Added
+- **Detect Group `frozenItems` Overflow Blocking Orca Mobile**: `home_chat_bloat` now audits `orchestration.db` (`bot_group_messages.record.turns[].frozenItems`), flagging groups whose initial 40-message room payload exceeds Mobile WebView bridge delivery limits (`BridgeReplyUndeliverableError: reply-too-large`) and providing an anonymized upstream Orca issue draft.
+- **One-Click Safe Offline Snapshot Trim (`doctor.pruneGroupFrozen` / `prune-group-frozen`)**: Adds an explicit confirmation action on the card (`⚡ Trim Snapshots & Restart Orca`) that creates a full `sqlite3.backup()` copy, gracefully quits Orca, verifies zero open handles, strips redundant archived `turns[].frozenItems` tool blobs while keeping 100% of chat text and replies intact, checks `PRAGMA integrity_check` & `foreign_key_check`, and relaunches Orca.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->

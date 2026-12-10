@@ -22,6 +22,8 @@ export interface DoctorFinding {
   fixable: boolean
   fixAction: string | null
   fixLabel: string | null
+  /** Optional offline repair action requiring a confirmation + Orca restart. */
+  offlineAction?: 'prune_group_frozen' | null
   /** One-line plain summary shown on the card; evidence stays folded. */
   summary?: string
   /** One-line plain-language "what to do" shown without expanding. */
@@ -257,6 +259,17 @@ export interface DoctorTuneSettingsResponse {
   snapshot?: DoctorSnapshot | null
 }
 
+export interface DoctorPruneGroupFrozenResponse {
+  ok: boolean
+  mode: 'preview' | 'apply'
+  scheduled: boolean
+  affectedGroups?: number
+  affectedMessages?: number
+  reclaimMb?: number
+  message: string
+  snapshot?: DoctorSnapshot | null
+}
+
 export interface DoctorOptimizeStep {
   action: string
   ok: boolean
@@ -372,6 +385,7 @@ declare module 'orca' {
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
     'doctor.optimize': { input?: { action?: string } | null; output: DoctorOptimizeResponse }
     'doctor.tuneSettings': { input: { mode: 'apply' | 'restore' }; output: DoctorTuneSettingsResponse }
+    'doctor.pruneGroupFrozen': { input?: { mode?: 'preview' | 'apply' } | null; output: DoctorPruneGroupFrozenResponse }
     'doctor.consult': { input: { symptom: string; findingId?: string; force?: boolean }; output: DoctorConsultResponse }
     'doctor.openConsultChat': { input: { targetBot: string; chatId: string }; output: DoctorOpenConsultChatResponse }
     'doctor.proposeBot': { output: DoctorProposeBotResponse }

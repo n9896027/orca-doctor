@@ -39,6 +39,8 @@ let tuningSettings = false
 let fixingAll = false
 const openMoreKeys = new Set()
 let laterTierOpen = false
+let confirmPruneFrozen = false
+let pruningFrozen = false
 
 const I18N = {
   zh: {
@@ -227,6 +229,12 @@ const I18N = {
     tuneConfirmRestoreBtn: '确认恢复并重启',
     tuneCancelBtn: '取消',
     tuneCallErr: (e) => `自动调优调用失败：${e}`,
+    pruneFrozenBtn: '⚡ 停机瘦身并重启 Orca',
+    pruneFrozenBusy: '正在重启并瘦身…',
+    pruneFrozenConfirmMsg: '将先备份 orchestration.db，优雅退出 Orca 并剥离已退群会话的工具过程快照（群聊天文字与回复 100% 保留，约 3–5 秒，在途任务会中断）：',
+    pruneFrozenConfirmBtn: '确认重启并瘦身',
+    pruneFrozenCancelBtn: '取消',
+    pruneFrozenCallErr: (e) => `群快照瘦身调用失败：${e}`,
   },
   en: {
     statusLabels: { healthy: 'Healthy', warning: 'Warning', error: 'Critical', neutral: 'Scanning' },
@@ -414,6 +422,12 @@ const I18N = {
     tuneConfirmRestoreBtn: 'Confirm Restore & Restart',
     tuneCancelBtn: 'Cancel',
     tuneCallErr: (e) => `Auto-tune failed: ${e}`,
+    pruneFrozenBtn: '⚡ Trim Snapshots & Restart Orca',
+    pruneFrozenBusy: 'Restarting & trimming…',
+    pruneFrozenConfirmMsg: 'Will backup orchestration.db, gracefully quit Orca, strip archived tool snapshots from group history (100% of chat text & replies kept), and relaunch (~3–5s; interrupts active tasks):',
+    pruneFrozenConfirmBtn: 'Confirm Restart & Trim',
+    pruneFrozenCancelBtn: 'Cancel',
+    pruneFrozenCallErr: (e) => `Snapshot trim failed: ${e}`,
   },
 }
 
@@ -831,6 +845,26 @@ function countBadge(g) {
   return dict.countBadge(g.errorCount, w)
 }
 
+function offlineGroupActionHtml(g) {
+  const dict = t()
+  const hasPruneFrozen = g.items.some((f) => f.offlineAction === 'prune_group_frozen')
+  if (!hasPruneFrozen) return ''
+  if (confirmPruneFrozen) {
+    return `
+      <div class="finding-reconsult-confirm">
+        <p class="opt-tune-note">${escapeHtml(dict.pruneFrozenConfirmMsg)}</p>
+        <div class="opt-tune-actions">
+          <button type="button" class="btn btn-warn-confirm btn-compact" data-prune-frozen-confirm="1" ${pruningFrozen ? 'disabled' : ''}>${escapeHtml(pruningFrozen ? dict.pruneFrozenBusy : dict.pruneFrozenConfirmBtn)}</button>
+          <button type="button" class="btn btn-ghost btn-compact" data-prune-frozen-cancel="1" ${pruningFrozen ? 'disabled' : ''}>${escapeHtml(dict.pruneFrozenCancelBtn)}</button>
+        </div>
+      </div>`
+  }
+  return `
+    <div class="finding-actions">
+      <button type="button" class="btn btn-primary btn-compact" data-prune-frozen-arm="1" ${pruningFrozen ? 'disabled' : ''}>${escapeHtml(pruningFrozen ? dict.pruneFrozenBusy : dict.pruneFrozenBtn)}</button>
+    </div>`
+}
+
 function renderYouCard(g, snap) {
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
@@ -842,6 +876,7 @@ function renderYouCard(g, snap) {
       </div>
       ${g.lead.hint ? `<p class="tri-hint">${escapeHtml(g.lead.hint)}</p>` : ''}
       ${rowsHtml(g, 4)}
+      ${offlineGroupActionHtml(g)}
       ${detailsHtml(g, snap, dict.howTo, isOpen)}
     </article>`
 }
@@ -859,6 +894,7 @@ function renderLaterTier(tri, snap) {
             <span class="tri-later-title">${escapeHtml(groupTitleOf(g))}</span>
           </div>
           ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
+          ${offlineGroupActionHtml(g)}
           ${detailsHtml(g, snap, dict.more, isOpen)}
         </div>`
     })
@@ -1708,7 +1744,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.4.0'
+    const ver = snap.pluginVersion || '1.4.1'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -1858,6 +1894,23 @@ async function doTuneSettings(mode) {
   } finally {
     tuningSettings = false
     if (snapshot) renderOptimizer(snapshot)
+  }
+}
+
+async function doPruneGroupFrozen() {
+  if (pruningFrozen || !api?.plugin) return
+  pruningFrozen = true
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.pruneGroupFrozen', { mode: 'apply' })
+    confirmPruneFrozen = false
+    if (res?.snapshot) renderAll(res.snapshot)
+    showBanner(res?.ok ? 'ok' : 'err', res?.message || 'OK')
+  } catch (err) {
+    showBanner('err', t().pruneFrozenCallErr(err?.message || String(err)))
+  } finally {
+    pruningFrozen = false
+    if (snapshot) renderFindings(snapshot)
   }
 }
 
@@ -2082,6 +2135,23 @@ $('matrixStrip').addEventListener('click', (e) => {
 })
 
 $('findingsBody').addEventListener('click', (e) => {
+  const armPruneBtn = e.target.closest('[data-prune-frozen-arm]')
+  if (armPruneBtn) {
+    confirmPruneFrozen = true
+    if (snapshot) renderFindings(snapshot)
+    return
+  }
+  const cancelPruneBtn = e.target.closest('[data-prune-frozen-cancel]')
+  if (cancelPruneBtn) {
+    confirmPruneFrozen = false
+    if (snapshot) renderFindings(snapshot)
+    return
+  }
+  const confirmPruneBtn = e.target.closest('[data-prune-frozen-confirm]')
+  if (confirmPruneBtn) {
+    void doPruneGroupFrozen()
+    return
+  }
   const fixAllBtn = e.target.closest('[data-fix-all]')
   if (fixAllBtn) {
     void doFixAll()
