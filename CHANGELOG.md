@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.2] - 2026-12-10
+
+### Added
+- **Read-Only Group Reply Swallowed Detection (`group_reply_swallowed`, PR #3)**: Extends `soul_and_group_hygiene` to inspect the last 6 hours of `orchestration.db` (`bot_group_messages`) and `agent-session-domain.db` (`journal_items`) strictly read-only, catching group turns where `reply=None` despite persisted journal prose with torn UUIDs while deduplicating repeated hits, redacting prose previews, and degrading gracefully when tables are absent.
+- **One-Click Two-Step Release Pipeline (`scripts/release-pipeline.sh` & `scripts/sync-release-metadata.sh`)**: Standardizes `orca-plugin.json` + `CHANGELOG.md` as the single source of truth to idempotently sync version constants and `README.md` highlights (`--check` / `--dry-run`), package allowlisted clean `.tar.gz` / `.zip` bundles with purity validation, `SHA256SUMS.txt` self-verification, and `RELEASE_NOTES.md`, and run a strictly read-only SHA-256 reconciliation against the locally installed `local.doctor` plugin directory.
+
+### Fixed
+- **Finding Consultation Deduplication & Dispatched Panel State (`doctor.consult`, PR #4)**: Prevents accidental multi-click session storms when dispatching deep consultations by enforcing an in-flight lock and a 30-minute persisted cooldown per finding, showing dispatched status with a direct chat-jump action (`doctor.openConsultChat`) in the sidebar panel, and requiring explicit confirmation for forced re-dispatch.
+
 ## [1.2.1] - 2026-12-08
 
 ### Fixed

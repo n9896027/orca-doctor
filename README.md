@@ -4,7 +4,7 @@
 **Orca 零 Token 常驻 7 维生态体检、流畅度一键优化与客户端设置自动调优、免 SSH 配对机器与重度工作区监控、白名单原子自愈及双语遥测面板。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.2.1-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.2.2-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -24,7 +24,20 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
   <img src="assets/screenshot-en.png" alt="Doctor for Orca Telemetry Overview">
 </picture>
 
-### What's New in v1.2.0 – v1.2.1
+<!-- release-highlights:start -->
+### What's New in v1.2.2 (2026-12-10)
+
+#### Added
+- **Read-Only Group Reply Swallowed Detection (`group_reply_swallowed`, PR #3)**: Extends `soul_and_group_hygiene` to inspect the last 6 hours of `orchestration.db` (`bot_group_messages`) and `agent-session-domain.db` (`journal_items`) strictly read-only, catching group turns where `reply=None` despite persisted journal prose with torn UUIDs while deduplicating repeated hits, redacting prose previews, and degrading gracefully when tables are absent.
+- **One-Click Two-Step Release Pipeline (`scripts/release-pipeline.sh` & `scripts/sync-release-metadata.sh`)**: Standardizes `orca-plugin.json` + `CHANGELOG.md` as the single source of truth to idempotently sync version constants and `README.md` highlights (`--check` / `--dry-run`), package allowlisted clean `.tar.gz` / `.zip` bundles with purity validation, `SHA256SUMS.txt` self-verification, and `RELEASE_NOTES.md`, and run a strictly read-only SHA-256 reconciliation against the locally installed `local.doctor` plugin directory.
+
+#### Fixed
+- **Finding Consultation Deduplication & Dispatched Panel State (`doctor.consult`, PR #4)**: Prevents accidental multi-click session storms when dispatching deep consultations by enforcing an in-flight lock and a 30-minute persisted cooldown per finding, showing dispatched status with a direct chat-jump action (`doctor.openConsultChat`) in the sidebar panel, and requiring explicit confirmation for forced re-dispatch.
+
+> Full release history: [CHANGELOG.md](CHANGELOG.md)
+<!-- release-highlights:end -->
+
+#### Earlier in v1.2.0 – v1.2.1
 
 - **Reliable Relaunch & WAL Read Resilience (`v1.2.1`)**:
   - `tune-settings --restart` prioritizes official `orca open --json` (with retry and `/Applications/Orca.app` + `pgrep` fallback on macOS) and truthfully reports relaunch status.
@@ -56,7 +69,7 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 | 2 | **Bot Home Chats & Fork Tabs** | Context/byte growth across each bot's Home Chat and forked tabs (with WAL/transient SQLite resilience) | — (advisory threshold warning) |
 | 3 | **Automation Triggers & Schedule** | Duplicate triggers, `--once` watches missing deadlines, `pi` minute collisions across a 60m clock dial, and hung `dispatched` runs | `dedupe_automation_triggers`, `add_once_deadline`, `stagger_pi_schedule`, `cancel_stuck_automation_run` |
 | 4 | **Plugins & Error Logs** | Restart loops and filtered critical errors in Orca plugin logs | `disable_faulty_plugin` (never disables itself) |
-| 5 | **Bot SOUL & Group Rules** | Group `replyMode` presence and `NO_REPLY` silence guard in group-member `SOUL.md` files | `append_soul_no_reply_rule` |
+| 5 | **Bot SOUL & Group Rules** | Group `replyMode` presence, `NO_REPLY` silence guard in group-member `SOUL.md` files, and read-only last-6h swallowed group-reply (`group_reply_swallowed`) detection | `append_soul_no_reply_rule` |
 | 6 | **MCP Least-Privilege & Sandbox** | Symlink/sandbox isolation and high-privilege Codex global MCP entries (`enabled` flags only) | `tighten_codex_global_mcp` (creates `.bak` + verifies via `codex mcp list`) |
 | 7 | **System Vitals & Fleet Pressure** | Thermal curve, unified memory spectrum, fan RPM, disk headroom, paired server RAM strain, and orphan MCP processes via CleanNest (or native POSIX baseline fallback) | — |
 
@@ -152,13 +165,22 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --apply --re
 python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --restore --restart --lang zh --json
 ```
 
-### 测试验证
+### 测试验证与发版一键二连
 
 ```bash
 python3 -m unittest discover -s tests -v
 orca plugin test .
 orca plugin validate . --json
 orca plugin check . --json
+
+# 仅校验版本号与 README 零漂移（CI 门禁）
+scripts/sync-release-metadata.sh --check
+
+# 发版一键二连（--dry-run 零副作用预检：第一连同步/测试/打包校验 + 第二连本机 local.doctor 只读对账）
+scripts/release-pipeline.sh --dry-run
+
+# 生成本地待确认发布产物（dist/release/v<version>/，含 .tar.gz/.zip/SHA256SUMS.txt/RELEASE_NOTES.md）
+scripts/release-pipeline.sh
 ```
 
 ---
