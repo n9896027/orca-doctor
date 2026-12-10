@@ -75,6 +75,19 @@ const I18N = {
     reconsultCancelBtn: '取消',
     lastFixFailed: (m) => `上次修复失败：${m}`,
     lastConsultFailed: (m) => `上次派单失败：${m}`,
+    stepsTitle: '怎么处理',
+    evidenceTitle: '查看证据',
+    copySteps: '复制步骤',
+    copyIssue: '复制 Issue 草稿',
+    stepsCopied: '已复制处理步骤。',
+    issueCopied: '已复制 Issue 草稿（已匿名，不含群名、Bot 名和消息内容），可粘贴到 Orca 官方反馈渠道。',
+    copyFallback: '剪贴板不可用，请手动复制：',
+    groupCount: (n) => `${n} 项`,
+    quickFixBar: (txt) => `可一键处理：${txt}`,
+    quickFixBtn: '一键处理',
+    quickFixBusy: '处理中…',
+    trendChip: (h, d) => `会话库 ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
+    trendCollecting: (h) => `趋势采集中（${h}/6h）`,
     openConsultErr: (e) => `打开会诊会话失败：${e}`,
     meterCur: (v) => `当前 ${v} KB`,
     meterLimit: (v, pct) => `阈值 ${v} KB (${pct}%)`,
@@ -231,6 +244,19 @@ const I18N = {
     reconsultCancelBtn: 'Cancel',
     lastFixFailed: (m) => `Last fix failed: ${m}`,
     lastConsultFailed: (m) => `Last dispatch failed: ${m}`,
+    stepsTitle: 'How to fix',
+    evidenceTitle: 'Evidence',
+    copySteps: 'Copy steps',
+    copyIssue: 'Copy issue draft',
+    stepsCopied: 'Steps copied.',
+    issueCopied: 'Issue draft copied (anonymized: no group names, bot names, or message text). Paste it into an Orca feedback channel.',
+    copyFallback: 'Clipboard unavailable; copy manually:',
+    groupCount: (n) => `${n} items`,
+    quickFixBar: (txt) => `Ready to fix: ${txt}`,
+    quickFixBtn: 'Fix now',
+    quickFixBusy: 'Fixing…',
+    trendChip: (h, d) => `Session DB ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
+    trendCollecting: (h) => `Collecting trend (${h}/6h)`,
     openConsultErr: (e) => `Failed to open diagnostic chat: ${e}`,
     meterCur: (v) => `Current ${v} KB`,
     meterLimit: (v, pct) => `Limit ${v} KB (${pct}%)`,
@@ -538,6 +564,236 @@ function getConsultedRecord(snap, findingId) {
   return localConsultedFindings.get(findingId) || null
 }
 
+function groupFindings(findings) {
+  const groups = []
+  const byKey = new Map()
+  for (const f of findings || []) {
+    const key = f.groupKey || `single:${f.id}`
+    let g = byKey.get(key)
+    if (!g) {
+      g = { key, items: [] }
+      byKey.set(key, g)
+      groups.push(g)
+    }
+    g.items.push(f)
+  }
+  for (const g of groups) {
+    g.severity = g.items.some((f) => f.severity === 'error') ? 'error' : 'warning'
+    g.lead = g.items.find((f) => f.severity === 'error') || g.items[0]
+  }
+  return groups
+    .map((g, idx) => ({ g, idx }))
+    .sort((a, b) => (a.g.severity === 'error' ? 0 : 1) - (b.g.severity === 'error' ? 0 : 1) || a.idx - b.idx)
+    .map((x) => x.g)
+}
+
+function mergeGroupSteps(items) {
+  const maxLen = Math.max(0, ...items.map((f) => (Array.isArray(f.steps) ? f.steps.length : 0)))
+  const out = []
+  const seen = new Set()
+  for (let i = 0; i < maxLen; i += 1) {
+    for (const f of items) {
+      const step = Array.isArray(f.steps) ? f.steps[i] : undefined
+      if (typeof step === 'string' && step && !seen.has(step)) {
+        seen.add(step)
+        out.push(step)
+      }
+    }
+  }
+  return out
+}
+
+function findingMeter(f, parsed) {
+  const m = f.metric
+  if (m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0) {
+    const curKb = Number(m.currentKb)
+    const limitKb = Number(m.limitKb)
+    const scaleMax = Math.max(limitKb * 1.45, curKb * 1.05)
+    return {
+      curKb,
+      limitKb,
+      pct: Math.round((curKb / limitKb) * 100),
+      fillPct: Math.min(100, Math.round((curKb / scaleMax) * 100)),
+      tickPct: Math.min(98, Math.round((limitKb / scaleMax) * 100)),
+    }
+  }
+  return parsed ? parsed.meter : null
+}
+
+function meterHtmlFor(meter, isErr, compact) {
+  if (!meter) return ''
+  const dict = t()
+  const labels = compact
+    ? ''
+    : `
+      <div class="finding-meter-labels">
+        <span>${escapeHtml(dict.meterCur(meter.curKb))}</span>
+        <span>${escapeHtml(dict.meterLimit(meter.limitKb, meter.pct))}</span>
+      </div>`
+  return `
+    <div class="finding-meter ${compact ? 'is-compact' : ''}">
+      <div class="finding-meter-track">
+        <div class="finding-meter-fill ${isErr ? 'is-error' : ''}" style="width:${meter.fillPct}%"></div>
+        <div class="finding-meter-tick" style="left:${meter.tickPct}%" title="${escapeHtml(dict.botLimitTip(meter.limitKb))}"></div>
+      </div>${labels}
+    </div>`
+}
+
+function fixButtonHtml(f) {
+  const dict = t()
+  const actionKey = f.fixAction || ''
+  if (!f.fixable || !actionKey) return ''
+  const isFixing = fixingActions.has(actionKey)
+  const failMsg = failedFixMessages.get(actionKey)
+  const label = isFixing ? dict.fixing : failMsg ? dict.retryFix : f.fixLabel || dict.fixDefault
+  return `<button type="button" class="btn btn-primary btn-compact" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(label)}</button>`
+}
+
+function consultActionsHtml(f, snap) {
+  const dict = t()
+  const isConsultingThis = consultingFindings.has(f.id)
+  const consultFailMsg = failedConsultMessages.get(f.id) || ''
+  const consulted = getConsultedRecord(snap, f.id)
+  const isConfirmingReconsult = confirmReconsultFindingId === f.id
+  let actionHtml = ''
+  let confirmHtml = ''
+  if (isConsultingThis) {
+    actionHtml = `<button type="button" class="btn btn-ghost btn-compact" data-consult-finding="${escapeHtml(f.id)}" disabled>${escapeHtml(dict.consultFindingBusy)}</button>`
+  } else if (consulted) {
+    const hhmm = formatClockHHMM(consulted.dispatchedAt)
+    const botName = consulted.targetBot || 'bot'
+    const badgeText = hhmm ? dict.consultDispatched(botName, hhmm) : dict.consultDispatchedNoTime(botName)
+    const isOpeningThis = Boolean(consulted.chatId) && openingConsultChatId === consulted.chatId
+    const openBtnHtml = consulted.chatId
+      ? `<button type="button" class="btn btn-secondary btn-compact" data-open-consult-bot="${escapeHtml(botName)}" data-open-consult-chat="${escapeHtml(consulted.chatId)}" ${isOpeningThis ? 'disabled' : ''}>${escapeHtml(isOpeningThis ? dict.openingConsultChatBtn : dict.openConsultChatBtn)}</button>`
+      : ''
+    const reconsultArmHtml = isConfirmingReconsult
+      ? ''
+      : `<button type="button" class="btn btn-ghost btn-compact" data-reconsult-arm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultBtn)}</button>`
+    actionHtml = `
+      <span class="consult-dispatched-badge" title="${escapeHtml(consulted.subject || badgeText)}">${escapeHtml(badgeText)}</span>
+      ${openBtnHtml}${reconsultArmHtml}`
+    if (isConfirmingReconsult) {
+      confirmHtml = `
+        <div class="finding-reconsult-confirm">
+          <p class="opt-tune-note">${escapeHtml(dict.reconsultConfirmMsg(botName))}</p>
+          <div class="opt-tune-actions">
+            <button type="button" class="btn btn-warn-confirm btn-compact" data-reconsult-confirm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultConfirmBtn)}</button>
+            <button type="button" class="btn btn-ghost btn-compact" data-reconsult-cancel="1">${escapeHtml(dict.reconsultCancelBtn)}</button>
+          </div>
+        </div>`
+    }
+  } else {
+    const consultLabel = consultFailMsg ? dict.retryConsult : dict.consultFinding
+    actionHtml = `<button type="button" class="btn btn-ghost btn-compact" data-consult-finding="${escapeHtml(f.id)}">${escapeHtml(consultLabel)}</button>`
+  }
+  return { actionHtml, confirmHtml, consultFailMsg }
+}
+
+function renderQuickFixBar(snap) {
+  const dict = t()
+  const actions = snap.telemetry?.optimizer?.autoActions || []
+  if (!actions.length) return ''
+  const busy = Boolean(optimizingAction)
+  const text = actions.map((a) => a.title).join(' · ')
+  return `
+    <div class="quickfix-bar">
+      <span class="quickfix-text">${escapeHtml(dict.quickFixBar(text))}</span>
+      <button type="button" class="btn btn-primary btn-compact" data-quickfix="1" ${busy ? 'disabled' : ''}>${escapeHtml(busy ? dict.quickFixBusy : dict.quickFixBtn)}</button>
+    </div>`
+}
+
+function renderFindingGroup(g, snap, botChats, groupChats) {
+  const dict = t()
+  const isErr = g.severity === 'error'
+  const lead = g.lead
+  const multi = g.items.length > 1
+  const hasStructured = g.items.some((f) => f.summary || (Array.isArray(f.steps) && f.steps.length))
+
+  const title = multi ? `${lead.groupTitle || lead.title} · ${dict.groupCount(g.items.length)}` : lead.title
+
+  let bodyHtml = ''
+  if (!hasStructured && !multi) {
+    // Legacy finding without structured fields: keep the original chips/prose/meter layout
+    const parsed = parseEvidenceForDisplay(lead, botChats, groupChats)
+    const chipsHtml = parsed.chips.length
+      ? `<div class="finding-chips">${parsed.chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')}</div>`
+      : ''
+    const proseHtml = parsed.prose ? `<p class="finding-evidence">${escapeHtml(parsed.prose)}</p>` : ''
+    bodyHtml = `${chipsHtml}${proseHtml}${meterHtmlFor(findingMeter(lead, parsed), isErr, false)}`
+  } else if (!multi) {
+    bodyHtml = `
+      <p class="finding-summary">${escapeHtml(lead.summary || lead.title)}</p>
+      ${meterHtmlFor(findingMeter(lead, null), isErr, false)}`
+  } else {
+    bodyHtml = `
+      <ul class="finding-rows">
+        ${g.items
+          .map((f) => {
+            const rowErr = f.severity === 'error'
+            return `
+              <li class="finding-row ${rowErr ? 'is-error' : ''}">
+                <div class="finding-row-top">
+                  <span class="finding-row-text">${escapeHtml(f.summary || f.title)}</span>
+                  ${fixButtonHtml(f)}
+                </div>
+                ${meterHtmlFor(findingMeter(f, null), rowErr, true)}
+              </li>`
+          })
+          .join('')}
+      </ul>`
+  }
+
+  const steps = mergeGroupSteps(g.items)
+  const stepsHtml = steps.length
+    ? `
+      <details class="finding-steps" ${isErr ? 'open' : ''}>
+        <summary>${escapeHtml(dict.stepsTitle)}</summary>
+        <ol>${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>
+      </details>`
+    : ''
+
+  const evidenceHtml = hasStructured || multi
+    ? `
+      <details class="finding-evidence-fold">
+        <summary>${escapeHtml(dict.evidenceTitle)}</summary>
+        ${g.items.map((f) => `<p class="finding-evidence">${escapeHtml(f.evidence)}</p>`).join('')}
+      </details>`
+    : ''
+
+  const issueDraft = g.items.map((f) => f.issueDraft).find((d) => d && d.title && d.body)
+  const consult = consultActionsHtml(lead, snap)
+  const failMsg = lead.fixAction ? failedFixMessages.get(lead.fixAction) : ''
+  const failHint = failMsg
+    ? `<span class="finding-fail-hint">${escapeHtml(dict.lastFixFailed(failMsg))}</span>`
+    : consult.consultFailMsg
+      ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consult.consultFailMsg))}</span>`
+      : ''
+
+  const buttons = [
+    multi ? '' : fixButtonHtml(lead),
+    steps.length ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
+    issueDraft ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-issue="${escapeHtml(g.key)}">${escapeHtml(dict.copyIssue)}</button>` : '',
+    consult.actionHtml,
+  ]
+    .filter(Boolean)
+    .join('')
+
+  return `
+    <article class="finding-card ${isErr ? 'is-error' : ''}">
+      <div class="finding-top">
+        <h3 class="finding-title">${escapeHtml(title)}</h3>
+        <span class="sev-tag ${isErr ? 'is-error' : 'is-warning'}">${isErr ? dict.sevErr : dict.sevWarn}</span>
+      </div>
+      ${bodyHtml}
+      ${stepsHtml}
+      ${evidenceHtml}
+      ${failHint}
+      <div class="finding-actions">${buttons}</div>
+      ${consult.confirmHtml}
+    </article>`
+}
+
 function renderFindings(snap) {
   const dict = t()
   const { errorCount, warningCount, fixableCount } = snap.summary
@@ -551,8 +807,11 @@ function renderFindings(snap) {
       ? dict.findingsNone
       : dict.findingsMeta(errorCount, warningCount, fixableCount)
 
+  const quickFixHtml = renderQuickFixBar(snap)
+
   if (!snap.findings.length) {
     listEl.innerHTML = `
+      ${quickFixHtml}
       <div class="all-clear-bar">
         <span class="all-clear-dot" aria-hidden="true"></span>
         <span>${escapeHtml(dict.allClear)}</span>
@@ -561,104 +820,22 @@ function renderFindings(snap) {
     return
   }
 
-  listEl.innerHTML = snap.findings
-    .map((f) => {
-      const isErr = f.severity === 'error'
-      const actionKey = f.fixAction || ''
-      const isFixing = actionKey && fixingActions.has(actionKey)
-      const failMsg = actionKey ? failedFixMessages.get(actionKey) : ''
-      const fixBtnLabel = isFixing
-        ? dict.fixing
-        : failMsg
-          ? dict.retryFix
-          : f.fixLabel || dict.fixDefault
+  const groups = groupFindings(snap.findings)
+  listEl.innerHTML = quickFixHtml + groups.map((g) => renderFindingGroup(g, snap, botChats, groupChats)).join('')
+}
 
-      const isConsultingThis = consultingFindings.has(f.id)
-      const consultFailMsg = failedConsultMessages.get(f.id) || ''
-      const consulted = getConsultedRecord(snap, f.id)
-      const isConfirmingReconsult = confirmReconsultFindingId === f.id
-
-      const parsed = parseEvidenceForDisplay(f, botChats, groupChats)
-      const chipsHtml = parsed.chips.length
-        ? `<div class="finding-chips">${parsed.chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')}</div>`
-        : ''
-      const proseHtml = parsed.prose
-        ? `<p class="finding-evidence">${escapeHtml(parsed.prose)}</p>`
-        : ''
-      const meterHtml = parsed.meter
-        ? `
-          <div class="finding-meter">
-            <div class="finding-meter-track">
-              <div class="finding-meter-fill ${isErr ? 'is-error' : ''}" style="width:${parsed.meter.fillPct}%"></div>
-              <div class="finding-meter-tick" style="left:${parsed.meter.tickPct}%" title="${escapeHtml(dict.botLimitTip(parsed.meter.limitKb))}"></div>
-            </div>
-            <div class="finding-meter-labels">
-              <span>${escapeHtml(dict.meterCur(parsed.meter.curKb))}</span>
-              <span>${escapeHtml(dict.meterLimit(parsed.meter.limitKb, parsed.meter.pct))}</span>
-            </div>
-          </div>
-        `
-        : ''
-
-      let actionHtml = ''
-      let reconsultConfirmHtml = ''
-      if (f.fixable && actionKey) {
-        actionHtml = `<button type="button" class="btn btn-primary" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(fixBtnLabel)}</button>`
-      } else if (isConsultingThis) {
-        actionHtml = `<button type="button" class="btn btn-secondary" data-consult-finding="${escapeHtml(f.id)}" disabled>${escapeHtml(dict.consultFindingBusy)}</button>`
-      } else if (consulted) {
-        const hhmm = formatClockHHMM(consulted.dispatchedAt)
-        const botName = consulted.targetBot || 'bot'
-        const badgeText = hhmm ? dict.consultDispatched(botName, hhmm) : dict.consultDispatchedNoTime(botName)
-        const isOpeningThis = Boolean(consulted.chatId) && openingConsultChatId === consulted.chatId
-        const openBtnHtml = consulted.chatId
-          ? `<button type="button" class="btn btn-secondary btn-compact" data-open-consult-bot="${escapeHtml(botName)}" data-open-consult-chat="${escapeHtml(consulted.chatId)}" ${isOpeningThis ? 'disabled' : ''}>${escapeHtml(isOpeningThis ? dict.openingConsultChatBtn : dict.openConsultChatBtn)}</button>`
-          : ''
-        const reconsultArmHtml = isConfirmingReconsult
-          ? ''
-          : `<button type="button" class="btn btn-ghost btn-compact" data-reconsult-arm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultBtn)}</button>`
-        actionHtml = `
-          <span class="consult-dispatched-badge" title="${escapeHtml(consulted.subject || badgeText)}">${escapeHtml(badgeText)}</span>
-          <div class="consult-secondary-actions">${openBtnHtml}${reconsultArmHtml}</div>
-        `
-        if (isConfirmingReconsult) {
-          reconsultConfirmHtml = `
-            <div class="finding-reconsult-confirm">
-              <p class="opt-tune-note">${escapeHtml(dict.reconsultConfirmMsg(botName))}</p>
-              <div class="opt-tune-actions">
-                <button type="button" class="btn btn-warn-confirm btn-compact" data-reconsult-confirm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultConfirmBtn)}</button>
-                <button type="button" class="btn btn-ghost btn-compact" data-reconsult-cancel="1">${escapeHtml(dict.reconsultCancelBtn)}</button>
-              </div>
-            </div>
-          `
-        }
-      } else {
-        const consultLabel = consultFailMsg ? dict.retryConsult : dict.consultFinding
-        actionHtml = `<button type="button" class="btn btn-secondary" data-consult-finding="${escapeHtml(f.id)}">${escapeHtml(consultLabel)}</button>`
-      }
-
-      const failHint = failMsg
-        ? `<span class="finding-fail-hint">${escapeHtml(dict.lastFixFailed(failMsg))}</span>`
-        : consultFailMsg
-          ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consultFailMsg))}</span>`
-          : ''
-
-      return `
-        <article class="finding-card ${isErr ? 'is-error' : ''}">
-          <div class="finding-top">
-            <h3 class="finding-title">${escapeHtml(f.title)}</h3>
-            <span class="sev-tag ${isErr ? 'is-error' : 'is-warning'}">${isErr ? dict.sevErr : dict.sevWarn}</span>
-          </div>
-          ${chipsHtml}
-          ${proseHtml}
-          ${meterHtml}
-          ${failHint}
-          <div class="finding-actions">${actionHtml}</div>
-          ${reconsultConfirmHtml}
-        </article>
-      `
-    })
-    .join('')
+async function copyQuiet(text, okMsg) {
+  const dict = t()
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      showBanner('ok', okMsg)
+      return
+    }
+  } catch {
+    // clipboard restricted inside the panel frame
+  }
+  showBanner('ok', dict.copyFallback, text)
 }
 
 function renderThermalChart(snap) {
@@ -1289,6 +1466,14 @@ function renderOptimizer(snap) {
       dict.optMetricsProc(m.mainMb ?? 0, m.rendererMb ?? 0),
       dict.optMetricsDb(m.sessionDbMb ?? 0, m.sessionWalMb ?? 0, m.aiVaultDbMb ?? 0),
     ]
+    const trend = snap.telemetry?.trend
+    if (trend) {
+      chips.push(
+        trend.ready
+          ? dict.trendChip(trend.windowHours, trend.sessionDeltaMb)
+          : dict.trendCollecting(Math.floor(trend.hoursCollected || 0)),
+      )
+    }
     metricsEl.innerHTML = chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')
   }
 
@@ -1422,7 +1607,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.2.2'
+    const ver = snap.pluginVersion || '1.3.0'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -1538,7 +1723,10 @@ async function doFix(action) {
 async function doOptimize(action = 'optimize_all:safe') {
   if (!action || optimizingAction || !api?.plugin) return
   optimizingAction = action
-  if (snapshot) renderOptimizer(snapshot)
+  if (snapshot) {
+    renderOptimizer(snapshot)
+    renderFindings(snapshot)
+  }
   try {
     const res = await api.plugin.request('doctor.optimize', { action })
     if (res?.snapshot) renderAll(res.snapshot)
@@ -1548,7 +1736,10 @@ async function doOptimize(action = 'optimize_all:safe') {
     showBanner('err', t().optCallErr(err?.message || String(err)))
   } finally {
     optimizingAction = ''
-    if (snapshot) renderOptimizer(snapshot)
+    if (snapshot) {
+      renderOptimizer(snapshot)
+      renderFindings(snapshot)
+    }
   }
 }
 
@@ -1790,6 +1981,31 @@ $('matrixStrip').addEventListener('click', (e) => {
 })
 
 $('findingsBody').addEventListener('click', (e) => {
+  const quickFixBtn = e.target.closest('[data-quickfix]')
+  if (quickFixBtn) {
+    void doOptimize('optimize_all:safe')
+    return
+  }
+  const copyStepsBtn = e.target.closest('[data-copy-steps]')
+  if (copyStepsBtn && snapshot) {
+    const g = groupFindings(snapshot.findings).find((x) => x.key === copyStepsBtn.dataset.copySteps)
+    if (g) {
+      const steps = mergeGroupSteps(g.items)
+      const header = g.items.length > 1 ? g.lead.groupTitle || g.lead.title : g.lead.title
+      const text = [header, ...steps.map((s, i) => `${i + 1}. ${s}`)].join('\n')
+      void copyQuiet(text, t().stepsCopied)
+    }
+    return
+  }
+  const copyIssueBtn = e.target.closest('[data-copy-issue]')
+  if (copyIssueBtn && snapshot) {
+    const g = groupFindings(snapshot.findings).find((x) => x.key === copyIssueBtn.dataset.copyIssue)
+    const draft = g ? g.items.map((f) => f.issueDraft).find((d) => d && d.title && d.body) : null
+    if (draft) {
+      void copyQuiet(`${draft.title}\n\n${draft.body}`, t().issueCopied)
+    }
+    return
+  }
   const fixBtn = e.target.closest('[data-fix]')
   if (fixBtn) {
     void doFix(fixBtn.dataset.fix)

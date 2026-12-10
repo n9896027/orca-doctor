@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { DoctorSnapshot } from './protocol'
-import { avvia, deactivate } from './worker'
+import { appendTrendSample, avvia, computeTrend, deactivate } from './worker'
 
 let activeWorker: TestWorker | null = null
 
@@ -1133,4 +1133,115 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
   assert.equal(c2.ok, true)
   assert.equal(c2.alreadyDispatched, true)
   assert.equal(cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length, sendsBefore)
+})
+
+test('trend sampling throttles to 30 minutes, prunes old samples, and reports readiness after 6 hours', () => {
+  const h = 3_600_000
+  let samples = appendTrendSample([], { ts: 0, sessionMb: 200, rendererMb: 400 }).samples
+  const throttled = appendTrendSample(samples, { ts: 10 * 60_000, sessionMb: 201, rendererMb: 401 })
+  assert.equal(throttled.samples.length, 1)
+  samples = appendTrendSample(samples, { ts: 2 * h, sessionMb: 220, rendererMb: 500 }).samples
+  assert.equal(samples.length, 2)
+
+  const early = computeTrend(samples, 2 * h)!
+  assert.equal(early.ready, false)
+  assert.equal(early.hoursCollected, 2)
+
+  samples = appendTrendSample(samples, { ts: 24 * h, sessionMb: 425, rendererMb: 1806 }).samples
+  const day = computeTrend(samples, 24 * h)!
+  assert.equal(day.ready, true)
+  assert.equal(day.windowHours, 24)
+  assert.equal(day.sessionDeltaMb, 225)
+  assert.equal(day.sessionPerDayMb, 225)
+  assert.equal(day.rendererDeltaMb, 1406)
+
+  const pruned = appendTrendSample(samples, { ts: 16 * 24 * h, sessionMb: 430, rendererMb: 600 }).samples
+  assert.equal(pruned.length, 1)
+})
+
+test('trend early warnings are injected after 24h growth and keep summary counts consistent', async () => {
+  const host = makeHost({ language: 'zh' })
+  const h = 3_600_000
+  let wallMs = 1796700000000
+  let sessionDbMb = 220
+  let rendererMb = 400
+
+  const snapFor = () =>
+    makeSnapshot({
+      telemetry: {
+        macHistory: [],
+        memoryBuckets: [],
+        botChats: [],
+        automations: { enabledCount: 0, cronCount: 0, eventCount: 0, onceCount: 0, cronJobs: [], collidingMinutes: [] },
+        orcaProcess: { mainMb: 600, rendererMb, otherMb: 500, totalMb: 600 + rendererMb + 500, cpuPct: 3 },
+        optimizer: {
+          score: 70,
+          level: 'moderate',
+          summary: '',
+          actionableCount: 0,
+          totalReclaimMb: 0,
+          warnSettingsCount: 0,
+          metrics: {
+            totalTabs: 10,
+            agentTabs: 8,
+            busiestTabWorkspace: null,
+            busiestTabCount: 0,
+            sessionDbMb,
+            sessionWalMb: 10,
+            aiVaultDbMb: 40,
+            mainMb: 600,
+            rendererMb,
+            idleRepoCount: 0,
+            rotatedLogMb: 0,
+            releasableWorkerCount: 0,
+          },
+          autoActions: [],
+          settingChecks: [],
+        },
+      },
+    })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          now: () => wallMs,
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(snapFor()), stderr: '', exitCode: 0 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    {
+      host,
+      events: ['agent.status.changed', 'workspace.changed'],
+      commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'],
+    },
+  )
+
+  const first = await activeWorker.request('doctor.snapshot')
+  assert.equal(first.telemetry?.trend?.ready, false)
+  assert.equal(first.status, 'healthy')
+  assert.ok(!first.findings.some((f) => f.id.startsWith('trend-')))
+
+  wallMs += 24 * h
+  sessionDbMb = 445
+  rendererMb = 1806
+  const second = await activeWorker.request('doctor.rescan')
+  assert.equal(second.telemetry?.trend?.ready, true)
+  assert.equal(second.telemetry?.trend?.sessionDeltaMb, 225)
+  const ids = second.findings.map((f) => f.id)
+  assert.ok(ids.includes('trend-session-db-growth'))
+  assert.ok(ids.includes('trend-renderer-growth'))
+  assert.equal(second.status, 'warning')
+  assert.equal(second.summary.warningCount, 2)
+  const sessionFinding = second.findings.find((f) => f.id === 'trend-session-db-growth')!
+  assert.ok((sessionFinding.steps || []).length >= 2)
+  assert.ok(sessionFinding.title.includes('+225 MB'))
+  const stored = host.data().storage['doctor.trendSamples'] as unknown[]
+  assert.equal(stored.length, 2)
 })

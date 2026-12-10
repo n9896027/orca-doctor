@@ -8,6 +8,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   DoctorConsultRecord,
   DoctorConsultResponse,
+  DoctorFinding,
   DoctorFixResponse,
   DoctorFleetNode,
   DoctorLang,
@@ -17,6 +18,7 @@ import type {
   DoctorProposeBotResponse,
   DoctorSnapshot,
   DoctorTestAlertResponse,
+  DoctorTrendState,
   DoctorTuneSettingsResponse,
 } from './protocol'
 
@@ -38,6 +40,174 @@ const STORAGE_NOTIFIED_ERRORS = 'doctor.notifiedErrorIds'
 const STORAGE_BOT_PROPOSED_AT = 'doctor.proposeBotRequestedAt'
 const STORAGE_CONSULT_RECORDS = 'doctor.consultRecords'
 const STORAGE_LANGUAGE = 'doctor.language'
+const STORAGE_TREND_SAMPLES = 'doctor.trendSamples'
+const TREND_SAMPLE_MIN_GAP_MS = 30 * 60 * 1000
+const TREND_KEEP_MS = 14 * 24 * 60 * 60 * 1000
+const TREND_MAX_SAMPLES = 800
+const TREND_WINDOW_MS = 48 * 60 * 60 * 1000
+const TREND_MIN_READY_MS = 6 * 60 * 60 * 1000
+const TREND_SESSION_WARN_MB_PER_DAY = 80
+const TREND_RENDERER_WARN_MB = 1500
+const TREND_RENDERER_WARN_DELTA_MB = 500
+
+export interface DoctorTrendSample {
+  ts: number
+  sessionMb: number
+  rendererMb: number
+}
+
+function roundMb(n: number): number {
+  return Math.round(n * 10) / 10
+}
+
+export function normalizeTrendSamples(raw: unknown): DoctorTrendSample[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter(
+      (s): s is DoctorTrendSample =>
+        !!s &&
+        typeof s === 'object' &&
+        Number.isFinite((s as any).ts) &&
+        Number.isFinite((s as any).sessionMb) &&
+        Number.isFinite((s as any).rendererMb),
+    )
+    .map((s) => ({ ts: s.ts, sessionMb: s.sessionMb, rendererMb: s.rendererMb }))
+    .sort((a, b) => a.ts - b.ts)
+}
+
+/** Append at most one sample per 30 minutes and keep the last 14 days. */
+export function appendTrendSample(
+  samples: DoctorTrendSample[],
+  sample: DoctorTrendSample,
+): { samples: DoctorTrendSample[]; changed: boolean } {
+  const kept = samples.filter((s) => sample.ts - s.ts <= TREND_KEEP_MS && s.ts <= sample.ts)
+  const last = kept[kept.length - 1]
+  const prunedChanged = kept.length !== samples.length
+  if (last && sample.ts - last.ts < TREND_SAMPLE_MIN_GAP_MS) {
+    return { samples: kept, changed: prunedChanged }
+  }
+  const next = [...kept, sample].slice(-TREND_MAX_SAMPLES)
+  return { samples: next, changed: true }
+}
+
+/** Compare the newest reading with the oldest one inside the last 48 hours. */
+export function computeTrend(samples: DoctorTrendSample[], nowMs: number): DoctorTrendState | null {
+  if (!samples.length) return null
+  const current = samples[samples.length - 1]
+  const windowed = samples.filter((s) => nowMs - s.ts <= TREND_WINDOW_MS)
+  const base = windowed[0] ?? current
+  const spanMs = Math.max(0, current.ts - base.ts)
+  const hours = spanMs / 3_600_000
+  const sessionDelta = current.sessionMb - base.sessionMb
+  return {
+    ready: spanMs >= TREND_MIN_READY_MS,
+    samples: windowed.length,
+    hoursCollected: Math.round(hours * 10) / 10,
+    windowHours: Math.round(hours),
+    sessionNowMb: roundMb(current.sessionMb),
+    sessionDeltaMb: roundMb(sessionDelta),
+    sessionPerDayMb: hours > 0 ? roundMb((sessionDelta / hours) * 24) : 0,
+    rendererNowMb: roundMb(current.rendererMb),
+    rendererBaseMb: roundMb(base.rendererMb),
+    rendererDeltaMb: roundMb(current.rendererMb - base.rendererMb),
+  }
+}
+
+/** Turn a ready trend into early-warning findings and keep summary/dimension counts consistent. */
+export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState | null, lang: DoctorLang): DoctorSnapshot {
+  if (!trend || !trend.ready) return snap
+  const extra: DoctorFinding[] = []
+  if (trend.sessionPerDayMb >= TREND_SESSION_WARN_MB_PER_DAY) {
+    extra.push({
+      id: 'trend-session-db-growth',
+      dimension: 'runtime_watchdog',
+      severity: 'warning',
+      title: tr(
+        lang,
+        `Orca 会话库增长过快（${trend.windowHours}h +${Math.round(trend.sessionDeltaMb)} MB）`,
+        `Orca session DB growing fast (+${Math.round(trend.sessionDeltaMb)} MB in ${trend.windowHours}h)`,
+      ),
+      evidence: tr(
+        lang,
+        `会话库现为 ${Math.round(trend.sessionNowMb)} MB，折合每天 +${Math.round(trend.sessionPerDayMb)} MB（预警线 ${TREND_SESSION_WARN_MB_PER_DAY} MB/天）。`,
+        `Session DB is ${Math.round(trend.sessionNowMb)} MB, about +${Math.round(trend.sessionPerDayMb)} MB/day (warn at ${TREND_SESSION_WARN_MB_PER_DAY} MB/day).`,
+      ),
+      fixable: false,
+      fixAction: null,
+      fixLabel: null,
+      summary: tr(
+        lang,
+        `现 ${Math.round(trend.sessionNowMb)} MB · 每天约 +${Math.round(trend.sessionPerDayMb)} MB`,
+        `${Math.round(trend.sessionNowMb)} MB now · about +${Math.round(trend.sessionPerDayMb)} MB/day`,
+      ),
+      steps: [
+        tr(
+          lang,
+          '增长主要来自 Agent 会话里的工具输出，Orca 目前没有官方清理接口',
+          'Growth mostly comes from tool output inside agent sessions; Orca has no official cleanup API yet',
+        ),
+        tr(
+          lang,
+          '关掉长期不用的会话标签，重施工任务改用独立 worker 或 --chat new',
+          'Close long-idle session tabs and route heavy work to isolated workers or --chat new',
+        ),
+        tr(
+          lang,
+          '方便时完整退出并重开一次 Orca，可整理写前日志（WAL）',
+          'Fully quit and reopen Orca when convenient to checkpoint its write-ahead log (WAL)',
+        ),
+      ],
+    })
+  }
+  if (trend.rendererNowMb >= TREND_RENDERER_WARN_MB && trend.rendererDeltaMb >= TREND_RENDERER_WARN_DELTA_MB) {
+    extra.push({
+      id: 'trend-renderer-growth',
+      dimension: 'runtime_watchdog',
+      severity: 'warning',
+      title: tr(
+        lang,
+        `Orca 渲染进程内存上涨（${trend.windowHours}h +${Math.round(trend.rendererDeltaMb)} MB）`,
+        `Orca renderer memory rising (+${Math.round(trend.rendererDeltaMb)} MB in ${trend.windowHours}h)`,
+      ),
+      evidence: tr(
+        lang,
+        `渲染进程从 ${Math.round(trend.rendererBaseMb)} MB 涨到 ${Math.round(trend.rendererNowMb)} MB。`,
+        `Renderer grew from ${Math.round(trend.rendererBaseMb)} MB to ${Math.round(trend.rendererNowMb)} MB.`,
+      ),
+      fixable: false,
+      fixAction: null,
+      fixLabel: null,
+      summary: tr(
+        lang,
+        `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
+        `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
+      ),
+      steps: [
+        tr(lang, '关掉不用的标签页和长会话', 'Close unused tabs and long sessions'),
+        tr(
+          lang,
+          '按 ⌘⇧R 强制刷新 Orca 界面，可立即回收渲染进程内存',
+          'Press ⌘⇧R to force-reload the Orca UI and reclaim renderer memory right away',
+        ),
+      ],
+    })
+  }
+  const existingIds = new Set((snap.findings || []).map((f) => f.id))
+  const fresh = extra.filter((f) => !existingIds.has(f.id))
+  if (!fresh.length) return snap
+  const dimensions = (snap.dimensions || []).map((d) =>
+    d.id === 'runtime_watchdog' && d.status === 'ok' ? { ...d, status: 'warning' as const } : d,
+  )
+  const warningCount = snap.summary.warningCount + fresh.length
+  const passedDimensions = dimensions.filter((d) => d.status === 'ok').length
+  return {
+    ...snap,
+    status: snap.status === 'healthy' ? 'warning' : snap.status,
+    summary: { ...snap.summary, warningCount, passedDimensions },
+    dimensions,
+    findings: [...(snap.findings || []), ...fresh],
+  }
+}
 
 export interface DoctorDeps {
   runCli?: (
@@ -119,7 +289,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.2.2'
+  return '1.3.0'
 }
 
 export function resolveOrcaBin(custom?: string): string {
@@ -739,22 +909,53 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
     const parsed = JSON.parse(res.stdout) as DoctorSnapshot
     const proposedAt = await readProposedAt()
+    const trend = await recordTrend(parsed)
+    if (parsed.telemetry) {
+      parsed.telemetry = { ...parsed.telemetry, trend }
+    }
+    const withTrend = applyTrendFindings(parsed, trend, lang)
     const activeFindingIds = new Set(
-      Array.isArray(parsed.findings)
-        ? parsed.findings
+      Array.isArray(withTrend.findings)
+        ? withTrend.findings
             .map((f) => (typeof f?.id === 'string' ? f.id.trim() : ''))
             .filter(Boolean)
         : [],
     )
     const consultRecords = await loadConsultRecords(activeFindingIds)
-    parsed.language = lang
-    parsed.pluginVersion = pluginVersion
-    parsed.pollMode = pollMode
-    parsed.pollIntervalSeconds = pollIntervalSeconds
-    parsed.proposeBotRequestedAt = proposedAt
-    parsed.consultedFindings = toConsultedFindingsMap(consultRecords)
-    parsed.cliCommand = emergencyCmd
-    return mergeFleetCache(parsed, lang)
+    withTrend.language = lang
+    withTrend.pluginVersion = pluginVersion
+    withTrend.pollMode = pollMode
+    withTrend.pollIntervalSeconds = pollIntervalSeconds
+    withTrend.proposeBotRequestedAt = proposedAt
+    withTrend.consultedFindings = toConsultedFindingsMap(consultRecords)
+    withTrend.cliCommand = emergencyCmd
+    return mergeFleetCache(withTrend, lang)
+  }
+
+  async function recordTrend(snap: DoctorSnapshot): Promise<DoctorTrendState | null> {
+    const metrics = snap.telemetry?.optimizer?.metrics
+    if (!metrics) return null
+    const sessionMb = (Number(metrics.sessionDbMb) || 0) + (Number(metrics.sessionWalMb) || 0)
+    const rendererMb = Number(snap.telemetry?.orcaProcess?.rendererMb ?? metrics.rendererMb) || 0
+    if (sessionMb <= 0 && rendererMb <= 0) return null
+    let stored: DoctorTrendSample[] = []
+    try {
+      stored = normalizeTrendSamples(await orca.storage.get(STORAGE_TREND_SAMPLES))
+    } catch {
+      stored = []
+    }
+    const ts = now()
+    const { samples, changed } = appendTrendSample(stored, { ts, sessionMb, rendererMb })
+    if (changed) {
+      try {
+        await orca.storage.set(STORAGE_TREND_SAMPLES, samples)
+      } catch {
+        // storage errors only cost trend history
+      }
+    }
+    const current: DoctorTrendSample = { ts, sessionMb, rendererMb }
+    const view = samples.length && samples[samples.length - 1].ts === ts ? samples : [...samples, current]
+    return computeTrend(view, ts)
   }
 
   async function performScan(): Promise<DoctorSnapshot> {
