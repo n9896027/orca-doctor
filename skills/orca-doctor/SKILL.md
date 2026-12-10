@@ -46,19 +46,11 @@ Supported allowlisted actions:
 - `append_soul_no_reply_rule:<botFolder>`
 - `tighten_codex_global_mcp:<mcpName>` (creates `.bak.YYYYMMDD` backup and verifies with `codex mcp list --json`, rolling back on failure)
 
-### 4. Offline Safe Group Snapshot Trim (for Mobile `reply-too-large`)
-If removing a heavy member bot leaves huge `turns[].frozenItems` inside `orchestration.db` (`bot_group_messages`), run:
-```bash
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py prune-group-frozen --preview --json
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py prune-group-frozen --apply --restart --json
-```
-This refuses to write while Orca is open unless `--restart` gracefully quits Orca and verifies `lsof` zero handles, creates a `sqlite3.backup()` copy first, strips only `turns[].frozenItems` (keeping 100% of message text, replies, and images), runs `PRAGMA integrity_check`, and relaunches Orca.
-
-### 5. Investigate Unknown Failures
+### 4. Investigate Unknown Failures
 Consult [references/orca-internals.md](references/orca-internals.md) for table schemas and runtime paths. Always **report root cause and lowest-risk options for user confirmation before mutating non-allowlisted config**, and never kill active worktrees without checking `orca worktree ps --since 2h`.
 
 ## Hard Security Boundaries
 
-- **Never write directly to Orca SQLite**: `orcad` owns in-memory state; all DB reads must use `?mode=ro`, and state changes must go through official `orca` CLI commands.
+- **Never write directly to Orca SQLite**: `orcad` owns in-memory and WAL state; all DB reads in Doctor must use `?mode=ro`, never mutate `orchestration.db` / `profile-state.db` / `agent-session-domain.db` (online or offline) or quit/relaunch Orca to bypass DB locks, and all runtime mutations must go through official `orca` CLI commands.
 - **Zero credential access**: Never read or emit `.env*`, `.secrets`, `vault` / `secret` directories, `MEMORY.md`, private keys, or API tokens; always sanitize outputs through `redact_text()`.
 - **Do not interrupt active workers**: Inspect `orca worktree ps --since 2h` before touching any terminal or process.

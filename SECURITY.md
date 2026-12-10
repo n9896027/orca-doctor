@@ -4,8 +4,8 @@
 
 Orca Doctor is designed with strict fail-closed and least-privilege constraints:
 
-1. **Read-Only Telemetry**: All SQLite inspections open databases with `file:...?mode=ro` URI flags and never mutate Orca SQLite files directly.
-2. **Allowlisted State Mutations**: `fix` actions are strictly restricted to an explicit allowlist (`dedupe_automation_triggers`, `add_once_deadline`, `stagger_pi_schedule`, `cancel_stuck_automation_run`, `stop_external_worker`, `disable_faulty_plugin`, `append_soul_no_reply_rule`, `tighten_codex_global_mcp`). Path-traversal checks (`VALID_BOT_FOLDER_RE`, symlink rejection, resolved parent containment) and `orca`/`codex` CLI verification apply before committing edits.
+1. **Read-Only Telemetry**: All SQLite inspections open databases strictly read-only via `file:...?mode=ro` URI flags (falling back to `immutable=1` only when cleanly closed with no non-empty `-wal` file) and **never write to any Orca SQLite database** (`profile-state.db`, `agent-session-domain.db`, `orchestration.db`), online or offline, nor quit/relaunch Orca to bypass DB locks.
+2. **Allowlisted State Mutations**: Online `fix` and `optimize` actions strictly invoke official `orca` / `codex` CLI subcommands or reversible Trash moves (plus allowlisted `SOUL.md` rule appends / `codex` config edits with path-traversal guards, `VALID_BOT_FOLDER_RE`, symlink rejection, and `.bak` verification).
 3. **Credential & Privacy Boundaries**: The diagnostic script explicitly skips `.env*`, `.secrets`, `MEMORY.md`, private keys/certificates, and directory segments matching `vault` or `secret`. Extracted tool logs and error messages are scrubbed through `redact_text()` before returning to the panel or notifications.
 
 ## Reporting a Vulnerability
