@@ -759,3 +759,287 @@ test('doctor.tuneSettings previews changes, spawns detached helper with --restar
   releaseAudit?.()
   await slowFix
 })
+
+test('doctor.consult deduplicates in-flight & cooldown finding dispatches, persists across rescans, releases on disappearance/expiry, and supports force re-dispatch', async () => {
+  const host = makeHost()
+  let wallMs = 1796654000000
+  let showFindings = true
+  let sendSeq = 0
+  let releaseFirstSend: (() => void) | null = null
+  const cliCalls: Array<{ args: string[]; stdinText?: string }> = []
+
+  const findingA = {
+    id: 'group-reply-swallowed-bot-3',
+    dimension: 'soul_and_group_hygiene',
+    severity: 'warning' as const,
+    title: '群聊「核心群」bot-3 近 6h 有 2 条回复疑被吞',
+    evidence: '近 6h 命中 2 次',
+    fixable: false,
+    fixAction: null,
+    fixLabel: null,
+  }
+  const findingB = {
+    id: 'group-reply-swallowed-bot',
+    dimension: 'soul_and_group_hygiene',
+    severity: 'warning' as const,
+    title: '群聊「核心群」bot 近 6h 有 1 条回复疑被吞',
+    evidence: '近 6h 命中 1 次',
+    fixable: false,
+    fixAction: null,
+    fixLabel: null,
+  }
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          orcaBin: '/tmp/fake_orca',
+          now: () => wallMs,
+          runCli: async (args, _timeoutMs, stdinText) => {
+            cliCalls.push({ args, stdinText })
+            if (args.includes('audit')) {
+              return {
+                stdout: JSON.stringify(
+                  makeSnapshot({
+                    status: showFindings ? 'warning' : 'healthy',
+                    summary: {
+                      passedDimensions: showFindings ? 6 : 7,
+                      totalDimensions: 7,
+                      errorCount: 0,
+                      warningCount: showFindings ? 2 : 0,
+                      fixableCount: 0,
+                    },
+                    vitals: {
+                      ...makeSnapshot().vitals,
+                      workers: {
+                        botCount: 5,
+                        activeWorktreeCount: 1,
+                        doctorBotExists: true,
+                        doctorBotName: 'orca-doctor',
+                      },
+                    },
+                    findings: showFindings ? [findingA, findingB] : [],
+                  }),
+                ),
+                stderr: '',
+                exitCode: showFindings ? 1 : 0,
+              }
+            }
+            if (args.includes('orchestration') && args.includes('send')) {
+              sendSeq += 1
+              const curSeq = sendSeq
+              if (curSeq === 1) {
+                await new Promise<void>((resolve) => {
+                  releaseFirstSend = resolve
+                })
+              }
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  result: { chatId: `chat:orca_session_id:consult_${curSeq}` },
+                }),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            if (args.includes('bot') && args.includes('chats') && args.includes('open')) {
+              return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+            }
+            return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+
+  // 1. Concurrent click on same findingId is blocked by in-flight lock, while a different findingId proceeds
+  const pFirst = activeWorker.request('doctor.consult', {
+    symptom: '请定位 bot-3 吞回复',
+    findingId: findingA.id,
+  })
+  const rConcurrentDup = await activeWorker.request('doctor.consult', {
+    symptom: '请定位 bot-3 吞回复',
+    findingId: findingA.id,
+  })
+  assert.equal(rConcurrentDup.ok, false)
+  assert.equal(rConcurrentDup.alreadyDispatched, true)
+
+  const rOtherFinding = await activeWorker.request('doctor.consult', {
+    symptom: '请定位 bot 吞回复',
+    findingId: findingB.id,
+  })
+  assert.equal(rOtherFinding.ok, true)
+  assert.equal(rOtherFinding.alreadyDispatched, false)
+
+  releaseFirstSend?.()
+  const rFirst = await pFirst
+  assert.equal(rFirst.ok, true)
+  assert.equal(rFirst.alreadyDispatched, false)
+  assert.equal(rFirst.targetBot, 'orca-doctor')
+  assert.equal(rFirst.chatId, 'chat:orca_session_id:consult_1')
+  assert.equal(rFirst.snapshot?.consultedFindings?.[findingA.id]?.chatId, 'chat:orca_session_id:consult_1')
+  assert.ok(host.data().storage['doctor.consultRecords'])
+  assert.equal(cliCalls.filter((c) => c.args.includes('orchestration') && c.args.includes('send')).length, 2)
+
+  // 2. Repeated click within 30m cooldown skips send and focuses existing chat
+  wallMs += 3 * 60 * 1000
+  const rCooldown = await activeWorker.request('doctor.consult', {
+    symptom: '请定位 bot-3 吞回复',
+    findingId: findingA.id,
+  })
+  assert.equal(rCooldown.ok, true)
+  assert.equal(rCooldown.alreadyDispatched, true)
+  assert.equal(rCooldown.chatId, 'chat:orca_session_id:consult_1')
+  assert.equal(cliCalls.filter((c) => c.args.includes('orchestration') && c.args.includes('send')).length, 2)
+  assert.ok(
+    cliCalls.some(
+      (c) =>
+        c.args.includes('bot') &&
+        c.args.includes('chats') &&
+        c.args.includes('open') &&
+        c.args.includes('chat:orca_session_id:consult_1') &&
+        c.args.includes('--focus'),
+    ),
+  )
+
+  // 3. Rescan preserves consultedFindings while finding remains active
+  const rescanActive = await activeWorker.request('doctor.rescan')
+  assert.equal(rescanActive.consultedFindings?.[findingA.id]?.targetBot, 'orca-doctor')
+  assert.equal(rescanActive.consultedFindings?.[findingB.id]?.targetBot, 'orca-doctor')
+
+  // 4. Explicit force: true re-dispatches and updates record
+  wallMs += 60 * 1000
+  const rForced = await activeWorker.request('doctor.consult', {
+    symptom: '请定位 bot-3 吞回复',
+    findingId: findingA.id,
+    force: true,
+  })
+  assert.equal(rForced.ok, true)
+  assert.equal(rForced.alreadyDispatched, false)
+  assert.equal(rForced.chatId, 'chat:orca_session_id:consult_3')
+  assert.equal(cliCalls.filter((c) => c.args.includes('orchestration') && c.args.includes('send')).length, 3)
+
+  // 5. When finding disappears on rescan, its record is pruned so a future recurrence is not blocked
+  showFindings = false
+  const rescanClean = await activeWorker.request('doctor.rescan')
+  assert.deepEqual(rescanClean.consultedFindings, {})
+
+  showFindings = true
+  wallMs += 10 * 1000
+  await activeWorker.request('doctor.rescan')
+  const rRecurred = await activeWorker.request('doctor.consult', {
+    symptom: '请定位 bot-3 吞回复',
+    findingId: findingA.id,
+  })
+  assert.equal(rRecurred.ok, true)
+  assert.equal(rRecurred.alreadyDispatched, false)
+  assert.equal(cliCalls.filter((c) => c.args.includes('orchestration') && c.args.includes('send')).length, 4)
+
+  // 6. Expiry after 30m cooldown allows re-dispatch without force
+  wallMs += 31 * 60 * 1000
+  const rescanExpired = await activeWorker.request('doctor.rescan')
+  assert.deepEqual(rescanExpired.consultedFindings, {})
+  const rAfterExpiry = await activeWorker.request('doctor.consult', {
+    symptom: '请定位 bot-3 吞回复',
+    findingId: findingA.id,
+  })
+  assert.equal(rAfterExpiry.ok, true)
+  assert.equal(rAfterExpiry.alreadyDispatched, false)
+  assert.equal(cliCalls.filter((c) => c.args.includes('orchestration') && c.args.includes('send')).length, 5)
+})
+
+test('doctor.consult skips recording failed sends, deduplicates free-text symptoms briefly, and doctor.openConsultChat validates inputs', async () => {
+  const host = makeHost()
+  let wallMs = 1796659000000
+  let failSend = true
+  const cliCalls: string[][] = []
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          orcaBin: '/tmp/fake_orca',
+          now: () => wallMs,
+          runCli: async (args) => {
+            cliCalls.push(args)
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(makeSnapshot()), stderr: '', exitCode: 0 }
+            }
+            if (args.includes('orchestration') && args.includes('send')) {
+              if (failSend) {
+                return {
+                  stdout: JSON.stringify({ ok: false, error: { code: 'dispatch_err', message: 'transient error' } }),
+                  stderr: '',
+                  exitCode: 1,
+                }
+              }
+              return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+            }
+            return { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+
+  // 1. Failed send must NOT record dirty state; immediate retry succeeds
+  const failed = await activeWorker.request('doctor.consult', { symptom: 'Bot 卡顿', findingId: 'finding-x' })
+  assert.equal(failed.ok, false)
+  assert.equal(host.data().storage['doctor.consultRecords'], undefined)
+
+  failSend = false
+  const retried = await activeWorker.request('doctor.consult', { symptom: 'Bot 卡顿', findingId: 'finding-x' })
+  assert.equal(retried.ok, true)
+  assert.equal(retried.alreadyDispatched, false)
+
+  // 2. Free-text symptom deduplicates within 60s (case/whitespace normalized) and allows after 65s
+  const s1 = await activeWorker.request('doctor.consult', { symptom: '  Worker   stalled ' })
+  assert.equal(s1.ok, true)
+  assert.equal(s1.alreadyDispatched, false)
+
+  const sendsBefore = cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length
+  const s2 = await activeWorker.request('doctor.consult', { symptom: 'worker stalled' })
+  assert.equal(s2.ok, true)
+  assert.equal(s2.alreadyDispatched, true)
+  assert.equal(cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length, sendsBefore)
+
+  wallMs += 65 * 1000
+  const s3 = await activeWorker.request('doctor.consult', { symptom: 'worker stalled' })
+  assert.equal(s3.ok, true)
+  assert.equal(s3.alreadyDispatched, false)
+  assert.equal(cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length, sendsBefore + 1)
+
+  // 3. doctor.openConsultChat rejects option-injection / unsafe params and opens valid chats
+  const callsBeforeOpen = cliCalls.length
+  const badChat = await activeWorker.request('doctor.openConsultChat', { targetBot: 'coordinator', chatId: '--help' })
+  assert.equal(badChat.ok, false)
+  const badBot = await activeWorker.request('doctor.openConsultChat', { targetBot: '../evil', chatId: 'chat:orca_session_id:1234' })
+  assert.equal(badBot.ok, false)
+  assert.equal(cliCalls.length, callsBeforeOpen)
+
+  const goodOpen = await activeWorker.request('doctor.openConsultChat', {
+    targetBot: 'coordinator',
+    chatId: 'chat:orca_session_id:1234',
+  })
+  assert.equal(goodOpen.ok, true)
+  assert.ok(
+    cliCalls.some(
+      (c) =>
+        c.includes('bot') &&
+        c.includes('chats') &&
+        c.includes('open') &&
+        c.includes('chat:orca_session_id:1234') &&
+        c.includes('--bot') &&
+        c.includes('coordinator') &&
+        c.includes('--focus'),
+    ),
+  )
+})

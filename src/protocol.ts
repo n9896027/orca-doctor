@@ -258,7 +258,17 @@ export interface DoctorSnapshot {
   findings: DoctorFinding[]
   dimensions: DoctorDimension[]
   proposeBotRequestedAt?: number | null
+  consultedFindings?: Record<string, DoctorConsultRecord>
   cliCommand?: string
+}
+
+export interface DoctorConsultRecord {
+  key: string
+  findingId?: string | null
+  targetBot: string
+  dispatchedAt: number
+  chatId?: string | null
+  subject: string
 }
 
 export interface DoctorFixResponse {
@@ -271,6 +281,18 @@ export interface DoctorFixResponse {
 export interface DoctorConsultResponse {
   ok: boolean
   targetBot: string
+  message: string
+  alreadyDispatched?: boolean
+  findingId?: string | null
+  dispatchedAt?: number
+  chatId?: string | null
+  snapshot?: DoctorSnapshot | null
+}
+
+export interface DoctorOpenConsultChatResponse {
+  ok: boolean
+  targetBot: string
+  chatId: string
   message: string
 }
 
@@ -296,7 +318,8 @@ declare module 'orca' {
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
     'doctor.optimize': { input?: { action?: string } | null; output: DoctorOptimizeResponse }
     'doctor.tuneSettings': { input: { mode: 'apply' | 'restore' }; output: DoctorTuneSettingsResponse }
-    'doctor.consult': { input: { symptom: string; findingId?: string }; output: DoctorConsultResponse }
+    'doctor.consult': { input: { symptom: string; findingId?: string; force?: boolean }; output: DoctorConsultResponse }
+    'doctor.openConsultChat': { input: { targetBot: string; chatId: string }; output: DoctorOpenConsultChatResponse }
     'doctor.proposeBot': { output: DoctorProposeBotResponse }
     'doctor.testAlert': { output: DoctorTestAlertResponse }
   }
