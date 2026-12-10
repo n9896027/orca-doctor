@@ -1660,6 +1660,226 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertNotIn("GROUP_PRIVATE_TEXT", combined)
             self.assertNotIn("HOME_SAFE", combined)
 
+    def _setup_frozen_group_fixture(
+        self,
+        root: Path,
+        *,
+        group_name: str,
+        msg_records: list[tuple[str, dict[str, Any]]],
+    ) -> cli.DoctorPaths:
+        support_dir = root / "Orca"
+        prof_dir = support_dir / "profiles" / "local-default"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+
+        p_conn = sqlite3.connect(str(prof_dir / "profile-state.db"))
+        p_conn.execute(
+            "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT, revision INTEGER, updated_at INTEGER, content_hash TEXT)"
+        )
+        p_conn.execute(
+            "INSERT INTO profile_state_documents(domain, payload, revision, updated_at, content_hash) VALUES ('bots', '[]', 1, 0, 'h')"
+        )
+        p_conn.commit()
+        p_conn.close()
+
+        s_conn = sqlite3.connect(str(support_dir / "agent-session-domain.db"))
+        s_conn.execute("CREATE TABLE journal_items (session_id TEXT, payload_json TEXT)")
+        s_conn.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
+        s_conn.commit()
+        s_conn.close()
+
+        o_conn = sqlite3.connect(str(support_dir / "orchestration.db"))
+        o_conn.execute("CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT NOT NULL)")
+        o_conn.execute(
+            "CREATE TABLE bot_group_messages (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, group_id TEXT NOT NULL, record TEXT NOT NULL)"
+        )
+        o_conn.execute(
+            "INSERT INTO bot_groups(id, record) VALUES (?, ?)",
+            (
+                "grp99999-aaaa-0000-0000-000000000000",
+                json.dumps(
+                    {
+                        "id": "grp99999-aaaa-0000-0000-000000000000",
+                        "name": group_name,
+                        "members": [],
+                        "formerSessionIds": ["bot-group-member-old001"],
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+        for mid, rec in msg_records:
+            o_conn.execute(
+                "INSERT INTO bot_group_messages(id, group_id, record) VALUES (?, ?, ?)",
+                (mid, "grp99999-aaaa-0000-0000-000000000000", json.dumps(rec, ensure_ascii=False)),
+            )
+        o_conn.commit()
+        o_conn.close()
+
+        return cli.DoctorPaths(
+            orca_bin="/usr/bin/false",
+            cleannest_bin="/nonexistent",
+            orca_support_dir=support_dir,
+            orca_bots_dir=root / "bots",
+            codex_config_path=root / "config.toml",
+            cleannest_metrics_db=root / "cleannest.sqlite3",
+        )
+
+    def test_group_frozen_payload_audit_and_anonymized_issue_draft(self) -> None:
+        heavy_blob = "X" * (600 * 1024)
+        secret_sentinel = "CONFIDENTIAL_CHAT_LINE_DO_NOT_LEAK"
+        records = [
+            (
+                f"m-{i}",
+                {
+                    "id": f"m-{i}",
+                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                    "text": secret_sentinel,
+                    "turns": [
+                        {
+                            "sessionId": "bot-group-member-old001",
+                            "botName": "SecretBotName",
+                            "reply": f"Reply {secret_sentinel}",
+                            "frozenItems": [{"itemId": f"item-{i}", "body": {"kind": "tool", "output": heavy_blob}}]
+                            if i < 4
+                            else [],
+                        }
+                    ],
+                },
+            )
+            for i in range(4)
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="SecretWatermelonRoom", msg_records=records)
+            findings, details = cli._check_group_frozen_payload_bloat(paths, lang="zh")
+            self.assertEqual(len(findings), 1)
+            f = findings[0]
+            self.assertEqual(f["severity"], "error")
+            self.assertFalse(f["fixable"])
+            self.assertIsNone(f["fixAction"])
+            self.assertEqual(f["offlineAction"], "prune_group_frozen")
+            self.assertEqual(f["groupKey"], "group-frozen-bloat")
+            self.assertIn("BridgeReplyUndeliverableError", f["evidence"])
+            draft = f["issueDraft"]
+            self.assertIsNotNone(draft)
+            draft_txt = json.dumps(draft, ensure_ascii=False)
+            self.assertNotIn("SecretWatermelonRoom", draft_txt)
+            self.assertNotIn("SecretBotName", draft_txt)
+            self.assertNotIn(secret_sentinel, draft_txt)
+            self.assertNotIn(secret_sentinel, json.dumps({"f": findings, "d": details}, ensure_ascii=False))
+
+    def test_group_frozen_payload_warning_tier(self) -> None:
+        warn_blob = "W" * (1100 * 1024)
+        # Put large frozenItems outside the latest 40 messages to trigger warning rather than error
+        records = [
+            (
+                "m-old-frozen",
+                {
+                    "id": "m-old-frozen",
+                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                    "text": "old",
+                    "turns": [{"sessionId": "bot-group-member-old001", "frozenItems": [{"body": warn_blob}]}],
+                },
+            )
+        ] + [
+            (
+                f"m-new-{i}",
+                {
+                    "id": f"m-new-{i}",
+                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                    "text": "hi",
+                    "turns": [],
+                },
+            )
+            for i in range(41)
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=records)
+            findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="en")
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["severity"], "warning")
+            self.assertEqual(findings[0]["offlineAction"], "prune_group_frozen")
+
+    def test_prune_group_frozen_preview_fail_closed_and_offline_apply_idempotent(self) -> None:
+        heavy_blob = "Z" * (400 * 1024)
+        records = [
+            (
+                "m-1",
+                {
+                    "id": "m-1",
+                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                    "text": "Keep user prompt",
+                    "images": ["img-ref-1"],
+                    "turns": [
+                        {
+                            "sessionId": "bot-group-member-old001",
+                            "reply": "Keep bot reply",
+                            "frozenItems": [{"itemId": "x1", "body": heavy_blob}],
+                        }
+                    ],
+                },
+            ),
+            (
+                "m-2",
+                {
+                    "id": "m-2",
+                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                    "text": "Normal msg",
+                    "turns": [{"sessionId": "bot-group-member-cur002", "reply": "Normal reply"}],
+                },
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="TrimGroup", msg_records=records)
+            orch_db = paths.orca_support_dir / "orchestration.db"
+
+            # 1. Fail-closed while Orca/DB appears busy and restart=False
+            with mock.patch.object(cli, "_is_orca_db_busy", return_value=(True, "Orca running")):
+                pre = cli.run_prune_group_frozen(paths, mode="preview", lang="zh")
+                self.assertTrue(pre["ok"])
+                self.assertEqual(pre["affectedGroups"], 1)
+                self.assertEqual(pre["affectedMessages"], 1)
+                blocked = cli.run_prune_group_frozen(paths, mode="apply", restart=False, lang="zh")
+                self.assertFalse(blocked["ok"])
+                self.assertIn("Fail-Closed", blocked["message"])
+
+            # 2. Offline apply (assume stopped + skip relaunch)
+            old_env = {
+                "ORCA_DOCTOR_ASSUME_ORCA_STOPPED": os.environ.get("ORCA_DOCTOR_ASSUME_ORCA_STOPPED"),
+                "ORCA_DOCTOR_SKIP_RELAUNCH": os.environ.get("ORCA_DOCTOR_SKIP_RELAUNCH"),
+            }
+            os.environ["ORCA_DOCTOR_ASSUME_ORCA_STOPPED"] = "1"
+            os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = "1"
+            try:
+                res1 = cli.run_prune_group_frozen(paths, mode="apply", restart=True, lang="zh")
+                self.assertTrue(res1["ok"])
+                self.assertTrue(res1["applied"])
+                self.assertEqual(res1["affectedGroups"], 1)
+                self.assertEqual(res1["affectedMessages"], 1)
+                self.assertTrue(Path(res1["backupPath"]).is_file())
+
+                conn = sqlite3.connect(str(orch_db))
+                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                kept_rows = conn.execute("SELECT id, record FROM bot_group_messages ORDER BY sequence ASC").fetchall()
+                conn.close()
+                self.assertEqual(len(kept_rows), 2)
+                r1 = json.loads(kept_rows[0][1])
+                self.assertEqual(r1["text"], "Keep user prompt")
+                self.assertEqual(r1["images"], ["img-ref-1"])
+                self.assertEqual(r1["turns"][0]["reply"], "Keep bot reply")
+                self.assertNotIn("frozenItems", r1["turns"][0])
+
+                # 3. Second run must be idempotent no-op
+                res2 = cli.run_prune_group_frozen(paths, mode="apply", restart=True, lang="zh")
+                self.assertTrue(res2["ok"])
+                self.assertFalse(res2["applied"])
+                self.assertEqual(res2["affectedMessages"], 0)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

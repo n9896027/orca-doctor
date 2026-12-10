@@ -1245,3 +1245,60 @@ test('trend early warnings are injected after 24h growth and keep summary counts
   const stored = host.data().storage['doctor.trendSamples'] as unknown[]
   assert.equal(stored.length, 2)
 })
+
+test('doctor.pruneGroupFrozen previews pending bloat and schedules detached offline trim & restart', async () => {
+  const host = makeHost({ language: 'zh' })
+  const snap = makeSnapshot()
+  const spawned: Array<{ cmd: string; args: string[] }> = []
+  let pendingMsgs = 149
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          spawnDetached: (cmd, args) => spawned.push({ cmd, args }),
+          runCli: async (args) => {
+            if (args.includes('prune-group-frozen') && args.includes('--preview')) {
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  mode: 'preview',
+                  affectedGroups: pendingMsgs > 0 ? 1 : 0,
+                  affectedMessages: pendingMsgs,
+                  reclaimMb: pendingMsgs > 0 ? 28.9 : 0,
+                  message: pendingMsgs > 0 ? '待瘦身 1 个群 / 149 条消息' : '无冗余快照',
+                }),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    {
+      host,
+      events: ['agent.status.changed', 'workspace.changed'],
+      commands: ['show', 'scan', 'optimize', 'tuneSettings', 'testAlert'],
+    },
+  )
+
+  const applyRes = await activeWorker.request('doctor.pruneGroupFrozen', { mode: 'apply' })
+  assert.equal(applyRes.ok, true)
+  assert.equal(applyRes.scheduled, true)
+  assert.equal(applyRes.affectedMessages, 149)
+  assert.equal(spawned.length, 1)
+  assert.ok(spawned[0]!.args.includes('prune-group-frozen'))
+  assert.ok(spawned[0]!.args.includes('--apply'))
+  assert.ok(spawned[0]!.args.includes('--restart'))
+  assert.ok(spawned[0]!.args.includes('1.2'))
+
+  pendingMsgs = 0
+  const cleanRes = await activeWorker.request('doctor.pruneGroupFrozen', { mode: 'apply' })
+  assert.equal(cleanRes.ok, true)
+  assert.equal(cleanRes.scheduled, false)
+  assert.equal(cleanRes.affectedMessages, 0)
+  assert.equal(spawned.length, 1)
+})
