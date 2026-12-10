@@ -140,6 +140,11 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
         `现 ${Math.round(trend.sessionNowMb)} MB · 每天约 +${Math.round(trend.sessionPerDayMb)} MB`,
         `${Math.round(trend.sessionNowMb)} MB now · about +${Math.round(trend.sessionPerDayMb)} MB/day`,
       ),
+      hint: tr(
+        lang,
+        '方便时完整退出再重开一次 Orca；重活改用独立 worker',
+        'Fully quit and reopen Orca when convenient; run heavy work in isolated workers',
+      ),
       steps: [
         tr(
           lang,
@@ -182,6 +187,7 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
         `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
         `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
       ),
+      hint: tr(lang, '按 ⌘⇧R 强制刷新 Orca 界面即可回收', 'Press ⌘⇧R to force-reload the Orca UI and reclaim it'),
       steps: [
         tr(lang, '关掉不用的标签页和长会话', 'Close unused tabs and long sessions'),
         tr(
@@ -289,7 +295,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.3.0'
+  return '1.4.0'
 }
 
 export function resolveOrcaBin(custom?: string): string {

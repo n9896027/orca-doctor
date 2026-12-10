@@ -1168,6 +1168,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             # v1.3 structured fields: shared group key, manual steps, anonymized issue draft
             self.assertEqual(f_en["groupKey"], "group-reply-swallowed")
             self.assertTrue(f_en["summary"])
+            self.assertTrue(f_en["hint"])
             self.assertGreaterEqual(len(f_en["steps"]), 2)
             draft = f_en["issueDraft"]
             self.assertIn("reply", draft["title"].lower())
@@ -1399,18 +1400,20 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertIn("移出群聊再重新加回", f_err["evidence"])
             self.assertIn("--chat new", f_err["evidence"])
 
-            # v1.3 structured fields: merge key per group, numeric meter, per-bot steps
+            # v1.4 structured fields: one merge key for every bloated group member, numeric meter, short row text
             f_beta = f_by_id["group-chat-bloat-grp11111-beta-bot"]
-            self.assertTrue(f_err["groupKey"].startswith("group-chat-bloat:"))
-            self.assertEqual(f_err["groupKey"], f_beta["groupKey"])
-            self.assertNotEqual(f_err["groupKey"], f_by_id["group-chat-bloat-grp22222-alpha-bot"]["groupKey"])
-            self.assertIn("Growth Ops", f_err["groupTitle"])
+            self.assertEqual(f_err["groupKey"], "group-chat-bloat")
+            self.assertEqual(f_beta["groupKey"], "group-chat-bloat")
+            self.assertEqual(f_by_id["group-chat-bloat-grp22222-alpha-bot"]["groupKey"], "group-chat-bloat")
+            self.assertTrue(f_err["groupTitle"])
+            self.assertTrue(f_err["hint"])
             self.assertEqual(f_err["metric"]["currentKb"], 4000.0)
             self.assertGreater(f_err["metric"]["limitKb"], 0)
             self.assertIn("AlphaBot", f_err["summary"])
-            self.assertIn("MB", f_err["summary"])
-            self.assertEqual(len(f_err["steps"]), 3)
-            self.assertTrue(any("AlphaBot" in s for s in f_err["steps"]))
+            self.assertIn("Growth Ops", f_err["summary"])
+            self.assertEqual(len(f_err["steps"]), 1)
+            self.assertIn("AlphaBot", f_err["steps"][0])
+            self.assertIn("Growth Ops", f_err["steps"][0])
 
             self.assertEqual(f_by_id["group-chat-bloat-grp11111-beta-bot"]["severity"], "warning")
             self.assertEqual(f_by_id["group-chat-bloat-grp11111-tth-activ-alpha-bot"]["severity"], "warning")

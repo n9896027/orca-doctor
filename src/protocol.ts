@@ -24,6 +24,8 @@ export interface DoctorFinding {
   fixLabel: string | null
   /** One-line plain summary shown on the card; evidence stays folded. */
   summary?: string
+  /** One-line plain-language "what to do" shown without expanding. */
+  hint?: string
   /** Ordered manual steps when Doctor cannot apply the fix itself. */
   steps?: string[]
   /** Findings sharing a groupKey are merged into one card. */

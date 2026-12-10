@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Zero-token 7-dimension clinical diagnostics, 1-click performance optimizer, paired fleet & workspace vitals, self-healing, and CleanNest telemetry for Orca (EN/简体中文). 零 Token 7 维生态体检、一键性能优化、配对节点监控与 CleanNest 遥测。",
   "author": {
     "name": "n9896027",

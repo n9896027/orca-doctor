@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0] - 2026-12-10
+
+### Changed
+- **Triage-First Action Queue (lower decision load)**: The queue now opens with a single verdict line (for example, "1 thing needs you · Doctor can handle 1 · 1 can wait") and sorts every finding into three tiers: **Doctor can handle** (fixable findings plus pending safe optimizations, behind one **Fix all** button), **Needs you** (critical items Doctor cannot fix, expanded), and **Can wait** (collapsed into one line). Severity tags, per-card meters, and consult buttons move out of the default view.
+- **One Card per Root Cause Across Groups**: Every bloated bot group session now shares one `group-chat-bloat` card with one compact row per bot (`bot · group`, `size / limit`, critical vs. can-wait dot) and a one-line `hint` on what to do; steps (one line per bot), evidence, issue drafts, and consult live behind a single **How to fix** / **Details** toggle.
+- Findings gain an optional `hint` field (plain one-line next step) used by group bloat, swallowed replies, sustained Mac heat, and trend warnings. Expand/collapse state survives the 15-second live refresh.
+
 ## [1.3.0] - 2026-12-10
 
 ### Added
