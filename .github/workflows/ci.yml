@@ -62,6 +62,9 @@ jobs:
       - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -v
 
+      - name: Verify release metadata & README sync
+        run: bash scripts/sync-release-metadata.sh --check
+
       - name: Run Orca plugin validator & TypeScript tests
         run: |
           orca --version
