@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -16,11 +16,9 @@ import type {
   DoctorOptimizeResponse,
   DoctorOptimizeStep,
   DoctorProposeBotResponse,
-  DoctorPruneGroupFrozenResponse,
   DoctorSnapshot,
   DoctorTestAlertResponse,
   DoctorTrendState,
-  DoctorTuneSettingsResponse,
 } from './protocol'
 
 const DEFAULT_REFRESH_SECONDS = 60
@@ -222,7 +220,6 @@ export interface DoctorDeps {
     timeoutMs?: number,
     stdinText?: string,
   ) => Promise<{ stdout: string; stderr: string; exitCode: number }>
-  spawnDetached?: (cmd: string, args: string[]) => void
   cliScriptPath?: string
   orcaBin?: string
   pluginVersion?: string
@@ -296,7 +293,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.4.1'
+  return '1.4.2'
 }
 
 export function resolveOrcaBin(custom?: string): string {
@@ -575,18 +572,8 @@ function statusBarPayload(snap: DoctorSnapshot, lang: DoctorLang) {
 
 let stopActiveWorker: (() => void) | null = null
 
-function defaultSpawnDetached(cmd: string, args: string[]): void {
-  const child = spawn(cmd, args, {
-    env: buildEnv(),
-    detached: true,
-    stdio: 'ignore',
-  })
-  child.unref()
-}
-
 export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   const runCli = deps.runCli ?? defaultRunCli
-  const spawnDetached = deps.spawnDetached ?? defaultSpawnDetached
   const now = deps.now ?? (() => Date.now())
   const monoNow = deps.monoNow ?? (() => Math.floor(performance.now()))
   const scriptPath = resolveCliScriptPath(deps.cliScriptPath)
@@ -1197,200 +1184,6 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
 
   orca.panels.handle('doctor.optimize', async (input) => executeOptimize(input?.action))
 
-  async function executeTuneSettings(mode: 'apply' | 'restore'): Promise<DoctorTuneSettingsResponse> {
-    const lang = await resolveLang()
-    if (fixLock) {
-      return {
-        ok: false,
-        mode,
-        scheduled: false,
-        message: tr(lang, '已有另一项优化或修复正在进行中，请稍候完成', 'Another fix or optimization is already in progress'),
-        snapshot: latest,
-      }
-    }
-    fixLock = true
-    try {
-      const preRes = await runCli(
-        ['python3', scriptPath, 'tune-settings', '--preview', '--lang', lang, '--json'],
-        8000,
-      )
-      let parsed: { ok?: boolean; changedKeys?: string[]; canRestore?: boolean; message?: string } = {}
-      try {
-        parsed = JSON.parse(preRes.stdout || '{}')
-      } catch {
-        parsed = { ok: false, message: redactError(preRes.stderr || 'invalid JSON from tune-settings --preview') }
-      }
-      if (!parsed.ok || preRes.exitCode !== 0) {
-        return {
-          ok: false,
-          mode,
-          scheduled: false,
-          message: String(parsed.message || redactError(preRes.stderr || tr(lang, '预检失败', 'Preview failed'))),
-          snapshot: latest,
-        }
-      }
-      const changedKeys = Array.isArray(parsed.changedKeys) ? parsed.changedKeys : []
-      if (mode === 'apply' && changedKeys.length === 0) {
-        return {
-          ok: true,
-          mode,
-          scheduled: false,
-          changedKeys: [],
-          message: tr(
-            lang,
-            '5 项客户端性能设置已全部处于推荐值，无需重启 Orca',
-            'All 5 client performance settings are already tuned; no restart needed',
-          ),
-          snapshot: latest,
-        }
-      }
-      if (mode === 'restore' && !parsed.canRestore) {
-        return {
-          ok: false,
-          mode,
-          scheduled: false,
-          message: tr(
-            lang,
-            '未找到可恢复的 settings 备份文件',
-            'No doctor-tune settings backup file found to restore',
-          ),
-          snapshot: latest,
-        }
-      }
-      const flag = mode === 'restore' ? '--restore' : '--apply'
-      spawnDetached('python3', [
-        scriptPath,
-        'tune-settings',
-        flag,
-        '--restart',
-        '--detached-delay',
-        '1.2',
-        '--lang',
-        lang,
-        '--json',
-      ])
-      return {
-        ok: true,
-        mode,
-        scheduled: true,
-        changedKeys,
-        message:
-          mode === 'restore'
-            ? tr(
-                lang,
-                '已启动安全恢复任务：Orca 将在约 1 秒后优雅重启、回滚 settings 备份并自动重新打开（约 3–5 秒）。',
-                'Scheduled settings restore: Orca will quit cleanly in ~1s, restore your settings backup, and relaunch (~3–5s).',
-              )
-            : tr(
-                lang,
-                `已启动自动调优任务（待调整 ${changedKeys.length} 项）：Orca 将在约 1 秒后优雅重启、备份并写入推荐设置后自动重开（约 3–5 秒）。`,
-                `Scheduled auto-tune (${changedKeys.length} group(s)): Orca will quit cleanly in ~1s, backup & apply settings, then relaunch (~3–5s).`,
-              ),
-        snapshot: latest,
-      }
-    } finally {
-      fixLock = false
-    }
-  }
-
-  orca.panels.handle('doctor.tuneSettings', async (input) =>
-    executeTuneSettings(input?.mode === 'restore' ? 'restore' : 'apply'),
-  )
-
-  async function executePruneGroupFrozen(mode: 'preview' | 'apply'): Promise<DoctorPruneGroupFrozenResponse> {
-    const lang = await resolveLang()
-    if (fixLock) {
-      return {
-        ok: false,
-        mode,
-        scheduled: false,
-        message: tr(lang, '已有另一项优化或修复正在进行中，请稍候完成', 'Another fix or optimization is already in progress'),
-        snapshot: latest,
-      }
-    }
-    fixLock = true
-    try {
-      const preRes = await runCli(
-        ['python3', scriptPath, 'prune-group-frozen', '--preview', '--lang', lang, '--json'],
-        8000,
-      )
-      let parsed: {
-        ok?: boolean
-        affectedGroups?: number
-        affectedMessages?: number
-        reclaimMb?: number
-        message?: string
-      } = {}
-      try {
-        parsed = JSON.parse(preRes.stdout || '{}')
-      } catch {
-        parsed = { ok: false, message: redactError(preRes.stderr || 'invalid JSON from prune-group-frozen --preview') }
-      }
-      if (!parsed.ok || preRes.exitCode !== 0) {
-        return {
-          ok: false,
-          mode,
-          scheduled: false,
-          message: String(parsed.message || redactError(preRes.stderr || tr(lang, '预检失败', 'Preview failed'))),
-          snapshot: latest,
-        }
-      }
-      const affectedGroups = typeof parsed.affectedGroups === 'number' ? parsed.affectedGroups : 0
-      const affectedMessages = typeof parsed.affectedMessages === 'number' ? parsed.affectedMessages : 0
-      const reclaimMb = typeof parsed.reclaimMb === 'number' ? parsed.reclaimMb : 0
-      if (mode === 'preview' || affectedMessages <= 0) {
-        return {
-          ok: true,
-          mode,
-          scheduled: false,
-          affectedGroups,
-          affectedMessages,
-          reclaimMb,
-          message:
-            affectedMessages <= 0
-              ? tr(
-                  lang,
-                  '所有群聊消息已无冗余移群工具快照，无需重启 Orca',
-                  'All group messages are already free of frozen snapshots; no Orca restart needed',
-                )
-              : String(parsed.message || ''),
-          snapshot: latest,
-        }
-      }
-      spawnDetached('python3', [
-        scriptPath,
-        'prune-group-frozen',
-        '--apply',
-        '--restart',
-        '--detached-delay',
-        '1.2',
-        '--lang',
-        lang,
-        '--json',
-      ])
-      return {
-        ok: true,
-        mode: 'apply',
-        scheduled: true,
-        affectedGroups,
-        affectedMessages,
-        reclaimMb,
-        message: tr(
-          lang,
-          `已启动群快照瘦身任务（${affectedGroups} 个群 / ${affectedMessages} 条消息，预计释放 ${reclaimMb} MB）：Orca 将在约 1 秒后优雅重启、备份 orchestration.db 并自动重开（约 3–5 秒）。`,
-          `Scheduled group snapshot trim (${affectedGroups} group(s), ${affectedMessages} msg(s), ~${reclaimMb} MB): Orca will quit cleanly in ~1s, backup orchestration.db, strip frozenItems, and relaunch (~3–5s).`,
-        ),
-        snapshot: latest,
-      }
-    } finally {
-      fixLock = false
-    }
-  }
-
-  orca.panels.handle('doctor.pruneGroupFrozen', async (input) =>
-    executePruneGroupFrozen(input?.mode === 'preview' ? 'preview' : 'apply'),
-  )
-
   orca.panels.handle('doctor.consult', async (input): Promise<DoctorConsultResponse> => {
     const symptom = typeof input?.symptom === 'string' ? input.symptom.trim() : ''
     const force = input?.force === true
@@ -1834,11 +1627,6 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
 
   orca.commands.register('optimize', async () => {
     const res = await executeOptimize('optimize_all:safe')
-    return res.message
-  })
-
-  orca.commands.register('tuneSettings', async () => {
-    const res = await executeTuneSettings('apply')
     return res.message
   })
 

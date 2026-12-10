@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.2] - 2026-12-10
+
+### Removed
+- **Strict Read-Only SQLite Compliance (#10)**: Removed all direct writes to Orca's private SQLite databases (`orchestration.db` and `profile-state.db`) as well as the `osascript` quit/relaunch helpers (`prune-group-frozen`, `tune-settings`, `doctor.pruneGroupFrozen`, `doctor.tuneSettings`, and the `tuneSettings` command) to comply with Orca community plugin directory policy.
+
+### Changed
+- **Read-Only `frozenItems` & Settings Audits with Guided Recovery**: `_check_group_frozen_payload_bloat` and the 6-item client performance settings check remain strictly read-only, surfacing the anonymized upstream issue draft, exact Orca Settings menu paths, a one-click checklist copy button, and safe desktop group replacement steps so users can adjust settings or recover Mobile loads inside Orca without out-of-band DB mutations.
+
 ## [1.4.1] - 2026-12-10
 
 ### Added

@@ -34,13 +34,9 @@ const openDimensions = new Set()
 let autoOpenedOnLoad = false
 let optimizingAction = ''
 let optimizerSettingsAutoOpened = false
-let confirmTuneMode = ''
-let tuningSettings = false
 let fixingAll = false
 const openMoreKeys = new Set()
 let laterTierOpen = false
-let confirmPruneFrozen = false
-let pruningFrozen = false
 
 const I18N = {
   zh: {
@@ -219,22 +215,9 @@ const I18N = {
     optOkDefault: '安全优化已完成并复检。',
     optErrDefault: '安全优化未全部完成，请查看详情。',
     optCallErr: (e) => `优化调用异常：${e}`,
-    tuneBtnApply: (n) => `⚡ 一键自动改 ${n} 项设置并重启 Orca`,
-    tuneBtnRestore: '↩ 恢复设置备份',
-    tuneAllDone: '5 项客户端性能设置均已达到流畅推荐值（标签页请按需手动清理）',
-    tuneBusy: '正在校验并重启 Orca…',
-    tuneConfirmApplyMsg: '将先备份 profile-state.db，优雅退出 Orca 并写入推荐设置后自动重开（约 3–5 秒，保留所有标签；在途任务会被中断）：',
-    tuneConfirmRestoreMsg: '将仅回滚 settings 配置至最近备份并优雅重启 Orca（不影响工作区与聊天记录）：',
-    tuneConfirmApplyBtn: '确认重启并应用',
-    tuneConfirmRestoreBtn: '确认恢复并重启',
-    tuneCancelBtn: '取消',
-    tuneCallErr: (e) => `自动调优调用失败：${e}`,
-    pruneFrozenBtn: '⚡ 停机瘦身并重启 Orca',
-    pruneFrozenBusy: '正在重启并瘦身…',
-    pruneFrozenConfirmMsg: '将先备份 orchestration.db，优雅退出 Orca 并剥离已退群会话的工具过程快照（群聊天文字与回复 100% 保留，约 3–5 秒，在途任务会中断）：',
-    pruneFrozenConfirmBtn: '确认重启并瘦身',
-    pruneFrozenCancelBtn: '取消',
-    pruneFrozenCallErr: (e) => `群快照瘦身调用失败：${e}`,
+    settingsManualHint: '请在 Orca 设置（⌘,）中按下方路径手动调整，改后自动变绿',
+    copySettingsBtn: '复制待调设置清单',
+    settingsChecklistCopied: '已复制待调设置与 Orca 菜单路径清单：',
   },
   en: {
     statusLabels: { healthy: 'Healthy', warning: 'Warning', error: 'Critical', neutral: 'Scanning' },
@@ -412,22 +395,9 @@ const I18N = {
     optOkDefault: 'Safe optimization complete and re-verified.',
     optErrDefault: 'Optimization did not finish cleanly.',
     optCallErr: (e) => `Optimize call failed: ${e}`,
-    tuneBtnApply: (n) => `⚡ Auto-Tune ${n} Setting(s) & Restart Orca`,
-    tuneBtnRestore: '↩ Restore Settings Backup',
-    tuneAllDone: 'All 5 client performance settings are optimal (close extra tabs manually if needed)',
-    tuneBusy: 'Scheduling Orca restart…',
-    tuneConfirmApplyMsg: 'Will backup profile-state.db, gracefully quit Orca, write tuned settings, and relaunch (~3–5s; interrupts active tasks, keeps tabs):',
-    tuneConfirmRestoreMsg: 'Will restore only the settings row from the latest backup and gracefully restart Orca (chats & workspaces kept):',
-    tuneConfirmApplyBtn: 'Confirm Restart & Apply',
-    tuneConfirmRestoreBtn: 'Confirm Restore & Restart',
-    tuneCancelBtn: 'Cancel',
-    tuneCallErr: (e) => `Auto-tune failed: ${e}`,
-    pruneFrozenBtn: '⚡ Trim Snapshots & Restart Orca',
-    pruneFrozenBusy: 'Restarting & trimming…',
-    pruneFrozenConfirmMsg: 'Will backup orchestration.db, gracefully quit Orca, strip archived tool snapshots from group history (100% of chat text & replies kept), and relaunch (~3–5s; interrupts active tasks):',
-    pruneFrozenConfirmBtn: 'Confirm Restart & Trim',
-    pruneFrozenCancelBtn: 'Cancel',
-    pruneFrozenCallErr: (e) => `Snapshot trim failed: ${e}`,
+    settingsManualHint: 'Adjust manually in Orca Settings (⌘,) using the paths below; lights turn green automatically',
+    copySettingsBtn: 'Copy settings checklist',
+    settingsChecklistCopied: 'Copied recommended settings & menu paths:',
   },
 }
 
@@ -845,26 +815,6 @@ function countBadge(g) {
   return dict.countBadge(g.errorCount, w)
 }
 
-function offlineGroupActionHtml(g) {
-  const dict = t()
-  const hasPruneFrozen = g.items.some((f) => f.offlineAction === 'prune_group_frozen')
-  if (!hasPruneFrozen) return ''
-  if (confirmPruneFrozen) {
-    return `
-      <div class="finding-reconsult-confirm">
-        <p class="opt-tune-note">${escapeHtml(dict.pruneFrozenConfirmMsg)}</p>
-        <div class="opt-tune-actions">
-          <button type="button" class="btn btn-warn-confirm btn-compact" data-prune-frozen-confirm="1" ${pruningFrozen ? 'disabled' : ''}>${escapeHtml(pruningFrozen ? dict.pruneFrozenBusy : dict.pruneFrozenConfirmBtn)}</button>
-          <button type="button" class="btn btn-ghost btn-compact" data-prune-frozen-cancel="1" ${pruningFrozen ? 'disabled' : ''}>${escapeHtml(dict.pruneFrozenCancelBtn)}</button>
-        </div>
-      </div>`
-  }
-  return `
-    <div class="finding-actions">
-      <button type="button" class="btn btn-primary btn-compact" data-prune-frozen-arm="1" ${pruningFrozen ? 'disabled' : ''}>${escapeHtml(pruningFrozen ? dict.pruneFrozenBusy : dict.pruneFrozenBtn)}</button>
-    </div>`
-}
-
 function renderYouCard(g, snap) {
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
@@ -876,7 +826,6 @@ function renderYouCard(g, snap) {
       </div>
       ${g.lead.hint ? `<p class="tri-hint">${escapeHtml(g.lead.hint)}</p>` : ''}
       ${rowsHtml(g, 4)}
-      ${offlineGroupActionHtml(g)}
       ${detailsHtml(g, snap, dict.howTo, isOpen)}
     </article>`
 }
@@ -894,7 +843,6 @@ function renderLaterTier(tri, snap) {
             <span class="tri-later-title">${escapeHtml(groupTitleOf(g))}</span>
           </div>
           ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
-          ${offlineGroupActionHtml(g)}
           ${detailsHtml(g, snap, dict.more, isOpen)}
         </div>`
     })
@@ -1657,42 +1605,16 @@ function renderOptimizer(snap) {
 
   const toolbarEl = $('optimizerSettingsToolbar')
   if (toolbarEl) {
-    const tunableCnt = Number(opt.tunableSettingsCount ?? checks.filter((c) => c.id !== 'tab_bloat' && c.status === 'warn').length)
-    const canRestore = Boolean(opt.canRestoreSettings)
-    const lastTune = opt.lastTuneSummary || ''
-    if (tunableCnt === 0 && !canRestore && !lastTune) {
+    if (warnCnt === 0) {
       toolbarEl.hidden = true
       toolbarEl.innerHTML = ''
     } else {
       toolbarEl.hidden = false
-      let html = ''
-      if (confirmTuneMode === 'apply' || confirmTuneMode === 'restore') {
-        const isRest = confirmTuneMode === 'restore'
-        const msg = isRest ? dict.tuneConfirmRestoreMsg : dict.tuneConfirmApplyMsg
-        const yesLbl = tuningSettings ? dict.tuneBusy : (isRest ? dict.tuneConfirmRestoreBtn : dict.tuneConfirmApplyBtn)
-        html += `
-          <div class="opt-tune-confirm">
-            <p class="opt-tune-note">${escapeHtml(msg)}</p>
-            <div class="opt-tune-actions">
-              <button type="button" class="btn btn-warn-confirm" data-tune-confirm="${escapeHtml(confirmTuneMode)}" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(yesLbl)}</button>
-              <button type="button" class="btn btn-ghost" data-tune-cancel="1" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(dict.tuneCancelBtn)}</button>
-            </div>
-          </div>
-        `
-      } else {
-        const applyBtn =
-          tunableCnt > 0
-            ? `<button type="button" class="btn btn-primary" data-tune-arm="apply" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(tuningSettings ? dict.tuneBusy : dict.tuneBtnApply(tunableCnt))}</button>`
-            : `<span class="opt-tune-done">${escapeHtml(dict.tuneAllDone)}</span>`
-        const restoreBtn = canRestore
-          ? `<button type="button" class="btn btn-ghost" data-tune-arm="restore" ${tuningSettings ? 'disabled' : ''}>${escapeHtml(dict.tuneBtnRestore)}</button>`
-          : ''
-        html += `<div class="opt-tune-row">${applyBtn}${restoreBtn}</div>`
-      }
-      if (lastTune) {
-        html += `<div class="opt-tune-last">${escapeHtml(lastTune)}</div>`
-      }
-      toolbarEl.innerHTML = html
+      toolbarEl.innerHTML = `
+        <div class="opt-tune-row">
+          <span class="opt-tune-done" style="color:var(--text-2);font-weight:400">${escapeHtml(dict.settingsManualHint)}</span>
+          <button type="button" class="btn btn-secondary btn-compact" data-copy-settings="1">${escapeHtml(dict.copySettingsBtn)}</button>
+        </div>`
     }
   }
 
@@ -1744,7 +1666,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.4.1'
+    const ver = snap.pluginVersion || '1.4.2'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -1877,40 +1799,6 @@ async function doOptimize(action = 'optimize_all:safe') {
       renderOptimizer(snapshot)
       renderFindings(snapshot)
     }
-  }
-}
-
-async function doTuneSettings(mode) {
-  if (!mode || tuningSettings || !api?.plugin) return
-  tuningSettings = true
-  if (snapshot) renderOptimizer(snapshot)
-  try {
-    const res = await api.plugin.request('doctor.tuneSettings', { mode })
-    confirmTuneMode = ''
-    if (res?.snapshot) renderAll(res.snapshot)
-    showBanner(res?.ok ? 'ok' : 'err', res?.message || 'OK')
-  } catch (err) {
-    showBanner('err', t().tuneCallErr(err?.message || String(err)))
-  } finally {
-    tuningSettings = false
-    if (snapshot) renderOptimizer(snapshot)
-  }
-}
-
-async function doPruneGroupFrozen() {
-  if (pruningFrozen || !api?.plugin) return
-  pruningFrozen = true
-  if (snapshot) renderFindings(snapshot)
-  try {
-    const res = await api.plugin.request('doctor.pruneGroupFrozen', { mode: 'apply' })
-    confirmPruneFrozen = false
-    if (res?.snapshot) renderAll(res.snapshot)
-    showBanner(res?.ok ? 'ok' : 'err', res?.message || 'OK')
-  } catch (err) {
-    showBanner('err', t().pruneFrozenCallErr(err?.message || String(err)))
-  } finally {
-    pruningFrozen = false
-    if (snapshot) renderFindings(snapshot)
   }
 }
 
@@ -2077,21 +1965,14 @@ if ($('optimizerSettingsDetails')) {
 }
 if ($('optimizerSettingsToolbar')) {
   $('optimizerSettingsToolbar').addEventListener('click', (e) => {
-    const armBtn = e.target.closest('[data-tune-arm]')
-    if (armBtn && armBtn.dataset.tuneArm) {
-      confirmTuneMode = armBtn.dataset.tuneArm
-      if (snapshot) renderOptimizer(snapshot)
-      return
-    }
-    const cancelBtn = e.target.closest('[data-tune-cancel]')
-    if (cancelBtn) {
-      confirmTuneMode = ''
-      if (snapshot) renderOptimizer(snapshot)
-      return
-    }
-    const confirmBtn = e.target.closest('[data-tune-confirm]')
-    if (confirmBtn && confirmBtn.dataset.tuneConfirm) {
-      void doTuneSettings(confirmBtn.dataset.tuneConfirm)
+    const copyBtn = e.target.closest('[data-copy-settings]')
+    if (copyBtn && snapshot) {
+      const checks = (snapshot.telemetry?.optimizer?.settingChecks || []).filter((c) => c.status === 'warn')
+      if (checks.length) {
+        const lines = checks.map((c, idx) => `${idx + 1}. ${c.title} — ${c.recommended} (${c.path})`)
+        const dict = t()
+        void copyTextWithFeedback(lines.join('\n'), dict.settingsChecklistCopied, dict.copyFallback)
+      }
     }
   })
 }
@@ -2135,23 +2016,6 @@ $('matrixStrip').addEventListener('click', (e) => {
 })
 
 $('findingsBody').addEventListener('click', (e) => {
-  const armPruneBtn = e.target.closest('[data-prune-frozen-arm]')
-  if (armPruneBtn) {
-    confirmPruneFrozen = true
-    if (snapshot) renderFindings(snapshot)
-    return
-  }
-  const cancelPruneBtn = e.target.closest('[data-prune-frozen-cancel]')
-  if (cancelPruneBtn) {
-    confirmPruneFrozen = false
-    if (snapshot) renderFindings(snapshot)
-    return
-  }
-  const confirmPruneBtn = e.target.closest('[data-prune-frozen-confirm]')
-  if (confirmPruneBtn) {
-    void doPruneGroupFrozen()
-    return
-  }
   const fixAllBtn = e.target.closest('[data-fix-all]')
   if (fixAllBtn) {
     void doFixAll()

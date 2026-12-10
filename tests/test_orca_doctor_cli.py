@@ -551,172 +551,6 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(noop_res["appliedCount"], 0)
             self.assertEqual(noop_res["steps"], [])
 
-    def test_tune_settings_offline_apply_updates_hash_revision_and_restores_settings_only(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            prof_dir = root / "profiles" / "local-default"
-            prof_dir.mkdir(parents=True)
-            (root / "logs").mkdir()
-            db_path = prof_dir / "profile-state.db"
-
-            orig_settings = {
-                "windowMaterial": "blur",
-                "windowBackgroundBlur": True,
-                "reduceVisualEffects": False,
-                "aiVaultSearch": {"enabled": True, "historyDays": None},
-                "nativeChatIdleStopMinutes": 30,
-                "experimentalAgentHibernation": False,
-                "agentHibernationIdleMs": 1800000,
-                "showGitIgnoredFiles": True,
-                "prAutoRefresh": "default",
-                "unrelatedPreference": "keep-me",
-            }
-            orig_payload = json.dumps(orig_settings, separators=(",", ":"))
-            orig_hash = hashlib.sha256(orig_payload.encode("utf-8")).hexdigest()
-
-            conn = sqlite3.connect(db_path)
-            conn.execute(
-                "CREATE TABLE profile_state_meta (key TEXT PRIMARY KEY, value TEXT)"
-            )
-            conn.execute(
-                "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT, domain_version INTEGER, revision INTEGER, updated_at INTEGER, content_hash TEXT)"
-            )
-            conn.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '100')")
-            conn.execute(
-                "INSERT INTO profile_state_documents VALUES ('settings', ?, 1, 99, 1000, ?)",
-                (orig_payload, orig_hash),
-            )
-            conn.execute(
-                "INSERT INTO profile_state_documents VALUES ('customDomain', '{\"v\":1}', 1, 98, 1000, 'abc')",
-            )
-            conn.commit()
-            conn.close()
-
-            paths = cli.DoctorPaths(
-                orca_bin="/nonexistent-orca-bin",
-                cleannest_bin="/nonexistent-cleannest-bin",
-                orca_support_dir=root,
-                orca_bots_dir=root / "bots",
-                codex_config_path=root / "missing.toml",
-                cleannest_metrics_db=root / "missing.sqlite3",
-            )
-
-            prev_stop = os.environ.get("ORCA_DOCTOR_ASSUME_ORCA_STOPPED")
-            prev_rel = os.environ.get("ORCA_DOCTOR_SKIP_RELAUNCH")
-            os.environ["ORCA_DOCTOR_ASSUME_ORCA_STOPPED"] = "1"
-            os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = "1"
-            try:
-                pre = cli.run_tune_settings(paths, mode="preview", lang="en")
-                self.assertTrue(pre["ok"])
-                self.assertEqual(
-                    pre["changedKeys"],
-                    ["visual_blur", "ai_vault_unbounded", "idle_timeout_high", "git_ignored_files", "pr_auto_refresh"],
-                )
-                self.assertFalse(pre["canRestore"])
-
-                app_res = cli.run_tune_settings(paths, mode="apply", restart=True, lang="zh")
-                self.assertTrue(app_res["ok"])
-                self.assertTrue(app_res["applied"])
-                self.assertEqual(app_res["revision"], 101)
-
-                conn = sqlite3.connect(db_path)
-                row = conn.execute(
-                    "SELECT payload, revision, content_hash FROM profile_state_documents WHERE domain='settings'"
-                ).fetchone()
-                meta_rev = conn.execute(
-                    "SELECT value FROM profile_state_meta WHERE key='revision'"
-                ).fetchone()[0]
-                # Simulate workspace/chat changes happening after tuning
-                conn.execute(
-                    "UPDATE profile_state_documents SET payload='{\"v\":2}' WHERE domain='customDomain'"
-                )
-                conn.commit()
-                conn.close()
-
-                saved = json.loads(row[0])
-                self.assertEqual(saved["windowMaterial"], "off")
-                self.assertIs(saved["windowBackgroundBlur"], False)
-                self.assertIs(saved["reduceVisualEffects"], True)
-                self.assertEqual(saved["aiVaultSearch"], {"enabled": True, "historyDays": 30})
-                self.assertEqual(saved["nativeChatIdleStopMinutes"], 10)
-                self.assertIs(saved["experimentalAgentHibernation"], True)
-                self.assertEqual(saved["agentHibernationIdleMs"], 600000)
-                self.assertIs(saved["showGitIgnoredFiles"], False)
-                self.assertEqual(saved["prAutoRefresh"], "off")
-                self.assertEqual(saved["unrelatedPreference"], "keep-me")
-                self.assertEqual(row[1], 101)
-                self.assertEqual(meta_rev, "101")
-                self.assertEqual(row[2], hashlib.sha256(row[0].encode("utf-8")).hexdigest())
-
-                # Verify audit reflects tuned status & backup availability
-                post_audit = cli.run_audit(paths, lang="en", include_fleet=False)
-                opt = post_audit["telemetry"]["optimizer"]
-                self.assertEqual(opt["tunableSettingsCount"], 0)
-                self.assertTrue(opt["canRestoreSettings"])
-
-                # Restore ONLY settings row and preserve customDomain updates
-                res_rest = cli.run_tune_settings(paths, mode="restore", restart=True, lang="en")
-                self.assertTrue(res_rest["ok"])
-                self.assertTrue(res_rest["applied"])
-                self.assertEqual(res_rest["revision"], 102)
-
-                conn = sqlite3.connect(db_path)
-                r_set = conn.execute(
-                    "SELECT payload, revision, content_hash FROM profile_state_documents WHERE domain='settings'"
-                ).fetchone()
-                r_custom = conn.execute(
-                    "SELECT payload FROM profile_state_documents WHERE domain='customDomain'"
-                ).fetchone()[0]
-                conn.close()
-                self.assertEqual(json.loads(r_set[0])["windowMaterial"], "blur")
-                self.assertEqual(r_set[1], 102)
-                self.assertEqual(r_set[2], hashlib.sha256(r_set[0].encode("utf-8")).hexdigest())
-                self.assertEqual(r_custom, '{"v":2}')
-            finally:
-                if prev_stop is None:
-                    os.environ.pop("ORCA_DOCTOR_ASSUME_ORCA_STOPPED", None)
-                else:
-                    os.environ["ORCA_DOCTOR_ASSUME_ORCA_STOPPED"] = prev_stop
-                if prev_rel is None:
-                    os.environ.pop("ORCA_DOCTOR_SKIP_RELAUNCH", None)
-                else:
-                    os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = prev_rel
-
-    def test_tune_settings_fail_closed_when_orca_running_without_restart(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            prof_dir = root / "profiles" / "local-default"
-            prof_dir.mkdir(parents=True)
-            db_path = prof_dir / "profile-state.db"
-            conn = sqlite3.connect(db_path)
-            conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
-            conn.execute(
-                "INSERT INTO profile_state_documents VALUES ('settings', ?)",
-                (json.dumps({"windowMaterial": "blur"}),),
-            )
-            conn.commit()
-            conn.close()
-
-            paths = cli.DoctorPaths(
-                orca_bin="/nonexistent",
-                cleannest_bin="/nonexistent",
-                orca_support_dir=root,
-                orca_bots_dir=root / "bots",
-                codex_config_path=root / "missing.toml",
-                cleannest_metrics_db=root / "missing.sqlite3",
-            )
-            with mock.patch.object(cli, "_is_orca_db_busy", return_value=(True, "Orca app process running")):
-                res = cli.run_tune_settings(paths, mode="apply", restart=False, lang="en")
-            self.assertFalse(res["ok"])
-            self.assertIn("running", res["message"].lower())
-            # DB must remain untouched
-            conn = sqlite3.connect(db_path)
-            cur_val = json.loads(
-                conn.execute("SELECT payload FROM profile_state_documents WHERE domain='settings'").fetchone()[0]
-            )
-            conn.close()
-            self.assertEqual(cur_val["windowMaterial"], "blur")
-
     def test_open_sqlite_ro_falls_back_to_immutable_when_wal_shm_missing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "sample.db"
@@ -753,61 +587,6 @@ class TestOrcaDoctorCli(unittest.TestCase):
                 wal_path.write_bytes(b"pending-wal-frames")
                 c_refused = cli._open_sqlite_ro(db_path)
                 self.assertIsNone(c_refused)
-
-    def test_relaunch_orca_prefers_orca_open_and_falls_back_on_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            fake_bin = root / "orca"
-            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_bin.chmod(0o755)
-            paths = cli.DoctorPaths(
-                orca_bin=str(fake_bin),
-                cleannest_bin="/nonexistent",
-                orca_support_dir=root,
-                orca_bots_dir=root / "bots",
-                codex_config_path=root / "missing.toml",
-                cleannest_metrics_db=root / "missing.sqlite3",
-            )
-
-            prev_rel = os.environ.pop("ORCA_DOCTOR_SKIP_RELAUNCH", None)
-            try:
-                calls: list[list[str]] = []
-
-                def fake_ok(cmd: list[str], timeout: int = 10):
-                    calls.append(cmd)
-                    return 0, '{"ok":true}', ""
-
-                with mock.patch.object(cli, "_run_cmd", side_effect=fake_ok):
-                    ok1, method1 = cli._relaunch_orca(paths)
-                self.assertTrue(ok1)
-                self.assertEqual(method1, "orca-open")
-                self.assertEqual(calls[0], [str(fake_bin), "open", "--json"])
-
-                # Fallback to macOS `open -a` when `orca open` fails twice
-                calls.clear()
-
-                def fake_fallback(cmd: list[str], timeout: int = 10):
-                    calls.append(cmd)
-                    if cmd[:2] == [str(fake_bin), "open"]:
-                        return 1, '{"ok":false}', "timeout"
-                    if cmd[:2] == ["open", "-a"]:
-                        return 0, "", ""
-                    if cmd[:2] == ["pgrep", "-x"]:
-                        return 0, "99123\n", ""
-                    return 1, "", ""
-
-                with (
-                    mock.patch.object(cli.sys, "platform", "darwin"),
-                    mock.patch.object(cli.time, "sleep", return_value=None),
-                    mock.patch.object(cli, "_run_cmd", side_effect=fake_fallback),
-                ):
-                    ok2, method2 = cli._relaunch_orca(paths)
-                self.assertTrue(ok2)
-                self.assertEqual(method2, "open-app")
-                self.assertTrue(any(c[:2] == ["open", "-a"] for c in calls))
-            finally:
-                if prev_rel is not None:
-                    os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = prev_rel
 
     def _setup_group_swallowed_fixture(
         self,
@@ -1756,7 +1535,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(f["severity"], "error")
             self.assertFalse(f["fixable"])
             self.assertIsNone(f["fixAction"])
-            self.assertEqual(f["offlineAction"], "prune_group_frozen")
+            self.assertNotIn("offlineAction", f)
             self.assertEqual(f["groupKey"], "group-frozen-bloat")
             self.assertIn("BridgeReplyUndeliverableError", f["evidence"])
             draft = f["issueDraft"]
@@ -1797,88 +1576,28 @@ class TestOrcaDoctorCli(unittest.TestCase):
             findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="en")
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0]["severity"], "warning")
-            self.assertEqual(findings[0]["offlineAction"], "prune_group_frozen")
+            self.assertFalse(findings[0]["fixable"])
+            self.assertNotIn("offlineAction", findings[0])
 
-    def test_prune_group_frozen_preview_fail_closed_and_offline_apply_idempotent(self) -> None:
-        heavy_blob = "Z" * (400 * 1024)
-        records = [
-            (
-                "m-1",
-                {
-                    "id": "m-1",
-                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
-                    "text": "Keep user prompt",
-                    "images": ["img-ref-1"],
-                    "turns": [
-                        {
-                            "sessionId": "bot-group-member-old001",
-                            "reply": "Keep bot reply",
-                            "frozenItems": [{"itemId": "x1", "body": heavy_blob}],
-                        }
-                    ],
-                },
-            ),
-            (
-                "m-2",
-                {
-                    "id": "m-2",
-                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
-                    "text": "Normal msg",
-                    "turns": [{"sessionId": "bot-group-member-cur002", "reply": "Normal reply"}],
-                },
-            ),
-        ]
-        with tempfile.TemporaryDirectory() as td:
-            paths = self._setup_frozen_group_fixture(Path(td), group_name="TrimGroup", msg_records=records)
-            orch_db = paths.orca_support_dir / "orchestration.db"
-
-            # 1. Fail-closed while Orca/DB appears busy and restart=False
-            with mock.patch.object(cli, "_is_orca_db_busy", return_value=(True, "Orca running")):
-                pre = cli.run_prune_group_frozen(paths, mode="preview", lang="zh")
-                self.assertTrue(pre["ok"])
-                self.assertEqual(pre["affectedGroups"], 1)
-                self.assertEqual(pre["affectedMessages"], 1)
-                blocked = cli.run_prune_group_frozen(paths, mode="apply", restart=False, lang="zh")
-                self.assertFalse(blocked["ok"])
-                self.assertIn("Fail-Closed", blocked["message"])
-
-            # 2. Offline apply (assume stopped + skip relaunch)
-            old_env = {
-                "ORCA_DOCTOR_ASSUME_ORCA_STOPPED": os.environ.get("ORCA_DOCTOR_ASSUME_ORCA_STOPPED"),
-                "ORCA_DOCTOR_SKIP_RELAUNCH": os.environ.get("ORCA_DOCTOR_SKIP_RELAUNCH"),
-            }
-            os.environ["ORCA_DOCTOR_ASSUME_ORCA_STOPPED"] = "1"
-            os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = "1"
-            try:
-                res1 = cli.run_prune_group_frozen(paths, mode="apply", restart=True, lang="zh")
-                self.assertTrue(res1["ok"])
-                self.assertTrue(res1["applied"])
-                self.assertEqual(res1["affectedGroups"], 1)
-                self.assertEqual(res1["affectedMessages"], 1)
-                self.assertTrue(Path(res1["backupPath"]).is_file())
-
-                conn = sqlite3.connect(str(orch_db))
-                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-                kept_rows = conn.execute("SELECT id, record FROM bot_group_messages ORDER BY sequence ASC").fetchall()
-                conn.close()
-                self.assertEqual(len(kept_rows), 2)
-                r1 = json.loads(kept_rows[0][1])
-                self.assertEqual(r1["text"], "Keep user prompt")
-                self.assertEqual(r1["images"], ["img-ref-1"])
-                self.assertEqual(r1["turns"][0]["reply"], "Keep bot reply")
-                self.assertNotIn("frozenItems", r1["turns"][0])
-
-                # 3. Second run must be idempotent no-op
-                res2 = cli.run_prune_group_frozen(paths, mode="apply", restart=True, lang="zh")
-                self.assertTrue(res2["ok"])
-                self.assertFalse(res2["applied"])
-                self.assertEqual(res2["affectedMessages"], 0)
-            finally:
-                for k, v in old_env.items():
-                    if v is None:
-                        os.environ.pop(k, None)
-                    else:
-                        os.environ[k] = v
+    def test_cli_strictly_readonly_for_orca_sqlite(self) -> None:
+        src_path = Path(cli.__file__)
+        src = src_path.read_text(encoding="utf-8")
+        # Every sqlite3.connect call inside the CLI runtime must be a read-only ?mode=ro URI
+        connect_lines = [line.strip() for line in src.splitlines() if "sqlite3.connect(" in line]
+        self.assertGreaterEqual(len(connect_lines), 1)
+        for line in connect_lines:
+            self.assertIn("mode=ro", line, f"Non-readonly sqlite3.connect detected: {line}")
+        for forbidden in (
+            "UPDATE bot_group_messages",
+            "UPDATE profile_state_documents",
+            "PRAGMA wal_checkpoint",
+            'tell application "Orca" to quit',
+            "tune-settings",
+            "prune-group-frozen",
+            "_write_profile_settings_offline",
+            "_prune_group_frozen_offline",
+        ):
+            self.assertNotIn(forbidden, src)
 
 
 if __name__ == "__main__":

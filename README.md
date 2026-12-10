@@ -1,10 +1,10 @@
 # Doctor for Orca
 
-**Zero-token 7-dimension clinical diagnostics, 1-click performance optimizer & offline client auto-tuning, paired fleet & active workspace vitals, allowlisted self-healing, and live telemetry for [Orca](https://orca.dev).**  
-**Orca 零 Token 常驻 7 维生态体检、流畅度一键优化与客户端设置自动调优、免 SSH 配对机器与重度工作区监控、白名单原子自愈及双语遥测面板。**
+**Zero-token 7-dimension clinical diagnostics, 1-click safe online optimizer & read-only client settings audit, paired fleet & active workspace vitals, allowlisted self-healing, and live telemetry for [Orca](https://orca.dev).**  
+**Orca 零 Token 常驻 7 维生态体检、流畅度一键在线优化与只读设置核查、免 SSH 配对机器与重度工作区监控、白名单原子自愈及双语遥测面板。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.1-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.2-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -25,28 +25,27 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.4.1 (2026-12-10)
+### What's New in v1.4.2 (2026-12-10)
 
-#### Added
-- **Detect Group `frozenItems` Overflow Blocking Orca Mobile**: `home_chat_bloat` now audits `orchestration.db` (`bot_group_messages.record.turns[].frozenItems`), flagging groups whose initial 40-message room payload exceeds Mobile WebView bridge delivery limits (`BridgeReplyUndeliverableError: reply-too-large`) and providing an anonymized upstream Orca issue draft.
-- **One-Click Safe Offline Snapshot Trim (`doctor.pruneGroupFrozen` / `prune-group-frozen`)**: Adds an explicit confirmation action on the card (`⚡ Trim Snapshots & Restart Orca`) that creates a full `sqlite3.backup()` copy, gracefully quits Orca, verifies zero open handles, strips redundant archived `turns[].frozenItems` tool blobs while keeping 100% of chat text and replies intact, checks `PRAGMA integrity_check` & `foreign_key_check`, and relaunches Orca.
+#### Removed
+- **Strict Read-Only SQLite Compliance (#10)**: Removed all direct writes to Orca's private SQLite databases (`orchestration.db` and `profile-state.db`) as well as the `osascript` quit/relaunch helpers (`prune-group-frozen`, `tune-settings`, `doctor.pruneGroupFrozen`, `doctor.tuneSettings`, and the `tuneSettings` command) to comply with Orca community plugin directory policy.
+
+#### Changed
+- **Read-Only `frozenItems` & Settings Audits with Guided Recovery**: `_check_group_frozen_payload_bloat` and the 6-item client performance settings check remain strictly read-only, surfacing the anonymized upstream issue draft, exact Orca Settings menu paths, a one-click checklist copy button, and safe desktop group replacement steps so users can adjust settings or recover Mobile loads inside Orca without out-of-band DB mutations.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
 
 #### Earlier in v1.2.0 – v1.2.1
 
-- **Reliable Relaunch & WAL Read Resilience (`v1.2.1`)**:
-  - `tune-settings --restart` prioritizes official `orca open --json` (with retry and `/Applications/Orca.app` + `pgrep` fallback on macOS) and truthfully reports relaunch status.
-  - `_open_sqlite_ro()` safely falls back to `mode=ro&immutable=1` when inspecting cleanly closed WAL databases without `-shm`/`-wal` during Orca restart windows, and `_check_home_chat_bloat()` degrades gracefully on transient SQLite errors.
-- **1-Click Safe Performance Optimizer (`v1.2.0`)**:
+- **WAL Read Resilience (`v1.2.1`)**:
+  - `_open_sqlite_ro()` safely falls back to `mode=ro&immutable=1` when inspecting cleanly closed WAL databases without `-shm`/`-wal`, and `_check_home_chat_bloat()` degrades gracefully on transient SQLite errors.
+- **1-Click Safe Performance Optimizer & Read-Only Settings Audit (`v1.2.0`)**:
   - Computes a deterministic **Smoothness Score (0–100)** alongside compact pressure chips (`unifiedTabs` count & busiest workspace, `agent-session-domain.db` + `-wal`, `ai-vault/session-search.sqlite`, `Main` / `Renderer` RAM).
   - Executes 5 zero-disruption online cleanups via **`Doctor: 1-Click Safe Optimize`** (`doctor.optimize`) or CLI `optimize`.
-- **Safe Offline Auto-Tune for 5 Client Settings & Precision Rollback (`v1.2.0`)**:
-  - Audits 6 high-impact Orca client settings and provides an inline-confirmed **`Auto-Tune & Restart Orca`** action (`Doctor: Apply 5 Performance Settings & Restart Orca`) that creates a consistent SQLite backup, quits Orca gracefully (fail-closed if handles remain open), updates only the `settings` row with valid SHA-256 `content_hash` & incremented `revision`, verifies `PRAGMA integrity_check`, and relaunches Orca.
-  - Includes **`Restore Settings Backup`** (`--restore`), which restores strictly the `settings` document without rewinding workspaces, tabs, or chat histories created afterward.
+  - Audits 6 high-impact Orca client settings strictly **read-only** from `profile-state.db`, surfacing recommended values, exact Orca `Settings` UI paths, and a one-click checklist copy button (no out-of-band DB writes or Orca restarts).
 
-### Performance Optimizer & Client Auto-Tune
+### Performance Optimizer & Read-Only Settings Audit
 
 | Mode | Target | Behavior & Safety Guarantee | Reversible? |
 | :--- | :--- | :--- | :--- |
@@ -55,8 +54,7 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 | **Online (`optimize`)** | Reclaimable workers (`release_settled_workers:auto`) | Releases settled coordinator terminals reported under `--terminal-state reclaimable` via `orca orchestration worker-release` | — |
 | **Online (`optimize`)** | Workspace cleanup (`run_workspace_cleanup:auto`) | Runs `orca workspace cleanup run` only when `preview` finds explicit `remove` candidates | Cleanup rule |
 | **Online (`optimize`)** | Orphan helpers (`sweep_orphan_mcps:auto`) | Double-checks `ppid == 1` via `ps` (never touches `Orca`, `orcad`, `Antigravity`, `T3`, `CleanNest`, window services) before `SIGTERM` | — |
-| **Offline (`tune-settings`)** | 5 Client UI/Index/Poll settings | Sets `windowMaterial: "off"`, `windowBackgroundBlur: false`, `reduceVisualEffects: true`, `aiVaultSearch.historyDays: 30`, `nativeChatIdleStopMinutes: 10`, `experimentalAgentHibernation: true`, `agentHibernationIdleMs: 600000`, `showGitIgnoredFiles: false`, `prAutoRefresh: "off"` | Yes (`--restore`, `settings` row only) |
-| **Advisory only** | Open `unifiedTabs` count | Audited in real time (warns when ≥ 20 open tabs); Doctor **never** force-closes your workspace tabs | Manual |
+| **Read-Only Audit** | 5 Client UI/Index/Poll settings + open `unifiedTabs` | Reads `profile-state.db` (`?mode=ro`) to highlight heavy blur, unbounded AI Vault history, high idle timeouts, git-ignored scanning, auto PR polling, and ≥ 20 tabs with exact `Settings` menu paths & checklist copy | Manual in Orca UI |
 
 ### 7 Diagnostic Dimensions & Allowlisted Self-Healing
 
@@ -92,8 +90,7 @@ brew install --cask n9896027/tap/cleannest
 
 ### Read-Only & Security Model
 
-- Routine auditing and telemetry use strict read-only SQLite access (`?mode=ro`, safely falling back to `immutable=1` only when cleanly closed without non-empty `-wal` files); online fixes run strictly through official `orca` CLI commands or reversible Trash moves.
-- Offline settings tuning (`tune-settings --apply --restart`) refuses writes while `Orca` is running or holds `lsof` DB handles, takes a consistent `sqlite3.backup()`, updates only the `settings` document with exact SHA-256 `content_hash` + `revision`, runs `wal_checkpoint(TRUNCATE)` & `PRAGMA integrity_check`, and relaunches Orca.
+- All SQLite inspections use strict read-only access (`?mode=ro`, safely falling back to `immutable=1` only when cleanly closed without non-empty `-wal` files) and **never write to any Orca private SQLite database** (`orchestration.db`, `profile-state.db`, `agent-session-domain.db`) or quit/relaunch Orca; online fixes run strictly through official `orca` CLI commands or reversible Trash moves.
 - Explicitly guards against accessing `.env*`, `.secrets`, `vault`/`secret` folders, private keys, and `MEMORY.md`, never exports chat thread titles in workspace metrics, and redacts tokens/API keys from tool output previews.
 - See [SECURITY.md](SECURITY.md) for full details.
 
@@ -119,11 +116,6 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py audit --lang en --json
 
 # 1-click non-disruptive online cleanup (logs/backups to Trash, stale clean repos, reclaimable workers, cleanup, orphans)
 python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --lang en --json
-
-# Preview / Apply / Restore the 5 offline client performance settings (graceful Orca restart + backup)
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --preview --lang en --json
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --apply --restart --lang en --json
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --restore --restart --lang en --json
 ```
 
 ---
@@ -136,6 +128,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --restore --
 
 ### 最近更新
 
+- **`v1.4.2` 严格只读合规版 & `frozenItems` 手机超限预检**：全面移除对 Orca 私有 SQLite（`orchestration.db` / `profile-state.db`）的离线直写与退出重拉辅助函数（`#10`）；保留只读的移群归档快照 `frozenItems` 手机超限检测（提供匿名上游 Issue 草稿与桌面端新建群组恢复指引）和 6 项客户端流畅度设置核查（附精确设置菜单路径与一键复制清单）。
 - **`v1.4.0` 先分拣、少决策**：异常队列顶部只给一句结论（如「需要你处理 1 件 · Doctor 能代劳 1 件 · 1 件可以稍后」），下面分三层：**Doctor 能代劳**（一个「全部处理」按钮）、**需要你动手**（默认展开，每个问题一行加一句怎么做）、**可以稍后**（默认收起）。所有群会话过大合成一张卡，步骤、证据和会诊都收在「怎么做 / 详情」里。
 - **`v1.3.0` 从「看病」到「治病」**：
   - **失败的自动化一键重跑**：最新一次运行失败时直接给「重新运行」按钮（官方 `orca automations run`），已有运行在进行中时拒绝重复触发。
@@ -144,10 +137,10 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --restore --
 
 ### 核心能力
 
-1. **零 Token 7 维自检**：不调用大模型，常规巡检全程 `?mode=ro` 只读探测（停机切换窗口遇到无非空 `-wal` 的库时安全回退 `immutable=1`），面板打开 `15s` 实时刷新 / 后台自动降档 `60s` 省流，状态栏实时绿/黄/红灯与 5 分钟平均温度提示。
-2. **流畅度体检与一键优化（`v1.2.0 – v1.2.1` 新增）**：
+1. **零 Token 7 维自检**：不调用大模型，常规巡检全程 `?mode=ro` 只读探测（绝不直写 Orca 私有数据库或退出重启 Orca；停机切换窗口遇到无非空 `-wal` 的库时安全回退 `immutable=1`），面板打开 `15s` 实时刷新 / 后台自动降档 `60s` 省流，状态栏实时绿/黄/红灯与 5 分钟平均温度提示。
+2. **流畅度体检与一键在线优化（`v1.4.2` 纯只读合规版）**：
    - **在线零中断 5 项安全优化（`Doctor: 1-Click Safe Optimize`）**：计算 0–100 流畅度评分并追踪标签页、`agent-session-domain.db`、AI Vault 与进程内存压力；一键安全将轮转日志与超出最新 2 份的旧库备份移入废纸篓、侧栏隐藏 ≥14 天无未提交改动的闲置 Git 仓库（可用 `orca repo unhide` 恢复）、释放官方 `reclaimable` 滞留 Worker 终端、按规则预览清理过期 worktree、二次 `ps` `ppid=1` 校验清退孤儿进程。
-   - **5 项客户端设置自动调优与精准回滚（`Doctor: Apply 5 Performance Settings & Restart Orca`）**：实时监测窗口毛玻璃、AI Vault 无限历史索引、聊天停止与 Agent 休眠阈值、显示 Git 忽略文件、PR 自动刷新与标签页数；点击按钮并二次确认后，先用 `sqlite3.backup()` 备份再优雅退出 Orca（`lsof` 严格判空防写坏），写入推荐配置、递增 `revision` 并重算 SHA-256 `content_hash`、通过完整度校验后优先通过 `orca open` 自动重开 Orca（`v1.2.1` 增强拉起可靠性）；随时支持 **「↩ 恢复设置备份」**，仅回滚 `settings` 单行而不影响之后新建的任何工作区或聊天。
+   - **6 项客户端流畅度设置只读核查**：只读核查窗口毛玻璃、AI Vault 无限历史索引、聊天停止与 Agent 休眠阈值、显示 Git 忽略文件、PR 自动刷新与标签页数；列出对应 Orca 设置菜单精确路径并支持一键复制待调清单，改完后自动变绿。
 3. **免 SSH 编队与工作区监控**：
    - 自动汇总本机 **Orca 三进程（Main / 渲染 / Helpers）**内存拆解与 Top 5 重度活跃工作区负载；
    - 通过 Orca 原生配对通道探测远程服务器（自动剔除本机自回环与重复 `runtimeId`），离线节点保留断连前最后一次 CPU/RAM 读数；
@@ -163,11 +156,6 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py audit --lang zh --json
 
 # 零中断一键安全清理（日志/备份进废纸篓、隐藏闲置仓、释放 reclaimable worker）
 python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --lang zh --json
-
-# 预览 / 一键自动调优 5 项客户端设置并平滑重启 / 仅回滚 settings 备份
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --preview --lang zh --json
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --apply --restart --lang zh --json
-python3 skills/orca-doctor/scripts/orca_doctor_cli.py tune-settings --restore --restart --lang zh --json
 ```
 
 ### 测试验证与发版一键二连
