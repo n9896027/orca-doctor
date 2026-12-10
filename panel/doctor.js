@@ -19,12 +19,17 @@ let currentLang = initialRawLocale.startsWith('zh') ? 'zh' : 'en'
 let snapshot = null
 let scanning = false
 let switchingLang = false
-let consulting = false
+let consultingForm = false
 let proposingBot = false
 let testingAlert = false
 let showAllBots = false
 const fixingActions = new Set()
 const failedFixMessages = new Map()
+const consultingFindings = new Set()
+const failedConsultMessages = new Map()
+const localConsultedFindings = new Map()
+let confirmReconsultFindingId = ''
+let openingConsultChatId = ''
 const openDimensions = new Set()
 let autoOpenedOnLoad = false
 let optimizingAction = ''
@@ -58,7 +63,19 @@ const I18N = {
     retryFix: '重试修复',
     fixDefault: '一键修复',
     consultFinding: '派单深度会诊',
+    consultFindingBusy: '派单中…',
+    retryConsult: '重试派单',
+    consultDispatched: (bot, hhmm) => `✓ 已派单 · ${bot} (${hhmm})`,
+    consultDispatchedNoTime: (bot) => `✓ 已派单 · ${bot}`,
+    openConsultChatBtn: '打开会诊 ↗',
+    openingConsultChatBtn: '打开中…',
+    reconsultBtn: '重新派单',
+    reconsultConfirmMsg: (bot) => `此前已向 ${bot} 派单，确认再次新建一条深度会诊会话？`,
+    reconsultConfirmBtn: '确认新建会诊',
+    reconsultCancelBtn: '取消',
     lastFixFailed: (m) => `上次修复失败：${m}`,
+    lastConsultFailed: (m) => `上次派单失败：${m}`,
+    openConsultErr: (e) => `打开会诊会话失败：${e}`,
     meterCur: (v) => `当前 ${v} KB`,
     meterLimit: (v, pct) => `阈值 ${v} KB (${pct}%)`,
     sessionChip: (s) => `会话 #${s}`,
@@ -202,7 +219,19 @@ const I18N = {
     retryFix: 'Retry Fix',
     fixDefault: 'Auto-Fix',
     consultFinding: 'Diagnose via Bot',
+    consultFindingBusy: 'Dispatching…',
+    retryConsult: 'Retry Dispatch',
+    consultDispatched: (bot, hhmm) => `✓ Dispatched · ${bot} (${hhmm})`,
+    consultDispatchedNoTime: (bot) => `✓ Dispatched · ${bot}`,
+    openConsultChatBtn: 'Open chat ↗',
+    openingConsultChatBtn: 'Opening…',
+    reconsultBtn: 'Re-dispatch',
+    reconsultConfirmMsg: (bot) => `Already dispatched to ${bot}. Start another diagnostic thread?`,
+    reconsultConfirmBtn: 'Confirm New Thread',
+    reconsultCancelBtn: 'Cancel',
     lastFixFailed: (m) => `Last fix failed: ${m}`,
+    lastConsultFailed: (m) => `Last dispatch failed: ${m}`,
+    openConsultErr: (e) => `Failed to open diagnostic chat: ${e}`,
     meterCur: (v) => `Current ${v} KB`,
     meterLimit: (v, pct) => `Limit ${v} KB (${pct}%)`,
     sessionChip: (s) => `Session #${s}`,
@@ -380,7 +409,7 @@ function applyStaticLabels() {
   $('autoRulerTitle').textContent = dict.autoTitle
   $('consultTitle').textContent = dict.consultTitle
   $('symptomInput').placeholder = dict.symptomPlaceholder
-  $('consultBtn').textContent = consulting ? dict.consultBusy : dict.consultBtn
+  $('consultBtn').textContent = consultingForm ? dict.consultBusy : dict.consultBtn
   if ($('testAlertBtn')) $('testAlertBtn').textContent = testingAlert ? dict.testAlertBusy : dict.testAlertBtn
   $('copyCliBtn').textContent = dict.copyCliBtn
   $('dimsTitle').textContent = dict.dimsTitle
@@ -484,6 +513,20 @@ function parseEvidenceForDisplay(finding, botChats) {
   return { chips, prose, meter }
 }
 
+function formatClockHHMM(tsMs) {
+  if (typeof tsMs !== 'number' || !Number.isFinite(tsMs) || tsMs <= 0) return ''
+  const d = new Date(tsMs)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+function getConsultedRecord(snap, findingId) {
+  if (!findingId) return null
+  const fromSnap = snap?.consultedFindings?.[findingId]
+  if (fromSnap && typeof fromSnap === 'object') return fromSnap
+  return localConsultedFindings.get(findingId) || null
+}
+
 function renderFindings(snap) {
   const dict = t()
   const { errorCount, warningCount, fixableCount } = snap.summary
@@ -518,6 +561,11 @@ function renderFindings(snap) {
           ? dict.retryFix
           : f.fixLabel || dict.fixDefault
 
+      const isConsultingThis = consultingFindings.has(f.id)
+      const consultFailMsg = failedConsultMessages.get(f.id) || ''
+      const consulted = getConsultedRecord(snap, f.id)
+      const isConfirmingReconsult = confirmReconsultFindingId === f.id
+
       const parsed = parseEvidenceForDisplay(f, botChats)
       const chipsHtml = parsed.chips.length
         ? `<div class="finding-chips">${parsed.chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')}</div>`
@@ -540,14 +588,48 @@ function renderFindings(snap) {
         `
         : ''
 
-      const actionBtn =
-        f.fixable && actionKey
-          ? `<button type="button" class="btn btn-primary" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(fixBtnLabel)}</button>`
-          : `<button type="button" class="btn btn-secondary" data-consult-finding="${escapeHtml(f.id)}" ${consulting ? 'disabled' : ''}>${escapeHtml(dict.consultFinding)}</button>`
+      let actionHtml = ''
+      let reconsultConfirmHtml = ''
+      if (f.fixable && actionKey) {
+        actionHtml = `<button type="button" class="btn btn-primary" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(fixBtnLabel)}</button>`
+      } else if (isConsultingThis) {
+        actionHtml = `<button type="button" class="btn btn-secondary" data-consult-finding="${escapeHtml(f.id)}" disabled>${escapeHtml(dict.consultFindingBusy)}</button>`
+      } else if (consulted) {
+        const hhmm = formatClockHHMM(consulted.dispatchedAt)
+        const botName = consulted.targetBot || 'bot'
+        const badgeText = hhmm ? dict.consultDispatched(botName, hhmm) : dict.consultDispatchedNoTime(botName)
+        const isOpeningThis = Boolean(consulted.chatId) && openingConsultChatId === consulted.chatId
+        const openBtnHtml = consulted.chatId
+          ? `<button type="button" class="btn btn-secondary btn-compact" data-open-consult-bot="${escapeHtml(botName)}" data-open-consult-chat="${escapeHtml(consulted.chatId)}" ${isOpeningThis ? 'disabled' : ''}>${escapeHtml(isOpeningThis ? dict.openingConsultChatBtn : dict.openConsultChatBtn)}</button>`
+          : ''
+        const reconsultArmHtml = isConfirmingReconsult
+          ? ''
+          : `<button type="button" class="btn btn-ghost btn-compact" data-reconsult-arm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultBtn)}</button>`
+        actionHtml = `
+          <span class="consult-dispatched-badge" title="${escapeHtml(consulted.subject || badgeText)}">${escapeHtml(badgeText)}</span>
+          <div class="consult-secondary-actions">${openBtnHtml}${reconsultArmHtml}</div>
+        `
+        if (isConfirmingReconsult) {
+          reconsultConfirmHtml = `
+            <div class="finding-reconsult-confirm">
+              <p class="opt-tune-note">${escapeHtml(dict.reconsultConfirmMsg(botName))}</p>
+              <div class="opt-tune-actions">
+                <button type="button" class="btn btn-warn-confirm btn-compact" data-reconsult-confirm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultConfirmBtn)}</button>
+                <button type="button" class="btn btn-ghost btn-compact" data-reconsult-cancel="1">${escapeHtml(dict.reconsultCancelBtn)}</button>
+              </div>
+            </div>
+          `
+        }
+      } else {
+        const consultLabel = consultFailMsg ? dict.retryConsult : dict.consultFinding
+        actionHtml = `<button type="button" class="btn btn-secondary" data-consult-finding="${escapeHtml(f.id)}">${escapeHtml(consultLabel)}</button>`
+      }
 
       const failHint = failMsg
         ? `<span class="finding-fail-hint">${escapeHtml(dict.lastFixFailed(failMsg))}</span>`
-        : ''
+        : consultFailMsg
+          ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consultFailMsg))}</span>`
+          : ''
 
       return `
         <article class="finding-card ${isErr ? 'is-error' : ''}">
@@ -559,7 +641,8 @@ function renderFindings(snap) {
           ${proseHtml}
           ${meterHtml}
           ${failHint}
-          <div class="finding-actions">${actionBtn}</div>
+          <div class="finding-actions">${actionHtml}</div>
+          ${reconsultConfirmHtml}
         </article>
       `
     })
@@ -1308,6 +1391,18 @@ function renderOptimizer(snap) {
 
 function renderAll(snap) {
   snapshot = snap
+  if (snap && typeof snap.consultedFindings === 'object' && snap.consultedFindings !== null) {
+    for (const [fid, rec] of localConsultedFindings.entries()) {
+      if (snap.consultedFindings[fid]) {
+        localConsultedFindings.set(fid, snap.consultedFindings[fid])
+      } else if (typeof snap.generatedAt === 'number' && rec.dispatchedAt <= snap.generatedAt) {
+        localConsultedFindings.delete(fid)
+      }
+    }
+  }
+  if (confirmReconsultFindingId && !snap?.findings?.some((f) => f.id === confirmReconsultFindingId)) {
+    confirmReconsultFindingId = ''
+  }
   if (snap.language === 'zh' || snap.language === 'en') {
     currentLang = snap.language
   }
@@ -1462,21 +1557,72 @@ async function doTuneSettings(mode) {
   }
 }
 
-async function doConsult(symptom, findingId) {
-  if (consulting || !api?.plugin) return
+async function doConsult(symptom, findingId, options = {}) {
+  if (!api?.plugin) return
   const dict = t()
   const clean = String(symptom || '').trim()
+  const fid = typeof findingId === 'string' && findingId.trim() ? findingId.trim() : ''
+  const force = options.force === true
+
   if (!clean) {
     showBanner('err', dict.consultNeedSymptom)
     return
   }
-  consulting = true
+
+  if (fid) {
+    if (consultingFindings.has(fid)) return
+    consultingFindings.add(fid)
+    failedConsultMessages.delete(fid)
+    if (confirmReconsultFindingId === fid) confirmReconsultFindingId = ''
+    if (snapshot) renderFindings(snapshot)
+    try {
+      const res = await api.plugin.request('doctor.consult', { symptom: clean, findingId: fid, force })
+      if (res?.ok) {
+        const recFromSnap = res.snapshot?.consultedFindings?.[fid]
+        const nextRec = recFromSnap || {
+          key: `finding:${fid}`,
+          findingId: fid,
+          targetBot: res.targetBot || '',
+          dispatchedAt: res.dispatchedAt || Date.now(),
+          chatId: res.chatId ?? null,
+          subject: clean.slice(0, 60),
+        }
+        localConsultedFindings.set(fid, nextRec)
+        if (res.snapshot) {
+          renderAll(res.snapshot)
+        } else if (snapshot) {
+          snapshot = {
+            ...snapshot,
+            consultedFindings: { ...(snapshot.consultedFindings || {}), [fid]: nextRec },
+          }
+          renderFindings(snapshot)
+        }
+        showBanner('ok', res.message)
+      } else {
+        const msg = res?.message || t().consultErrDefault
+        if (!res?.alreadyDispatched) {
+          failedConsultMessages.set(fid, msg)
+        }
+        showBanner('err', msg)
+      }
+    } catch (err) {
+      const msg = err?.message || String(err)
+      failedConsultMessages.set(fid, msg)
+      showBanner('err', t().consultCallErr(msg))
+    } finally {
+      consultingFindings.delete(fid)
+      if (snapshot) renderFindings(snapshot)
+    }
+    return
+  }
+
+  if (consultingForm) return
+  consultingForm = true
   const btn = $('consultBtn')
   btn.disabled = true
   btn.textContent = dict.consultBusy
-  if (snapshot) renderFindings(snapshot)
   try {
-    const res = await api.plugin.request('doctor.consult', { symptom: clean, findingId })
+    const res = await api.plugin.request('doctor.consult', { symptom: clean, force })
     if (res?.ok) {
       $('symptomInput').value = ''
       showBanner('ok', res.message)
@@ -1486,9 +1632,23 @@ async function doConsult(symptom, findingId) {
   } catch (err) {
     showBanner('err', t().consultCallErr(err?.message || err))
   } finally {
-    consulting = false
+    consultingForm = false
     btn.disabled = false
     btn.textContent = t().consultBtn
+  }
+}
+
+async function doOpenConsultChat(targetBot, chatId) {
+  if (!targetBot || !chatId || openingConsultChatId || !api?.plugin) return
+  openingConsultChatId = chatId
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.openConsultChat', { targetBot, chatId })
+    showBanner(res?.ok ? 'ok' : 'err', res?.message || 'OK')
+  } catch (err) {
+    showBanner('err', t().openConsultErr(err?.message || String(err)))
+  } finally {
+    openingConsultChatId = ''
     if (snapshot) renderFindings(snapshot)
   }
 }
@@ -1621,6 +1781,35 @@ $('findingsBody').addEventListener('click', (e) => {
   const fixBtn = e.target.closest('[data-fix]')
   if (fixBtn) {
     void doFix(fixBtn.dataset.fix)
+    return
+  }
+  const openBtn = e.target.closest('[data-open-consult-chat]')
+  if (openBtn) {
+    void doOpenConsultChat(openBtn.dataset.openConsultBot, openBtn.dataset.openConsultChat)
+    return
+  }
+  const armReconsultBtn = e.target.closest('[data-reconsult-arm]')
+  if (armReconsultBtn && armReconsultBtn.dataset.reconsultArm) {
+    confirmReconsultFindingId = armReconsultBtn.dataset.reconsultArm
+    if (snapshot) renderFindings(snapshot)
+    return
+  }
+  const cancelReconsultBtn = e.target.closest('[data-reconsult-cancel]')
+  if (cancelReconsultBtn) {
+    confirmReconsultFindingId = ''
+    if (snapshot) renderFindings(snapshot)
+    return
+  }
+  const confirmReconsultBtn = e.target.closest('[data-reconsult-confirm]')
+  if (confirmReconsultBtn && snapshot) {
+    const f = snapshot.findings.find((x) => x.id === confirmReconsultBtn.dataset.reconsultConfirm)
+    if (f) {
+      const prefix =
+        currentLang === 'en'
+          ? 'Diagnose and propose safest fix:'
+          : '请定位并给出安全处理方案：'
+      void doConsult(`${prefix} ${f.title} (${f.evidence})`, f.id, { force: true })
+    }
     return
   }
   const consultBtn = e.target.closest('[data-consult-finding]')

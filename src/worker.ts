@@ -1,14 +1,17 @@
 import { execFile, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
+  DoctorConsultRecord,
   DoctorConsultResponse,
   DoctorFixResponse,
   DoctorFleetNode,
   DoctorLang,
+  DoctorOpenConsultChatResponse,
   DoctorOptimizeResponse,
   DoctorOptimizeStep,
   DoctorProposeBotResponse,
@@ -28,8 +31,12 @@ const SLEEP_WAKE_GRACE_MS = 45_000
 const WALL_JUMP_MS = 15_000
 const MAX_ALERTS_PER_HOUR = 6
 const MAX_POST_BYTES = 200_000
+const CONSULT_FINDING_COOLDOWN_MS = 30 * 60 * 1000
+const CONSULT_SYMPTOM_COOLDOWN_MS = 60 * 1000
+const MAX_CONSULT_RECORDS = 64
 const STORAGE_NOTIFIED_ERRORS = 'doctor.notifiedErrorIds'
 const STORAGE_BOT_PROPOSED_AT = 'doctor.proposeBotRequestedAt'
+const STORAGE_CONSULT_RECORDS = 'doctor.consultRecords'
 const STORAGE_LANGUAGE = 'doctor.language'
 
 export interface DoctorDeps {
@@ -219,6 +226,77 @@ function redactError(raw: string): string {
     .slice(0, 260)
 }
 
+function isSafeBotName(raw: string): boolean {
+  const s = String(raw || '').trim()
+  if (!s || s.length > 80 || s.startsWith('-')) return false
+  return /^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,79}$/.test(s)
+}
+
+function isSafeChatId(raw: string): boolean {
+  const s = String(raw || '').trim()
+  if (!s || s.length > 160 || s.startsWith('-')) return false
+  return /^[A-Za-z0-9][A-Za-z0-9:._-]{2,159}$/.test(s)
+}
+
+function makeConsultIdentity(
+  symptom: string,
+  rawFindingId?: unknown,
+): { key: string; findingId: string | null; cooldownMs: number } {
+  const cleanFindingId = typeof rawFindingId === 'string' && rawFindingId.trim() ? rawFindingId.trim().slice(0, 120) : null
+  if (cleanFindingId) {
+    return {
+      key: `finding:${cleanFindingId}`,
+      findingId: cleanFindingId,
+      cooldownMs: CONSULT_FINDING_COOLDOWN_MS,
+    }
+  }
+  const normalized = symptom.trim().replace(/\s+/g, ' ').toLowerCase()
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 16)
+  return {
+    key: `symptom:${hash}`,
+    findingId: null,
+    cooldownMs: CONSULT_SYMPTOM_COOLDOWN_MS,
+  }
+}
+
+function extractConsultChatId(stdout: string): string | null {
+  const out = String(stdout || '').trim()
+  if (!out.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(out) as any
+    const candidates = [
+      parsed?.chatId,
+      parsed?.sessionId,
+      parsed?.targetChatId,
+      parsed?.chat?.id,
+      parsed?.result?.chatId,
+      parsed?.result?.sessionId,
+      parsed?.result?.targetChatId,
+      parsed?.result?.chat?.id,
+      parsed?.result?.delivery?.chatId,
+      parsed?.result?.delivery?.sessionId,
+      parsed?.result?.message?.chatId,
+      parsed?.data?.chatId,
+      parsed?.data?.sessionId,
+    ]
+    for (const c of candidates) {
+      if (typeof c === 'string' && isSafeChatId(c)) {
+        return c.trim()
+      }
+    }
+  } catch {
+    // ignore non-JSON output
+  }
+  return null
+}
+
+function formatRelativeAgo(ageMs: number, lang: DoctorLang): string {
+  const sec = Math.max(0, Math.floor(ageMs / 1000))
+  if (sec < 60) return tr(lang, '刚刚', 'just now')
+  const mins = Math.max(1, Math.round(sec / 60))
+  return tr(lang, `${mins} 分钟前`, `${mins}m ago`)
+}
+
 function extractOrcaCliError(res: { stdout: string; stderr: string; exitCode: number }, lang: DoctorLang): string | null {
   const out = String(res.stdout || '').trim()
   if (out.startsWith('{')) {
@@ -340,6 +418,8 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   let latest: DoctorSnapshot | null = null
   let inFlightScan: Promise<DoctorSnapshot> | null = null
   let fixLock = false
+  const inFlightConsultKeys = new Set<string>()
+  let consultRecordsCache: Record<string, DoctorConsultRecord> | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
   let eventDebounce: ReturnType<typeof setTimeout> | null = null
   let panelLocaleHint: string | null = null
@@ -420,6 +500,119 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       return typeof v === 'number' ? v : null
     } catch {
       return null
+    }
+  }
+
+  function recordCooldownMs(rec: DoctorConsultRecord): number {
+    return rec.findingId ? CONSULT_FINDING_COOLDOWN_MS : CONSULT_SYMPTOM_COOLDOWN_MS
+  }
+
+  function normalizeStoredConsultRecords(raw: unknown): Record<string, DoctorConsultRecord> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out: Record<string, DoctorConsultRecord> = {}
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue
+      const item = v as Record<string, unknown>
+      const key = typeof item.key === 'string' && item.key.trim() ? item.key.trim() : k
+      const targetBot = typeof item.targetBot === 'string' ? item.targetBot.trim() : ''
+      const dispatchedAt = typeof item.dispatchedAt === 'number' && Number.isFinite(item.dispatchedAt) ? item.dispatchedAt : NaN
+      if (!key || !targetBot || !Number.isFinite(dispatchedAt)) continue
+      const findingId = typeof item.findingId === 'string' && item.findingId.trim() ? item.findingId.trim() : null
+      const chatId = typeof item.chatId === 'string' && isSafeChatId(item.chatId) ? item.chatId.trim() : null
+      const subject = typeof item.subject === 'string' ? item.subject : ''
+      out[key] = { key, findingId, targetBot, dispatchedAt, chatId, subject }
+    }
+    return out
+  }
+
+  function pruneConsultRecords(
+    source: Record<string, DoctorConsultRecord>,
+    activeFindingIds?: Set<string>,
+  ): { records: Record<string, DoctorConsultRecord>; changed: boolean } {
+    const ts = now()
+    let changed = false
+    const kept: DoctorConsultRecord[] = []
+    for (const rec of Object.values(source)) {
+      const age = ts - rec.dispatchedAt
+      if (age < 0 || age >= recordCooldownMs(rec)) {
+        changed = true
+        continue
+      }
+      if (activeFindingIds && rec.findingId && !activeFindingIds.has(rec.findingId)) {
+        changed = true
+        continue
+      }
+      kept.push(rec)
+    }
+    kept.sort((a, b) => b.dispatchedAt - a.dispatchedAt)
+    if (kept.length > MAX_CONSULT_RECORDS) {
+      kept.length = MAX_CONSULT_RECORDS
+      changed = true
+    }
+    const next: Record<string, DoctorConsultRecord> = {}
+    for (const rec of kept) {
+      next[rec.key] = rec
+    }
+    if (!changed && Object.keys(next).length !== Object.keys(source).length) {
+      changed = true
+    }
+    return { records: next, changed }
+  }
+
+  async function loadConsultRecords(activeFindingIds?: Set<string>): Promise<Record<string, DoctorConsultRecord>> {
+    if (consultRecordsCache === null) {
+      try {
+        const stored = await orca.storage.get(STORAGE_CONSULT_RECORDS)
+        consultRecordsCache = normalizeStoredConsultRecords(stored)
+      } catch {
+        consultRecordsCache = {}
+      }
+    }
+    const { records, changed } = pruneConsultRecords(consultRecordsCache, activeFindingIds)
+    consultRecordsCache = records
+    if (changed) {
+      try {
+        await orca.storage.set(STORAGE_CONSULT_RECORDS, records)
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return records
+  }
+
+  async function saveConsultRecord(record: DoctorConsultRecord): Promise<Record<string, DoctorConsultRecord>> {
+    const cur = await loadConsultRecords()
+    const merged: Record<string, DoctorConsultRecord> = { ...cur, [record.key]: record }
+    const { records } = pruneConsultRecords(merged)
+    consultRecordsCache = records
+    try {
+      await orca.storage.set(STORAGE_CONSULT_RECORDS, records)
+    } catch {
+      // ignore storage errors
+    }
+    return records
+  }
+
+  function toConsultedFindingsMap(records: Record<string, DoctorConsultRecord>): Record<string, DoctorConsultRecord> {
+    const map: Record<string, DoctorConsultRecord> = {}
+    for (const rec of Object.values(records)) {
+      if (rec.findingId) {
+        map[rec.findingId] = rec
+      }
+    }
+    return map
+  }
+
+  async function tryFocusConsultChat(targetBot: string, chatId: string | null | undefined): Promise<boolean> {
+    if (!chatId || !isSafeChatId(chatId) || !isSafeBotName(targetBot)) return false
+    try {
+      const res = await runCli(
+        [orcaBin, 'bot', 'chats', 'open', chatId.trim(), '--bot', targetBot.trim(), '--focus', '--json'],
+        8000,
+      )
+      return extractOrcaCliError(res, 'en') === null
+    } catch {
+      return false
     }
   }
 
@@ -543,11 +736,20 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
     const parsed = JSON.parse(res.stdout) as DoctorSnapshot
     const proposedAt = await readProposedAt()
+    const activeFindingIds = new Set(
+      Array.isArray(parsed.findings)
+        ? parsed.findings
+            .map((f) => (typeof f?.id === 'string' ? f.id.trim() : ''))
+            .filter(Boolean)
+        : [],
+    )
+    const consultRecords = await loadConsultRecords(activeFindingIds)
     parsed.language = lang
     parsed.pluginVersion = pluginVersion
     parsed.pollMode = pollMode
     parsed.pollIntervalSeconds = pollIntervalSeconds
     parsed.proposeBotRequestedAt = proposedAt
+    parsed.consultedFindings = toConsultedFindingsMap(consultRecords)
     parsed.cliCommand = emergencyCmd
     return mergeFleetCache(parsed, lang)
   }
@@ -885,99 +1087,232 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   )
 
   orca.panels.handle('doctor.consult', async (input): Promise<DoctorConsultResponse> => {
-    const lang = await resolveLang()
     const symptom = typeof input?.symptom === 'string' ? input.symptom.trim() : ''
+    const force = input?.force === true
     if (!symptom) {
+      const lang = await resolveLang()
       return {
         ok: false,
         targetBot: '',
+        findingId: null,
         message: tr(lang, '请先输入一条需要会诊的异常症状描述', 'Please describe the issue to diagnose first'),
+        snapshot: latest,
       }
     }
-    const snap = latest ?? (await performScan().catch(() => null))
-    const cfg = await readSettings()
-    const targetBot =
-      snap?.vitals.workers.doctorBotExists && snap.vitals.workers.doctorBotName
-        ? snap.vitals.workers.doctorBotName
-        : cfg.consultBot || snap?.vitals.workers.fallbackBotName || ''
 
-    if (!targetBot) {
+    const identity = makeConsultIdentity(symptom, input?.findingId)
+    if (inFlightConsultKeys.has(identity.key)) {
+      const lang = await resolveLang()
       return {
         ok: false,
         targetBot: '',
+        alreadyDispatched: true,
+        findingId: identity.findingId,
         message: tr(
           lang,
-          '当前尚未创建任何 Orca Bot；请先在 Bots 栏新建一个 Bot，或在插件设置中指定默认会诊 Bot。',
-          'No Orca Bot found. Create a bot in the Bots sidebar or set a fallback bot in plugin settings.',
+          '该异常的深度会诊正在派单中，请勿重复点击。',
+          'A diagnostic dispatch for this issue is already in flight.',
         ),
+        snapshot: latest,
       }
     }
 
-    const summaryText = snap
-      ? `status=${snap.status}, passed=${snap.summary.passedDimensions}/${snap.summary.totalDimensions}, ` +
-        `findings=${snap.findings.map((f) => `[${f.severity}] ${f.title}`).join('; ') || 'none'}, ` +
-        `tempNow=${snap.vitals.mac.tempNowC ?? 'N/A'}C, avg5m=${snap.vitals.mac.temp5mAvgC ?? 'N/A'}C`
-      : 'snapshot unavailable'
+    inFlightConsultKeys.add(identity.key)
+    try {
+      const lang = await resolveLang()
+      const snap = latest ?? (await performScan().catch(() => null))
+      const cfg = await readSettings()
+      const targetBot =
+        snap?.vitals.workers.doctorBotExists && snap.vitals.workers.doctorBotName
+          ? snap.vitals.workers.doctorBotName
+          : cfg.consultBot || snap?.vitals.workers.fallbackBotName || ''
 
-    const body =
-      lang === 'en'
-        ? [
-            'Please run a read-only deep diagnosis using `$orca-doctor` (report root cause & lowest-risk fix options first; ask for confirmation before modifying non-allowlisted state, and never interrupt active worktrees):',
-            `- **Reported symptom**: ${symptom}`,
-            input?.findingId ? `- **Finding ID**: ${input.findingId}` : '',
-            `- **Latest audit baseline**: ${summaryText}`,
-            `- **Audit CLI**: \`python3 "${scriptPath}" audit --lang en --json\``,
-          ]
-            .filter(Boolean)
-            .join('\n')
-        : [
-            '请协助按 `$orca-doctor` 协议做只读深度排障（先给出根因与修复方案，确认后再动手，绝不中断在途施工或触碰凭据）：',
-            `- **用户报告症状**：${symptom}`,
-            input?.findingId ? `- **关联异常 ID**：${input.findingId}` : '',
-            `- **最新体检基线**：${summaryText}`,
-            `- **一键核验命令**：\`python3 "${scriptPath}" audit --lang zh --json\``,
-          ]
-            .filter(Boolean)
-            .join('\n')
+      if (!targetBot) {
+        return {
+          ok: false,
+          targetBot: '',
+          findingId: identity.findingId,
+          message: tr(
+            lang,
+            '当前尚未创建任何 Orca Bot；请先在 Bots 栏新建一个 Bot，或在插件设置中指定默认会诊 Bot。',
+            'No Orca Bot found. Create a bot in the Bots sidebar or set a fallback bot in plugin settings.',
+          ),
+          snapshot: latest,
+        }
+      }
 
-    const sendRes = await runCli(
-      [
-        orcaBin,
-        'orchestration',
-        'send',
-        '--from',
-        'doctor',
-        '--to',
-        `bot:${targetBot}`,
-        '--chat',
-        'new',
-        '--type',
-        'handoff',
-        '--subject',
-        tr(lang, `Doctor for Orca 深度会诊：${symptom.slice(0, 40)}`, `Doctor for Orca Diagnosis: ${symptom.slice(0, 40)}`),
-        '--body-file',
-        '-',
-        '--json',
-      ],
-      15000,
-      body,
+      if (!force) {
+        const records = await loadConsultRecords()
+        const existing = records[identity.key]
+        if (existing) {
+          const ageMs = now() - existing.dispatchedAt
+          if (ageMs >= 0 && ageMs < identity.cooldownMs) {
+            const focused = await tryFocusConsultChat(existing.targetBot, existing.chatId)
+            const ago = formatRelativeAgo(ageMs, lang)
+            const nextSnap = latest
+              ? { ...latest, consultedFindings: toConsultedFindingsMap(records) }
+              : latest
+            if (nextSnap) latest = nextSnap
+            return {
+              ok: true,
+              alreadyDispatched: true,
+              targetBot: existing.targetBot,
+              findingId: existing.findingId ?? identity.findingId,
+              dispatchedAt: existing.dispatchedAt,
+              chatId: existing.chatId ?? null,
+              message: focused
+                ? tr(
+                    lang,
+                    `该异常已于 ${ago} 派单给 ${existing.targetBot}，已切回原会诊会话（未重复新建）。`,
+                    `Already dispatched to ${existing.targetBot} (${ago}); focused the existing diagnostic chat.`,
+                  )
+                : tr(
+                    lang,
+                    `该异常已于 ${ago} 派单给 ${existing.targetBot}，无需重复新建会诊会话。`,
+                    `Already dispatched to ${existing.targetBot} (${ago}); skipped creating a duplicate thread.`,
+                  ),
+              snapshot: latest,
+            }
+          }
+        }
+      }
+
+      const summaryText = snap
+        ? `status=${snap.status}, passed=${snap.summary.passedDimensions}/${snap.summary.totalDimensions}, ` +
+          `findings=${snap.findings.map((f) => `[${f.severity}] ${f.title}`).join('; ') || 'none'}, ` +
+          `tempNow=${snap.vitals.mac.tempNowC ?? 'N/A'}C, avg5m=${snap.vitals.mac.temp5mAvgC ?? 'N/A'}C`
+        : 'snapshot unavailable'
+
+      const body =
+        lang === 'en'
+          ? [
+              'Please run a read-only deep diagnosis using `$orca-doctor` (report root cause & lowest-risk fix options first; ask for confirmation before modifying non-allowlisted state, and never interrupt active worktrees):',
+              `- **Reported symptom**: ${symptom}`,
+              identity.findingId ? `- **Finding ID**: ${identity.findingId}` : '',
+              `- **Latest audit baseline**: ${summaryText}`,
+              `- **Audit CLI**: \`python3 "${scriptPath}" audit --lang en --json\``,
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : [
+              '请协助按 `$orca-doctor` 协议做只读深度排障（先给出根因与修复方案，确认后再动手，绝不中断在途施工或触碰凭据）：',
+              `- **用户报告症状**：${symptom}`,
+              identity.findingId ? `- **关联异常 ID**：${identity.findingId}` : '',
+              `- **最新体检基线**：${summaryText}`,
+              `- **一键核验命令**：\`python3 "${scriptPath}" audit --lang zh --json\``,
+            ]
+              .filter(Boolean)
+              .join('\n')
+
+      const subject = tr(
+        lang,
+        `Doctor for Orca 深度会诊：${symptom.slice(0, 40)}`,
+        `Doctor for Orca Diagnosis: ${symptom.slice(0, 40)}`,
+      )
+      const sendRes = await runCli(
+        [
+          orcaBin,
+          'orchestration',
+          'send',
+          '--from',
+          'doctor',
+          '--to',
+          `bot:${targetBot}`,
+          '--chat',
+          'new',
+          '--type',
+          'handoff',
+          '--subject',
+          subject,
+          '--body-file',
+          '-',
+          '--json',
+        ],
+        15000,
+        body,
+      )
+      const cliErr = extractOrcaCliError(sendRes, lang)
+      if (cliErr) {
+        return {
+          ok: false,
+          targetBot,
+          findingId: identity.findingId,
+          message: tr(lang, `派单给 ${targetBot} 失败：${cliErr}`, `Failed to dispatch to ${targetBot}: ${cliErr}`),
+          snapshot: latest,
+        }
+      }
+
+      const dispatchedAt = now()
+      const chatId = extractConsultChatId(sendRes.stdout)
+      const records = await saveConsultRecord({
+        key: identity.key,
+        findingId: identity.findingId,
+        targetBot,
+        dispatchedAt,
+        chatId,
+        subject,
+      })
+      if (latest) {
+        latest = { ...latest, consultedFindings: toConsultedFindingsMap(records) }
+        try {
+          orca.panels.post('doctor.updated', { snapshot: trimSnapshotForPost(latest) })
+        } catch {
+          // no open panel
+        }
+      }
+      return {
+        ok: true,
+        alreadyDispatched: false,
+        targetBot,
+        findingId: identity.findingId,
+        dispatchedAt,
+        chatId,
+        message: tr(
+          lang,
+          `已向 ${targetBot} 新建支线发送深度会诊请求，可前往其聊天查看定位结果。`,
+          `Dispatched a new diagnostic thread to ${targetBot}. Open its chat to inspect the analysis.`,
+        ),
+        snapshot: latest,
+      }
+    } finally {
+      inFlightConsultKeys.delete(identity.key)
+    }
+  })
+
+  orca.panels.handle('doctor.openConsultChat', async (input): Promise<DoctorOpenConsultChatResponse> => {
+    const lang = await resolveLang()
+    const targetBot = typeof input?.targetBot === 'string' ? input.targetBot.trim() : ''
+    const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
+    if (!isSafeBotName(targetBot) || !isSafeChatId(chatId)) {
+      return {
+        ok: false,
+        targetBot,
+        chatId,
+        message: tr(lang, '会诊会话参数不合法，无法打开。', 'Invalid consultation chat parameters.'),
+      }
+    }
+    const res = await runCli(
+      [orcaBin, 'bot', 'chats', 'open', chatId, '--bot', targetBot, '--focus', '--json'],
+      8000,
     )
-    const cliErr = extractOrcaCliError(sendRes, lang)
+    const cliErr = extractOrcaCliError(res, lang)
     if (cliErr) {
       return {
         ok: false,
         targetBot,
-        message: tr(lang, `派单给 ${targetBot} 失败：${cliErr}`, `Failed to dispatch to ${targetBot}: ${cliErr}`),
+        chatId,
+        message: tr(
+          lang,
+          `无法打开 ${targetBot} 的原会诊会话（可能已关闭）：${cliErr}`,
+          `Could not open ${targetBot}'s diagnostic chat (it may be closed): ${cliErr}`,
+        ),
       }
     }
     return {
       ok: true,
       targetBot,
-      message: tr(
-        lang,
-        `已向 ${targetBot} 新建支线发送深度会诊请求，可前往其聊天查看定位结果。`,
-        `Dispatched a new diagnostic thread to ${targetBot}. Open its chat to inspect the analysis.`,
-      ),
+      chatId,
+      message: tr(lang, `已切换到 ${targetBot} 的深度会诊会话。`, `Focused ${targetBot}'s diagnostic chat.`),
     }
   })
 
