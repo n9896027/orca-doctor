@@ -809,6 +809,399 @@ class TestOrcaDoctorCli(unittest.TestCase):
                 if prev_rel is not None:
                     os.environ["ORCA_DOCTOR_SKIP_RELAUNCH"] = prev_rel
 
+    def _setup_group_swallowed_fixture(
+        self,
+        root: Path,
+        *,
+        groups: list[tuple[str, dict]] | None = None,
+        messages: list[tuple[int, str, str, dict]] | None = None,
+        journal_rows: list[tuple[str, int, str, str]] | None = None,
+        profile_bots: list[dict] | None = None,
+        create_orch_db: bool = True,
+        create_sess_db: bool = True,
+        include_bot_groups_table: bool = True,
+        include_messages_table: bool = True,
+        include_journal_table: bool = True,
+        omit_journal_col: str | None = None,
+    ) -> cli.DoctorPaths:
+        (root / "bots").mkdir(exist_ok=True)
+        (root / "logs").mkdir(exist_ok=True)
+
+        if profile_bots is not None:
+            prof_dir = root / "profiles" / "local-default"
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            p_conn = sqlite3.connect(prof_dir / "profile-state.db")
+            p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+            p_conn.execute(
+                "INSERT INTO profile_state_documents (domain, payload) VALUES ('bots', ?)",
+                (json.dumps(profile_bots),),
+            )
+            p_conn.commit()
+            p_conn.close()
+
+        if create_orch_db:
+            o_conn = sqlite3.connect(root / "orchestration.db")
+            if include_bot_groups_table:
+                o_conn.execute("CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT)")
+                for gid, rec in (groups or []):
+                    o_conn.execute("INSERT INTO bot_groups VALUES (?, ?)", (gid, json.dumps(rec)))
+            if include_messages_table:
+                o_conn.execute(
+                    "CREATE TABLE bot_group_messages (sequence INTEGER, id TEXT, group_id TEXT, record TEXT)"
+                )
+                for seq, mid, gid, rec in (messages or []):
+                    o_conn.execute(
+                        "INSERT INTO bot_group_messages VALUES (?, ?, ?, ?)",
+                        (seq, mid, gid, json.dumps(rec)),
+                    )
+            o_conn.commit()
+            o_conn.close()
+
+        if create_sess_db:
+            s_conn = sqlite3.connect(root / "agent-session-domain.db")
+            if include_journal_table:
+                cols = [
+                    ("session_id", "TEXT"),
+                    ("assistant_prose", "INTEGER"),
+                    ("turn_item_id", "TEXT"),
+                    ("payload_json", "TEXT"),
+                ]
+                active_cols = [c for c in cols if c[0] != omit_journal_col]
+                col_ddl = ", ".join(f"{name} {typ}" for name, typ in active_cols)
+                s_conn.execute(f"CREATE TABLE journal_items ({col_ddl})")
+                if omit_journal_col is None:
+                    for sid, prose_flag, tid, pjson in (journal_rows or []):
+                        s_conn.execute(
+                            "INSERT INTO journal_items VALUES (?, ?, ?, ?)",
+                            (sid, prose_flag, tid, pjson),
+                        )
+            s_conn.commit()
+            s_conn.close()
+
+        return cli.DoctorPaths(
+            orca_bin="/nonexistent-orca-bin",
+            cleannest_bin="/nonexistent-cleannest-bin",
+            orca_support_dir=root,
+            orca_bots_dir=root / "bots",
+            codex_config_path=root / "missing.toml",
+            cleannest_metrics_db=root / "missing.sqlite3",
+        )
+
+    def test_group_reply_swallowed_filters_false_positives(self) -> None:
+        now_ms = int(time.time() * 1000)
+        recent_ts = now_ms - 10 * 60 * 1000
+        stale_ts = now_ms - (7 * 3600 * 1000)
+
+        op_normal = f"{recent_ts}-0000000000000001"
+        op_mail = f"{recent_ts + 1000}-0000000000000002"
+        op_noreply = f"{recent_ts + 2000}-0000000000000003"
+        op_stale = f"{stale_ts}-0000000000000004"
+        op_same_uuid = f"{recent_ts + 3000}-0000000000000005"
+        op_too_late = f"{recent_ts + 4000}-0000000000000006"
+        op_short_prose = f"{recent_ts + 5000}-0000000000000007"
+        op_errored = f"{recent_ts + 6000}-0000000000000008"
+
+        prose_long = json.dumps(
+            {"body": {"blocks": [{"type": "text", "text": "Detailed group reply content that is well over twenty characters."}]}}
+        )
+        prose_noreply = json.dumps({"body": {"blocks": [{"type": "text", "text": "NO_REPLY"}]}})
+        prose_short = json.dumps({"body": {"text": "Too short"}})
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_swallowed_fixture(
+                Path(td),
+                groups=[("grp-1", {"name": "Core Ops", "replyMode": "coordinator", "members": []})],
+                messages=[
+                    # 1. Normal turn with reply text -> no finding
+                    (
+                        10,
+                        "m1",
+                        "grp-1",
+                        {
+                            "groupId": "grp-1",
+                            "createdAt": recent_ts,
+                            "turns": [
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-normal",
+                                    "operationId": op_normal,
+                                    "outcome": "success",
+                                    "reply": "All systems healthy.",
+                                }
+                            ],
+                        },
+                    ),
+                    # 2. Sub-bot mail reply with non-empty answer -> no finding
+                    (
+                        11,
+                        "m2",
+                        "grp-1",
+                        {
+                            "groupId": "grp-1",
+                            "createdAt": recent_ts + 1000,
+                            "turns": [
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-mail",
+                                    "operationId": op_mail,
+                                    "outcome": "success",
+                                    "reply": None,
+                                    "answer": "Sent mail response back to requester.",
+                                }
+                            ],
+                        },
+                    ),
+                    # 3. Silent NO_REPLY turn -> no finding
+                    (
+                        12,
+                        "m3",
+                        "grp-1",
+                        {
+                            "groupId": "grp-1",
+                            "createdAt": recent_ts + 2000,
+                            "turns": [
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-noreply",
+                                    "operationId": op_noreply,
+                                    "outcome": "success",
+                                    "reply": None,
+                                }
+                            ],
+                        },
+                    ),
+                    # 4. Stale (> 6h old) swallowed turn -> no finding
+                    (
+                        13,
+                        "m4",
+                        "grp-1",
+                        {
+                            "groupId": "grp-1",
+                            "createdAt": stale_ts,
+                            "turns": [
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-stale",
+                                    "operationId": op_stale,
+                                    "outcome": "success",
+                                    "reply": None,
+                                }
+                            ],
+                        },
+                    ),
+                    # 5. Same UUID (not torn), delta > 5000ms, prose < 20 chars, errored/revoked -> no finding
+                    (
+                        14,
+                        "m5",
+                        "grp-1",
+                        {
+                            "groupId": "grp-1",
+                            "createdAt": recent_ts + 3000,
+                            "turns": [
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-same-uuid",
+                                    "operationId": op_same_uuid,
+                                    "outcome": "success",
+                                    "reply": None,
+                                },
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-too-late",
+                                    "operationId": op_too_late,
+                                    "outcome": "success",
+                                    "reply": None,
+                                },
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-short",
+                                    "operationId": op_short_prose,
+                                    "outcome": "success",
+                                    "reply": None,
+                                },
+                                {
+                                    "botId": "bot-1",
+                                    "botName": "OpsBot",
+                                    "sessionId": "sid-err",
+                                    "operationId": op_errored,
+                                    "outcome": "success",
+                                    "reply": None,
+                                    "error": "timeout",
+                                },
+                            ],
+                        },
+                    ),
+                ],
+                journal_rows=[
+                    ("sid-normal", 1, f"legacy:{recent_ts + 12}-aaaaaaaaaaaaaaaa", prose_long),
+                    ("sid-mail", 1, f"legacy:{recent_ts + 1015}-bbbbbbbbbbbbbbbb", prose_long),
+                    ("sid-noreply", 1, f"legacy:{recent_ts + 2010}-cccccccccccccccc", prose_noreply),
+                    ("sid-stale", 1, f"legacy:{stale_ts + 20}-dddddddddddddddd", prose_long),
+                    ("sid-same-uuid", 1, f"legacy:{op_same_uuid}", prose_long),
+                    ("sid-too-late", 1, f"legacy:{recent_ts + 4000 + 5001}-eeeeeeeeeeeeeeee", prose_long),
+                    ("sid-short", 1, f"legacy:{recent_ts + 5015}-ffffffffffffffff", prose_short),
+                    ("sid-err", 1, f"legacy:{recent_ts + 6015}-1111111111111111", prose_long),
+                ],
+            )
+            dim, findings = cli._check_soul_and_groups(paths, lang="en")
+            self.assertEqual(dim["id"], "soul_and_group_hygiene")
+            self.assertEqual(dim["status"], "ok")
+            self.assertEqual(findings, [])
+
+    def test_group_reply_swallowed_detects_torn_uuid_deduplicates_and_redacts_prose(self) -> None:
+        now_ms = int(time.time() * 1000)
+        t1 = now_ms - 30 * 60 * 1000
+        t2 = now_ms - 5 * 60 * 1000
+
+        op1 = f"{t1}-1111111111111111"
+        op2 = f"{t2}-2222222222222222"
+        tid1 = f"{t1 + 5}-aaaaaaaaaaaaaaaa"
+        tid2 = f"{t2 + 28}-bbbbbbbbbbbbbbbb"
+
+        secret_prose_1 = "PRIVATE_PROSE_SENTINEL_ALPHA_SHOULD_NEVER_APPEAR_IN_FINDINGS"
+        secret_prose_2_part_a = "PRIVATE_PROSE_SENTINEL_BETA_LINE_ONE"
+        secret_prose_2_part_b = "PRIVATE_PROSE_SENTINEL_BETA_LINE_TWO_WITH_EXTRA_CHARS"
+        expected_max_len = len(f"{secret_prose_2_part_a}\n{secret_prose_2_part_b}")
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_swallowed_fixture(
+                Path(td),
+                profile_bots=[{"id": "bot-arch-id", "name": "Chief Architect", "folder": "chief-arch"}],
+                groups=[("grp-dev", {"name": "Dev Council", "replyMode": "coordinator", "members": []})],
+                messages=[
+                    (
+                        20,
+                        "msg-1",
+                        "grp-dev",
+                        {
+                            "groupId": "grp-dev",
+                            "createdAt": t1,
+                            "turns": [
+                                {
+                                    "botId": "bot-arch-id",
+                                    "botName": "Chief Architect",
+                                    "sessionId": "sid-arch",
+                                    "operationId": op1,
+                                    "outcome": "success",
+                                    "reply": None,
+                                    "answer": None,
+                                }
+                            ],
+                        },
+                    ),
+                    (
+                        21,
+                        "msg-2",
+                        "grp-dev",
+                        {
+                            "groupId": "grp-dev",
+                            "createdAt": t2,
+                            "turns": [
+                                {
+                                    "botId": "bot-arch-id",
+                                    "botName": "Chief Architect",
+                                    "sessionId": "sid-arch",
+                                    "operationId": op2,
+                                    "outcome": "success",
+                                    "reply": None,
+                                }
+                            ],
+                        },
+                    ),
+                ],
+                journal_rows=[
+                    # Same tid1 appears in two rows -> must deduplicate to 1 hit
+                    (
+                        "sid-arch",
+                        1,
+                        f"legacy:item1:{tid1}",
+                        json.dumps({"body": {"markdown": secret_prose_1}}),
+                    ),
+                    (
+                        "sid-arch",
+                        1,
+                        f"legacy:item2:{tid1}",
+                        json.dumps({"body": {"content": "Duplicate row under same tid_op that is long enough."}}),
+                    ),
+                    # tid2 uses blocks[] joined by newline -> 2nd distinct hit
+                    (
+                        "sid-arch",
+                        1,
+                        f"legacy:item3:{tid2}",
+                        json.dumps(
+                            {
+                                "body": {
+                                    "blocks": [
+                                        {"type": "text", "text": secret_prose_2_part_a},
+                                        {"type": "text", "text": secret_prose_2_part_b},
+                                    ]
+                                }
+                            }
+                        ),
+                    ),
+                ],
+            )
+
+            dim_en, findings_en = cli._check_soul_and_groups(paths, lang="en")
+            self.assertEqual(dim_en["status"], "warning")
+            self.assertEqual(len(findings_en), 1)
+            f_en = findings_en[0]
+            self.assertEqual(f_en["id"], "group-reply-swallowed-chief-arch")
+            self.assertEqual(f_en["dimension"], "soul_and_group_hygiene")
+            self.assertEqual(f_en["severity"], "warning")
+            self.assertIs(f_en["fixable"], False)
+            self.assertIsNone(f_en["fixAction"])
+            self.assertIsNone(f_en["fixLabel"])
+            self.assertIn("Dev Council", f_en["title"])
+            self.assertIn("Chief Architect", f_en["title"])
+            self.assertIn("2", f_en["title"])
+            self.assertIn("+5ms~+28ms", f_en["evidence"])
+            self.assertIn(f"{expected_max_len} chars", f_en["evidence"])
+
+            # Verify zh output and strict privacy redaction (zero prose leakage)
+            dim_zh, findings_zh = cli._check_soul_and_groups(paths, lang="zh")
+            self.assertEqual(len(findings_zh), 1)
+            self.assertIn("+5ms~+28ms", findings_zh[0]["evidence"])
+            self.assertIn(f"{expected_max_len} 字符", findings_zh[0]["evidence"])
+
+            serialized = json.dumps({"en": [dim_en, findings_en], "zh": [dim_zh, findings_zh]}, ensure_ascii=False)
+            self.assertNotIn("PRIVATE_PROSE_SENTINEL", serialized)
+            self.assertNotIn("Duplicate row under same tid_op", serialized)
+
+    def test_group_reply_swallowed_graceful_degradation_on_missing_schema(self) -> None:
+        scenarios = [
+            {"create_orch_db": False, "create_sess_db": False},
+            {"create_orch_db": True, "create_sess_db": False},
+            {"create_orch_db": False, "create_sess_db": True},
+            {"include_bot_groups_table": False},
+            {"include_messages_table": False},
+            {"include_journal_table": False},
+            {"omit_journal_col": "assistant_prose"},
+            {"omit_journal_col": "turn_item_id"},
+            {"omit_journal_col": "payload_json"},
+        ]
+        for cfg in scenarios:
+            with self.subTest(cfg=cfg), tempfile.TemporaryDirectory() as td:
+                paths = self._setup_group_swallowed_fixture(Path(td), **cfg)
+                dim, findings = cli._check_soul_and_groups(paths, lang="en")
+                self.assertEqual(dim["id"], "soul_and_group_hygiene")
+                self.assertEqual(dim["status"], "ok")
+                self.assertEqual(findings, [])
+
+        # Also verify full run_audit succeeds cleanly with missing columns
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_swallowed_fixture(Path(td), omit_journal_col="turn_item_id")
+            snap = cli.run_audit(paths, lang="en", include_fleet=False)
+            self.assertEqual(len(snap["dimensions"]), 7)
+            self.assertFalse(any(f["id"].startswith("group-reply-swallowed-") for f in snap["findings"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

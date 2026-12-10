@@ -61,6 +61,13 @@ RE_STUCK_CODEX_SCREEN = re.compile(
     re.IGNORECASE,
 )
 
+GROUP_REPLY_SWALLOWED_WINDOW_MS = 6 * 3600 * 1000
+GROUP_REPLY_SWALLOWED_MSG_LIMIT = 300
+GROUP_REPLY_SWALLOWED_MAX_DELTA_MS = 5000
+GROUP_REPLY_SWALLOWED_MIN_PROSE_CHARS = 20
+RE_OP_TOKEN = re.compile(r"(\d{13}-[0-9a-f]{16,})")
+RE_OP_TS_PREFIX = re.compile(r"^(\d{13})(?:-|$)")
+
 # Redaction patterns for common credentials/tokens
 RE_REDACT_PATTERNS = [
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
@@ -1313,11 +1320,327 @@ def _check_plugin_health(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str
     )
 
 
+def _sqlite_table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    """Return column names for table_name, or empty set if missing."""
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        if not exists:
+            return set()
+        cols = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+        return {str(c[1]) for c in cols if len(c) > 1 and c[1]}
+    except sqlite3.Error:
+        return set()
+
+
+def _extract_journal_prose_text(payload_json: Any) -> str:
+    """Extract assistant prose text from journal_items.payload_json."""
+    if not isinstance(payload_json, str) or not payload_json.strip():
+        return ""
+    try:
+        data = json.loads(payload_json)
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    body = data.get("body")
+    if isinstance(body, dict):
+        blocks = body.get("blocks")
+        if isinstance(blocks, list):
+            parts = [
+                blk["text"]
+                for blk in blocks
+                if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"]
+            ]
+            if parts:
+                joined = "\n".join(parts)
+                if joined.strip():
+                    return joined
+        for key in ("text", "markdown", "content"):
+            val = body.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    elif isinstance(body, str) and body.strip():
+        return body
+    top_text = data.get("text")
+    if isinstance(top_text, str) and top_text.strip():
+        return top_text
+    return ""
+
+
+def _sanitize_slug(raw: str) -> str:
+    """Produce a lowercase ASCII slug safe for finding IDs."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", raw.strip()).strip("-").lower()
+
+
+def _check_group_reply_swallowed(
+    paths: DoctorPaths,
+    lang: str,
+    group_names: dict[str, str],
+    id_to_folder: dict[str, str],
+    id_to_name: dict[str, str],
+    now_ms: int | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Detect group turns where reply was swallowed (reply=None) despite persisted journal prose with torn UUID."""
+    cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cutoff_ms = cur_ms - GROUP_REPLY_SWALLOWED_WINDOW_MS
+
+    orch_conn = _open_sqlite_ro(paths.orca_support_dir / "orchestration.db")
+    sess_conn = _open_sqlite_ro(paths.orca_support_dir / "agent-session-domain.db")
+    if orch_conn is None or sess_conn is None:
+        if orch_conn is not None:
+            orch_conn.close()
+        if sess_conn is not None:
+            sess_conn.close()
+        return [], []
+
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    try:
+        bg_cols = _sqlite_table_columns(orch_conn, "bot_groups")
+        msg_cols = _sqlite_table_columns(orch_conn, "bot_group_messages")
+        journal_cols = _sqlite_table_columns(sess_conn, "journal_items")
+        if (
+            not {"id", "record"}.issubset(bg_cols)
+            or not {"sequence", "record"}.issubset(msg_cols)
+            or not {"session_id", "assistant_prose", "turn_item_id", "payload_json"}.issubset(journal_cols)
+        ):
+            return [], []
+
+        resolved_groups = dict(group_names)
+        if not resolved_groups:
+            for gid, rec_s in orch_conn.execute("SELECT id, record FROM bot_groups").fetchall():
+                try:
+                    rec = json.loads(rec_s)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(rec, dict) and gid:
+                    resolved_groups[str(gid)] = str(rec.get("name") or str(gid)[:8])
+
+        if "group_id" in msg_cols:
+            msg_rows = orch_conn.execute(
+                "SELECT group_id, record FROM bot_group_messages ORDER BY sequence DESC LIMIT ?",
+                (GROUP_REPLY_SWALLOWED_MSG_LIMIT,),
+            ).fetchall()
+        else:
+            msg_rows = [
+                (None, r[0])
+                for r in orch_conn.execute(
+                    "SELECT record FROM bot_group_messages ORDER BY sequence DESC LIMIT ?",
+                    (GROUP_REPLY_SWALLOWED_MSG_LIMIT,),
+                ).fetchall()
+            ]
+
+        candidates_by_sid: dict[str, list[dict[str, Any]]] = {}
+        for row_gid, rec_s in msg_rows:
+            try:
+                rec = json.loads(rec_s)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            created_at = rec.get("createdAt")
+            if not isinstance(created_at, (int, float)) or isinstance(created_at, bool):
+                continue
+            created_ms = int(created_at)
+            if created_ms < cutoff_ms:
+                continue
+            gid = str(rec.get("groupId") or row_gid or "").strip()
+            gname = resolved_groups.get(gid) or (gid[:8] if gid else "unknown")
+            turns = rec.get("turns")
+            if not isinstance(turns, list):
+                continue
+            for turn in turns:
+                if not isinstance(turn, dict):
+                    continue
+                if turn.get("reply") is not None:
+                    continue
+                if turn.get("outcome") != "success":
+                    continue
+                if turn.get("error") or turn.get("revoked"):
+                    continue
+                # Sub-bot mail replies legitimately carry an answer without a group reply
+                if turn.get("answer"):
+                    continue
+                sid = str(turn.get("sessionId") or "").strip()
+                op = str(turn.get("operationId") or "").strip()
+                if not sid or not op:
+                    continue
+                m_op = RE_OP_TS_PREFIX.match(op)
+                if not m_op:
+                    continue
+                op_ts = int(m_op.group(1))
+                bot_id = str(turn.get("botId") or "").strip()
+                bot_folder = id_to_folder.get(bot_id, "")
+                bot_name = str(
+                    turn.get("botName")
+                    or id_to_name.get(bot_id)
+                    or bot_folder
+                    or (bot_id[:8] if bot_id else "unknown")
+                ).strip()
+                candidates_by_sid.setdefault(sid, []).append(
+                    {
+                        "op": op,
+                        "op_ts": op_ts,
+                        "created_ms": created_ms,
+                        "group_id": gid,
+                        "group_name": gname,
+                        "bot_id": bot_id,
+                        "bot_folder": bot_folder,
+                        "bot_name": bot_name,
+                    }
+                )
+
+        if not candidates_by_sid:
+            return [], []
+
+        agg: dict[tuple[str, str], dict[str, Any]] = {}
+        for sid, cand_list in candidates_by_sid.items():
+            j_rows = sess_conn.execute(
+                "SELECT turn_item_id, payload_json FROM journal_items WHERE session_id = ? AND assistant_prose = 1",
+                (sid,),
+            ).fetchall()
+            # Deduplicate by tid_op within a session so multi-block/multi-row turns are counted once
+            prose_by_tid: dict[str, tuple[int, int]] = {}
+            for turn_item_id, payload_json in j_rows:
+                if not isinstance(turn_item_id, str) or not turn_item_id:
+                    continue
+                m_tid = RE_OP_TOKEN.search(turn_item_id)
+                if not m_tid:
+                    continue
+                tid_op = m_tid.group(1)
+                prose = _extract_journal_prose_text(payload_json).strip()
+                if not prose or prose == "NO_REPLY":
+                    continue
+                prose_len = len(prose)
+                if prose_len < GROUP_REPLY_SWALLOWED_MIN_PROSE_CHARS:
+                    continue
+                tid_ts = int(tid_op[:13])
+                prev = prose_by_tid.get(tid_op)
+                if prev is None or prose_len > prev[1]:
+                    prose_by_tid[tid_op] = (tid_ts, prose_len)
+
+            for tid_op, (tid_ts, prose_len) in prose_by_tid.items():
+                best_cand: dict[str, Any] | None = None
+                best_delta: int | None = None
+                for cand in cand_list:
+                    if tid_op == cand["op"]:
+                        continue
+                    delta_ms = tid_ts - cand["op_ts"]
+                    if 0 <= delta_ms <= GROUP_REPLY_SWALLOWED_MAX_DELTA_MS:
+                        if best_delta is None or delta_ms < best_delta:
+                            best_delta = delta_ms
+                            best_cand = cand
+                if best_cand is None or best_delta is None:
+                    continue
+                key = (best_cand["group_name"], best_cand["bot_name"])
+                bucket = agg.get(key)
+                if bucket is None:
+                    agg[key] = {
+                        "group_id": best_cand["group_id"],
+                        "group_name": best_cand["group_name"],
+                        "bot_id": best_cand["bot_id"],
+                        "bot_folder": best_cand["bot_folder"],
+                        "bot_name": best_cand["bot_name"],
+                        "count": 1,
+                        "latest_ts_ms": best_cand["created_ms"],
+                        "max_prose_chars": prose_len,
+                        "min_delta_ms": best_delta,
+                        "max_delta_ms": best_delta,
+                    }
+                else:
+                    bucket["count"] += 1
+                    if best_cand["created_ms"] > bucket["latest_ts_ms"]:
+                        bucket["latest_ts_ms"] = best_cand["created_ms"]
+                    if prose_len > bucket["max_prose_chars"]:
+                        bucket["max_prose_chars"] = prose_len
+                    if best_delta < bucket["min_delta_ms"]:
+                        bucket["min_delta_ms"] = best_delta
+                    if best_delta > bucket["max_delta_ms"]:
+                        bucket["max_delta_ms"] = best_delta
+
+        sorted_items = sorted(agg.values(), key=lambda x: (x["group_name"], x["bot_name"]))
+        base_slugs: list[str] = []
+        slug_counts: dict[str, int] = {}
+        for item in sorted_items:
+            base = ""
+            for cand_raw in (item["bot_folder"], item["bot_name"], item["bot_id"]):
+                if cand_raw:
+                    s = _sanitize_slug(cand_raw)
+                    if s:
+                        base = s
+                        break
+            if not base:
+                base = hashlib.sha256(
+                    f"{item['group_name']}:{item['bot_name']}".encode("utf-8")
+                ).hexdigest()[:10]
+            base_slugs.append(base)
+            slug_counts[base] = slug_counts.get(base, 0) + 1
+
+        for item, base_slug in zip(sorted_items, base_slugs):
+            slug = base_slug
+            if slug_counts[base_slug] > 1:
+                g_slug = (
+                    _sanitize_slug(item["group_name"])
+                    or _sanitize_slug(item["group_id"][:8])
+                    or hashlib.sha256(item["group_name"].encode("utf-8")).hexdigest()[:6]
+                )
+                slug = f"{base_slug}-{g_slug}"
+            safe_gname = redact_text(item["group_name"])
+            safe_bname = redact_text(item["bot_name"])
+            latest_str = datetime.datetime.fromtimestamp(
+                item["latest_ts_ms"] / 1000.0, tz=local_tz()
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            min_d = item["min_delta_ms"]
+            max_d = item["max_delta_ms"]
+            delta_str = f"+{min_d}ms" if min_d == max_d else f"+{min_d}ms~+{max_d}ms"
+            cnt = item["count"]
+            max_chars = item["max_prose_chars"]
+
+            findings.append(
+                {
+                    "id": f"group-reply-swallowed-{slug}",
+                    "dimension": "soul_and_group_hygiene",
+                    "severity": "warning",
+                    "title": tr(
+                        lang,
+                        f"群聊「{safe_gname}」{safe_bname} 近 6h 有 {cnt} 条回复疑被吞",
+                        f'Group "{safe_gname}": {safe_bname} had {cnt} swallowed reply turn(s) in 6h',
+                    ),
+                    "evidence": tr(
+                        lang,
+                        f"近 6h 命中 {cnt} 次（最新 {latest_str}），正文最长 {max_chars} 字符，偏差 {delta_str}（reply=null 但 journal 已落盘，疑为操作 UUID 撕裂）。",
+                        f"{cnt} hit(s) in 6h (latest {latest_str}), max prose {max_chars} chars, delta {delta_str} (reply=null despite persisted journal prose; likely operation UUID mismatch).",
+                    ),
+                    "fixable": False,
+                    "fixAction": None,
+                    "fixLabel": None,
+                }
+            )
+            details.append(
+                tr(
+                    lang,
+                    f"群聊「{safe_gname}」{safe_bname}: 近 6h 疑似吞回复 {cnt} 次（最新 {latest_str}，最长 {max_chars} 字符，偏差 {delta_str}）",
+                    f'Group "{safe_gname}" {safe_bname}: {cnt} suspected swallowed reply(ies) in 6h (latest {latest_str}, max {max_chars} chars, delta {delta_str})',
+                )
+            )
+    except sqlite3.Error:
+        return [], []
+    finally:
+        orch_conn.close()
+        sess_conn.close()
+
+    return findings, details
+
+
 def _check_soul_and_groups(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]]]:
     findings: list[dict[str, Any]] = []
     details: list[str] = []
 
     id_to_folder: dict[str, str] = {}
+    id_to_name: dict[str, str] = {}
     profile_db = paths.orca_support_dir / "profiles" / "local-default" / "profile-state.db"
     p_conn = _open_sqlite_ro(profile_db)
     if p_conn is not None:
@@ -1325,64 +1648,77 @@ def _check_soul_and_groups(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
             for b in _load_profile_bots(p_conn):
                 bid = str(b.get("id") or "")
                 bfolder = str(b.get("folder") or "")
+                bname = str(b.get("name") or "")
                 if bid and bfolder and VALID_BOT_FOLDER_RE.match(bfolder):
                     id_to_folder[bid] = bfolder
+                if bid and bname:
+                    id_to_name[bid] = bname
+        except sqlite3.Error:
+            pass
         finally:
             p_conn.close()
 
     group_member_folders: list[str] = []
     seen_folders: set[str] = set()
+    group_names: dict[str, str] = {}
     orch_db = paths.orca_support_dir / "orchestration.db"
     conn = _open_sqlite_ro(orch_db)
     group_count = 0
     if conn is not None:
         try:
-            rows = conn.execute("SELECT id, record FROM bot_groups").fetchall()
-            group_count = len(rows)
-            for gid, rec_s in rows:
-                try:
-                    rec = json.loads(rec_s)
-                except ValueError:
-                    continue
-                gname = str(rec.get("name") or gid[:8])
-                reply_mode = rec.get("replyMode")
-                threads = rec.get("threads") or []
-                for mem in rec.get("members") or []:
-                    if not isinstance(mem, dict):
+            if {"id", "record"}.issubset(_sqlite_table_columns(conn, "bot_groups")):
+                rows = conn.execute("SELECT id, record FROM bot_groups").fetchall()
+                group_count = len(rows)
+                for gid, rec_s in rows:
+                    try:
+                        rec = json.loads(rec_s)
+                    except (ValueError, TypeError):
                         continue
-                    bid = str(mem.get("botId") or "")
-                    bfolder = id_to_folder.get(bid, "")
-                    if bfolder and bfolder not in seen_folders:
-                        seen_folders.add(bfolder)
-                        group_member_folders.append(bfolder)
-                details.append(
-                    tr(
-                        lang,
-                        f"群聊「{gname}」: replyMode={reply_mode}, 子话题={len(threads)}",
-                        f"Group \"{gname}\": replyMode={reply_mode}, threads={len(threads)}",
+                    if not isinstance(rec, dict):
+                        continue
+                    gname = str(rec.get("name") or str(gid)[:8])
+                    if gid:
+                        group_names[str(gid)] = gname
+                    reply_mode = rec.get("replyMode")
+                    threads = rec.get("threads") or []
+                    for mem in rec.get("members") or []:
+                        if not isinstance(mem, dict):
+                            continue
+                        bid = str(mem.get("botId") or "")
+                        bfolder = id_to_folder.get(bid, "")
+                        if bfolder and bfolder not in seen_folders:
+                            seen_folders.add(bfolder)
+                            group_member_folders.append(bfolder)
+                    details.append(
+                        tr(
+                            lang,
+                            f"群聊「{gname}」: replyMode={reply_mode}, 子话题={len(threads)}",
+                            f'Group "{gname}": replyMode={reply_mode}, threads={len(threads)}',
+                        )
                     )
-                )
-                if not reply_mode:
-                    findings.append(
-                        {
-                            "id": f"group-replymode-{gid[:8]}",
-                            "dimension": "soul_and_group_hygiene",
-                            "severity": "warning",
-                            "title": tr(
-                                lang,
-                                f"群聊「{gname}」未设定默认回复模式",
-                                f"Group \"{gname}\" missing default replyMode",
-                            ),
-                            "evidence": tr(
-                                lang,
-                                "replyMode 为空可能导致多人抢答或静默失败。",
-                                "Empty replyMode can trigger competing replies or silent drops.",
-                            ),
-                            "fixable": False,
-                            "fixAction": None,
-                            "fixLabel": None,
-                        }
-                    )
+                    if not reply_mode:
+                        findings.append(
+                            {
+                                "id": f"group-replymode-{str(gid)[:8]}",
+                                "dimension": "soul_and_group_hygiene",
+                                "severity": "warning",
+                                "title": tr(
+                                    lang,
+                                    f"群聊「{gname}」未设定默认回复模式",
+                                    f'Group "{gname}" missing default replyMode',
+                                ),
+                                "evidence": tr(
+                                    lang,
+                                    "replyMode 为空可能导致多人抢答或静默失败。",
+                                    "Empty replyMode can trigger competing replies or silent drops.",
+                                ),
+                                "fixable": False,
+                                "fixAction": None,
+                                "fixLabel": None,
+                            }
+                        )
+        except sqlite3.Error:
+            pass
         finally:
             conn.close()
 
@@ -1417,6 +1753,12 @@ def _check_soul_and_groups(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         else:
             details.append(f"{folder}/SOUL.md: NO_REPLY ok")
 
+    swallowed_findings, swallowed_details = _check_group_reply_swallowed(
+        paths, lang, group_names, id_to_folder, id_to_name
+    )
+    findings.extend(swallowed_findings)
+    details.extend(swallowed_details)
+
     dim_status = "ok" if not findings else "warning"
     summary = (
         tr(
@@ -1427,8 +1769,8 @@ def _check_soul_and_groups(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         if dim_status == "ok"
         else tr(
             lang,
-            f"检出 {len(findings)} 项 SOUL/群聊规范缺口",
-            f"{len(findings)} SOUL/group hygiene gap(s)",
+            f"检出 {len(findings)} 项 SOUL/群聊异常",
+            f"{len(findings)} SOUL/group hygiene issue(s)",
         )
     )
     return (
