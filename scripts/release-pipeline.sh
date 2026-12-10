@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-click two-step release preparation pipeline for Doctor for Orca:
+# Two-stage release preparation pipeline for Doctor for Orca:
 #   Step 1: Sync/check metadata & README -> run tests & Orca plugin gates ->
 #           build clean release archives (.tar.gz + .zip), SHA256SUMS.txt,
 #           and RELEASE_NOTES.md with purity & checksum self-verification.
@@ -19,7 +19,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/release-pipeline.sh [options]
 
-One-click two-step release preparation for Doctor for Orca:
+Two-stage release preparation pipeline for Doctor for Orca:
   Step 1: Sync/check version + README from orca-plugin.json & CHANGELOG.md,
           run full test & Orca plugin gates, package clean .tar.gz/.zip
           bundles with purity checks, SHA256SUMS.txt self-check, and

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release pipeline ("one-click two-step") for Doctor for Orca (orca-doctor).
+"""Two-stage release preparation pipeline for Doctor for Orca (orca-doctor).
 
 Step 1 (Release Metadata Sync + Verification + Release Bundle Prep):
   - Single source of truth: `orca-plugin.json` ("version") + `CHANGELOG.md`
@@ -1042,7 +1042,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="release_pipeline.py",
-        description="Doctor for Orca one-click two-step release pipeline.",
+        description="Doctor for Orca two-stage release preparation pipeline.",
     )
     parser.add_argument(
         "--repo-root",
@@ -1063,7 +1063,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_rec.set_defaults(func=cmd_reconcile)
 
-    p_run = sub.add_parser("run", help="Run full one-click two-step release preparation pipeline.")
+    p_run = sub.add_parser("run", help="Run full two-stage release preparation pipeline.")
     p_run.add_argument("--check", action="store_true", help="Fail-closed drift check (no repo writes).")
     p_run.add_argument("--dry-run", action="store_true", help="Zero-side-effect dry-run (temp bundle dir).")
     p_run.add_argument("--skip-tests", action="store_true", help="Skip unit/Orca plugin verification gates.")

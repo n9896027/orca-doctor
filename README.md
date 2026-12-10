@@ -158,7 +158,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py audit --lang zh --json
 python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --lang zh --json
 ```
 
-### 测试验证与发版一键二连
+### 测试验证与发布流水线
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -169,7 +169,7 @@ orca plugin check . --json
 # 仅校验版本号与 README 零漂移（CI 门禁）
 scripts/sync-release-metadata.sh --check
 
-# 发版一键二连（--dry-run 零副作用预检：第一连同步/测试/打包校验 + 第二连本机 local.doctor 只读对账）
+# 发布预检（--dry-run 零副作用校验：元数据同步、测试打包与本机插件对账）
 scripts/release-pipeline.sh --dry-run
 
 # 生成本地待确认发布产物（dist/release/v<version>/，含 .tar.gz/.zip/SHA256SUMS.txt/RELEASE_NOTES.md）
