@@ -3,6 +3,23 @@
 **Zero-token 7-dimension clinical diagnostics, 1-click safe online optimizer & read-only client settings audit, paired fleet & active workspace vitals, allowlisted self-healing, and live telemetry for [Orca](https://orca.dev).**  
 **Orca 零 Token 常驻 7 维生态体检、流畅度一键在线优化与只读设置核查、免 SSH 配对机器与重度工作区监控、白名单原子自愈及双语遥测面板。**
 
+### 一句话安装 / One-sentence install
+
+在任意 Orca 对话框发送 / In any Orca chat, send:
+
+```text
+帮我安装并启用 Orca 插件 n9896027/orca-doctor
+Install and enable the Orca plugin n9896027/orca-doctor
+```
+
+[Deep Link：Open in Orca](orca://plugins/n9896027.doctor?catalog=community) · [Orca 插件商店 / Plugin Store](https://orca.dev/plugins/n9896027/orca-doctor) · [GitHub Star](https://github.com/n9896027/orca-doctor)
+
+```bash
+orca plugin install n9896027/orca-doctor
+```
+
+最新正式版 / Latest release: [v1.4.2](https://github.com/n9896027/orca-doctor/releases/tag/v1.4.2)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.2-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
