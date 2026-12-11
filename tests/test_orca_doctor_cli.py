@@ -1547,37 +1547,225 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertNotIn(secret_sentinel, json.dumps({"f": findings, "d": details}, ensure_ascii=False))
 
     def test_group_frozen_payload_warning_tier(self) -> None:
-        warn_blob = "W" * (1100 * 1024)
-        # Put large frozenItems outside the latest 40 messages to trigger warning rather than error
-        records = [
-            (
-                "m-old-frozen",
-                {
-                    "id": "m-old-frozen",
-                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
-                    "text": "old",
-                    "turns": [{"sessionId": "bot-group-member-old001", "frozenItems": [{"body": warn_blob}]}],
-                },
+        # Heavy frozenItems only on an older "load earlier" page: Mobile opens, scrolling back may fail -> warning
+        def build(blob_kb: int) -> list[tuple[str, dict[str, Any]]]:
+            return [
+                (
+                    "m-old-frozen",
+                    {
+                        "id": "m-old-frozen",
+                        "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                        "text": "old",
+                        "turns": [{"sessionId": "bot-group-member-old001", "frozenItems": [{"body": "W" * (blob_kb * 1024)}]}],
+                    },
+                )
+            ] + [
+                (
+                    f"m-new-{i}",
+                    {
+                        "id": f"m-new-{i}",
+                        "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                        "text": "hi",
+                        "turns": [],
+                    },
+                )
+                for i in range(41)
+            ]
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(1600))
+            with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
+                findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="en")
+            self.assertEqual(len(findings), 1)
+            f = findings[0]
+            self.assertEqual(f["severity"], "warning")
+            self.assertFalse(f["fixable"])
+            self.assertNotIn("offlineAction", f)
+            self.assertIn("scrolling back", f["title"])
+            self.assertGreaterEqual(f["metric"]["currentKb"], 1500.0)
+            # Title number must match the meter (no "over limit" claim below the limit)
+            self.assertGreaterEqual(f["metric"]["currentKb"], f["metric"]["limitKb"])
+
+        # Total snapshot weight alone (page below the Mobile limit) is a detail line, not a finding
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(1100))
+            findings, details = cli._check_group_frozen_payload_bloat(paths, lang="en")
+            self.assertEqual(findings, [])
+            self.assertTrue(details)
+
+    def test_group_frozen_first_screen_self_heal_and_version_gate(self) -> None:
+        # 3 heavy frozen messages at the old end of the first screen: a few new messages push them off screen
+        records: list[tuple[str, dict[str, Any]]] = []
+        for i in range(3):
+            records.append(
+                (
+                    f"m-heavy-{i}",
+                    {
+                        "id": f"m-heavy-{i}",
+                        "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                        "text": "x",
+                        "turns": [
+                            {
+                                "sessionId": "bot-group-member-old001",
+                                "operationId": f"179699583684{i}-bd71ab2d7ebe7b43a8378270e1c6567c",
+                                "frozenItems": [{"body": "F" * (600 * 1024)}],
+                            }
+                        ],
+                    },
+                )
             )
-        ] + [
+        records += [
             (
-                f"m-new-{i}",
-                {
-                    "id": f"m-new-{i}",
-                    "groupId": "grp99999-aaaa-0000-0000-000000000000",
-                    "text": "hi",
-                    "turns": [],
-                },
+                f"m-{i}",
+                {"id": f"m-{i}", "groupId": "grp99999-aaaa-0000-0000-000000000000", "text": "hi", "turns": []},
             )
-            for i in range(41)
+            for i in range(30)
         ]
         with tempfile.TemporaryDirectory() as td:
-            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=records)
-            findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="en")
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="HealGroup", msg_records=records)
+            with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
+                findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="zh")
             self.assertEqual(len(findings), 1)
-            self.assertEqual(findings[0]["severity"], "warning")
-            self.assertFalse(findings[0]["fixable"])
-            self.assertNotIn("offlineAction", findings[0])
+            f = findings[0]
+            self.assertEqual(f["severity"], "error")
+            self.assertIn("首屏", f["title"])
+            joined = "\n".join(f["steps"])
+            self.assertIn("继续在这个群正常聊约", joined)
+            self.assertIn("别再移出", joined)
+            self.assertIn("再正常聊约", f["hint"])
+
+            # Newer Orca than Doctor verified: soften to warning and say so
+            with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.400"):
+                findings_new, _ = cli._check_group_frozen_payload_bloat(paths, lang="zh")
+            self.assertEqual(findings_new[0]["severity"], "warning")
+            self.assertIn("1.4.400", findings_new[0]["steps"][0])
+
+    def test_orca_version_gate_compare(self) -> None:
+        self.assertFalse(cli._orca_newer_than_verified("1.4.305", "1.4.305"))
+        self.assertFalse(cli._orca_newer_than_verified("1.4.299", "1.4.305"))
+        self.assertTrue(cli._orca_newer_than_verified("1.4.306", "1.4.305"))
+        self.assertTrue(cli._orca_newer_than_verified("1.5", "1.4.305"))
+        self.assertFalse(cli._orca_newer_than_verified("unknown", "1.4.305"))
+
+    def _setup_member_freeze_fixture(
+        self,
+        root: Path,
+        *,
+        member_turns_at: list[int],
+        total_msgs: int,
+        per_turn_kb: int,
+        prior_frozen_kb: int = 0,
+    ) -> cli.DoctorPaths:
+        """One group, one bloated member whose turns sit at the given message indexes (0 = oldest)."""
+        sup = root / "Orca"
+        prof = sup / "profiles" / "local-default"
+        prof.mkdir(parents=True, exist_ok=True)
+        p_conn = sqlite3.connect(prof / "profile-state.db")
+        p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+        p_conn.execute("CREATE TABLE profile_state_document_parts (domain TEXT, part_key TEXT, payload TEXT)")
+        p_conn.execute(
+            "INSERT INTO profile_state_documents (domain, payload) VALUES ('bots', ?)",
+            (json.dumps([{"id": "b-heavy", "name": "HeavyBot", "folder": "heavy", "agent": "antigravity", "chatSessionId": "h-1"}]),),
+        )
+        p_conn.commit()
+        p_conn.close()
+
+        sid = "bot-group-member-heavy-0001"
+        gid = "grpfreez-aaaa-0000-0000-000000000000"
+        s_conn = sqlite3.connect(sup / "agent-session-domain.db")
+        s_conn.execute(
+            "CREATE TABLE journal_items (session_id TEXT, payload_json TEXT, output_blob BLOB, turn_id TEXT, turn_item_id TEXT)"
+        )
+        s_conn.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
+        ops = {}
+        for idx in member_turns_at:
+            op = f"{1796995800000 + idx}-{idx:032x}"
+            ops[idx] = op
+            s_conn.execute(
+                "INSERT INTO journal_items VALUES (?, ?, ?, ?, ?)",
+                (sid, '{"text":"' + "p" * (per_turn_kb * 1024) + '"}', b"", f"p:x:prompt%3A{op}", None),
+            )
+        s_conn.commit()
+        s_conn.close()
+
+        o_conn = sqlite3.connect(sup / "orchestration.db")
+        o_conn.execute("CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT)")
+        o_conn.execute(
+            "CREATE TABLE bot_group_messages (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, group_id TEXT, record TEXT)"
+        )
+        o_conn.execute(
+            "INSERT INTO bot_groups VALUES (?, ?)",
+            (gid, json.dumps({"id": gid, "name": "FreezeRoom", "members": [{"botId": "b-heavy", "sessionId": sid}]})),
+        )
+        for i in range(total_msgs):
+            turns = []
+            if i in ops:
+                turns.append({"sessionId": sid, "operationId": ops[i], "reply": "ok"})
+            if prior_frozen_kb and i >= total_msgs - 3:
+                turns.append(
+                    {
+                        "sessionId": "bot-group-member-gone",
+                        "operationId": f"{1796990000000 + i}-{i:032x}",
+                        "revoked": True,
+                        "frozenItems": [{"body": "Z" * (prior_frozen_kb * 1024 // 3)}],
+                    }
+                )
+            o_conn.execute(
+                "INSERT INTO bot_group_messages(id, group_id, record) VALUES (?, ?, ?)",
+                (f"m-{i}", gid, json.dumps({"id": f"m-{i}", "groupId": gid, "text": "t", "turns": turns})),
+            )
+        o_conn.commit()
+        o_conn.close()
+        return cli.DoctorPaths(
+            orca_bin="/nonexistent-orca-bin",
+            cleannest_bin="/nonexistent-cleannest-bin",
+            orca_support_dir=sup,
+            orca_bots_dir=root / "bots",
+            codex_config_path=root / "missing.toml",
+            cleannest_metrics_db=root / "missing.sqlite3",
+        )
+
+    def test_group_member_bloat_never_advises_removal_that_would_break_mobile(self) -> None:
+        # 20 heavy turns (~90 KB each, ~1.8 MB) all inside the newest 40 messages -> removal would overflow Mobile
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_member_freeze_fixture(
+                Path(td), member_turns_at=list(range(40, 60)), total_msgs=60, per_turn_kb=90
+            )
+            _dim, findings, _ = cli._check_home_chat_bloat(paths, lang="zh")
+            f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
+            self.assertEqual(f["freezeCheck"]["state"], "unsafe")
+            self.assertEqual(f["groupKey"], "group-chat-bloat-freeze-risk")
+            self.assertGreaterEqual(f["freezeCheck"]["projectedKb"], cli.GROUP_FREEZE_SAFE_LAST40_KB)
+            joined = "\n".join(f["steps"])
+            self.assertIn("别移出", joined)
+            self.assertIn("新建一个群组", joined)
+            self.assertNotIn("移出再加回", joined)
+            self.assertNotIn("移出群聊再重新加回", f["evidence"])
+
+    def test_group_member_bloat_advises_removal_when_turns_are_off_screen(self) -> None:
+        # Same heavy session, but every turn is older than the newest 40 messages -> freezing cannot reach Mobile
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_member_freeze_fixture(
+                Path(td), member_turns_at=list(range(0, 20)), total_msgs=80, per_turn_kb=90
+            )
+            _dim, findings, _ = cli._check_home_chat_bloat(paths, lang="zh")
+            f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
+            self.assertEqual(f["freezeCheck"]["state"], "safe")
+            self.assertEqual(f["groupKey"], "group-chat-bloat")
+            self.assertIn("移出再加回", f["steps"][0])
+            self.assertIn("安全", f["steps"][0])
+
+    def test_group_member_bloat_blocks_removal_when_room_already_overflows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_member_freeze_fixture(
+                Path(td), member_turns_at=list(range(0, 20)), total_msgs=80, per_turn_kb=90, prior_frozen_kb=1800
+            )
+            _dim, findings, _ = cli._check_home_chat_bloat(paths, lang="en")
+            f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
+            self.assertEqual(f["freezeCheck"]["state"], "unsafe")
+            self.assertIn("already fill", f["steps"][0])
+            frozen = [x for x in findings if x["id"].startswith("group-frozen-bloat-")]
+            self.assertEqual(len(frozen), 1)
 
     def test_cli_strictly_readonly_for_orca_sqlite(self) -> None:
         src_path = Path(cli.__file__)

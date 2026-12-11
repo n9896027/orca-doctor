@@ -34,6 +34,12 @@ export interface DoctorFinding {
   metric?: DoctorFindingMetric
   /** Anonymized upstream issue draft for Orca-side bugs. */
   issueDraft?: DoctorIssueDraft | null
+  /**
+   * Group member bloat only: projected effect on the room's Mobile first screen if the member
+   * were removed (Orca freezes its turn items into group messages). `unsafe` means Doctor will
+   * not advise "remove and re-add".
+   */
+  freezeCheck?: { state: 'safe' | 'unsafe' | 'unknown'; firstKb?: number | null; projectedKb?: number | null }
 }
 
 export interface DoctorTrendState {

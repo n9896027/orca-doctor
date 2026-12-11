@@ -73,8 +73,18 @@ GROUP_CHAT_PI_WARN_KB = 800.0
 GROUP_CHAT_PI_ERR_KB = 1800.0
 GROUP_FROZEN_MOBILE_LAST40_ERR_KB = 1500.0
 GROUP_FROZEN_MOBILE_LAST40_MIN_FROZEN_KB = 512.0
-GROUP_FROZEN_TOTAL_ERR_KB = 4096.0
 GROUP_FROZEN_TOTAL_WARN_KB = 1024.0
+# Orca opens a group room (and each "load earlier" page) with this many messages.
+GROUP_ROOM_PAGE_SIZE = 40
+# Removing a member freezes its turn items into bot_group_messages (Orca `Dni`). Measured on
+# real data: frozenItems JSON is ~1.4-1.9x the member's journal payload+blob for the same turns.
+GROUP_FREEZE_EXPANSION = 2.0
+# Only advise "remove and re-add" when the projected first screen stays well under the Mobile limit.
+GROUP_FREEZE_SAFE_LAST40_KB = 1000.0
+# If this many ordinary new messages push frozen snapshots off the first screen, waiting is the fix.
+GROUP_FROZEN_SELF_HEAL_MAX_MSGS = 30
+# Last Orca version where Doctor verified the initial room read still returns unstripped frozenItems.
+ORCA_FROZEN_UNSTRIPPED_VERIFIED_THROUGH = "1.4.305"
 RE_OP_TOKEN = re.compile(r"(\d{13}-[0-9a-f]{16,})")
 RE_OP_TS_PREFIX = re.compile(r"^(\d{13})(?:-|$)")
 
@@ -759,6 +769,23 @@ def _read_orca_app_version() -> str:
     return "unknown"
 
 
+def _parse_version_tuple(ver: str) -> tuple[int, ...] | None:
+    parts = re.findall(r"\d+", str(ver or ""))
+    if not parts:
+        return None
+    return tuple(int(p) for p in parts[:4])
+
+
+def _orca_newer_than_verified(ver: str, verified: str = ORCA_FROZEN_UNSTRIPPED_VERIFIED_THROUGH) -> bool:
+    """True when the installed Orca is newer than the release Doctor last verified this bug against."""
+    cur = _parse_version_tuple(ver)
+    ref = _parse_version_tuple(verified)
+    if cur is None or ref is None:
+        return False
+    width = max(len(cur), len(ref))
+    return cur + (0,) * (width - len(cur)) > ref + (0,) * (width - len(ref))
+
+
 def _build_reply_swallowed_issue_draft(items: list[dict[str, Any]]) -> dict[str, str]:
     """Build an anonymized upstream issue draft (no group names, bot names, or prose)."""
     import platform
@@ -857,18 +884,18 @@ def _build_frozen_items_mobile_issue_draft(items: list[dict[str, Any]]) -> dict[
     }
 
 
-def _scan_group_frozen_stats(orch_conn: sqlite3.Connection) -> dict[str, Any]:
-    """Read-only scan of bot_group_messages.turns[].frozenItems size across all groups & rooms."""
+def _load_group_rooms(
+    orch_conn: sqlite3.Connection,
+) -> tuple[dict[str, str], dict[tuple[str, str], list[dict[str, Any]]]] | None:
+    """Read-only load of every group room as ordered message summaries (sizes + turn ids, no text).
+
+    Returns ``None`` when the Orca schema does not have the tables/columns Doctor relies on.
+    Room key is ``(group_id, threadId or "")`` which matches how Orca pages a room.
+    """
     bg_cols = _sqlite_table_columns(orch_conn, "bot_groups")
     msg_cols = _sqlite_table_columns(orch_conn, "bot_group_messages")
-    if not {"id", "record"}.issubset(bg_cols) or not {"sequence", "id", "group_id", "record"}.issubset(msg_cols):
-        return {
-            "groups": [],
-            "affectedGroups": 0,
-            "affectedMessages": 0,
-            "reclaimBytes": 0,
-            "reclaimMb": 0.0,
-        }
+    if not {"id", "record"}.issubset(bg_cols) or not {"sequence", "group_id", "record"}.issubset(msg_cols):
+        return None
 
     group_names: dict[str, str] = {}
     for gid_col, rec_s in orch_conn.execute("SELECT id, record FROM bot_groups ORDER BY id").fetchall():
@@ -884,39 +911,40 @@ def _scan_group_frozen_stats(orch_conn: sqlite3.Connection) -> dict[str, Any]:
         if gid:
             group_names[gid] = name
 
-    by_group_rooms: dict[str, dict[str, list[tuple[int, int, int, int]]]] = {}
-    by_group_totals: dict[str, dict[str, int]] = {}
-    affected_messages = 0
-    total_reclaim_bytes = 0
-
+    rooms: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for seq, gid, rec_s in orch_conn.execute(
         "SELECT sequence, group_id, record FROM bot_group_messages ORDER BY sequence ASC"
     ).fetchall():
         if not isinstance(rec_s, str):
             continue
-        raw_bytes = len(rec_s.encode("utf-8"))
         group_key = str(gid or "").strip()
         if not group_key:
             continue
-        if group_key not in group_names:
-            group_names[group_key] = group_key[:8] or "unknown"
-
+        group_names.setdefault(group_key, group_key[:8] or "unknown")
+        raw_bytes = len(rec_s.encode("utf-8"))
         thread_key = ""
         frozen_bytes = 0
         after_bytes = raw_bytes
-        has_frozen = False
+        turn_ids: list[tuple[str, str]] = []
         try:
             rec = json.loads(rec_s)
         except (ValueError, TypeError):
             rec = None
-
         if isinstance(rec, dict):
             thread_key = str(rec.get("threadId") or "").strip()
             turns = rec.get("turns")
             if isinstance(turns, list):
+                has_frozen = False
                 cleaned_turns = []
                 for turn in turns:
-                    if isinstance(turn, dict) and "frozenItems" in turn:
+                    if not isinstance(turn, dict):
+                        cleaned_turns.append(turn)
+                        continue
+                    sid = str(turn.get("sessionId") or "").strip()
+                    op = str(turn.get("operationId") or "").strip()
+                    if sid and op:
+                        turn_ids.append((sid, op))
+                    if "frozenItems" in turn:
                         has_frozen = True
                         if turn.get("frozenItems"):
                             frozen_bytes += len(
@@ -932,60 +960,118 @@ def _scan_group_frozen_stats(orch_conn: sqlite3.Connection) -> dict[str, Any]:
                 if has_frozen:
                     rec_copy = dict(rec)
                     rec_copy["turns"] = cleaned_turns
-                    after_bytes = len(
-                        json.dumps(rec_copy, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    )
-
-        reclaim_delta = max(0, raw_bytes - after_bytes) if has_frozen else 0
-        if has_frozen:
-            affected_messages += 1
-            total_reclaim_bytes += reclaim_delta
-
-        totals = by_group_totals.setdefault(
-            group_key,
-            {"msg_count": 0, "total_bytes": 0, "total_after_bytes": 0, "total_frozen_bytes": 0, "frozen_msgs": 0},
+                    after_bytes = len(json.dumps(rec_copy, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        rooms.setdefault((group_key, thread_key), []).append(
+            {
+                "seq": int(seq or 0),
+                "bytes": raw_bytes,
+                "afterBytes": after_bytes,
+                "frozenBytes": frozen_bytes,
+                "turns": turn_ids,
+            }
         )
-        totals["msg_count"] += 1
-        totals["total_bytes"] += raw_bytes
-        totals["total_after_bytes"] += after_bytes
-        totals["total_frozen_bytes"] += frozen_bytes
-        if has_frozen:
-            totals["frozen_msgs"] += 1
+    return group_names, rooms
 
-        rooms = by_group_rooms.setdefault(group_key, {})
-        rooms.setdefault(thread_key, []).append((int(seq or 0), raw_bytes, after_bytes, frozen_bytes))
+
+def _room_page_stats(msgs: list[dict[str, Any]], limit_kb: float = GROUP_FROZEN_MOBILE_LAST40_ERR_KB) -> dict[str, Any]:
+    """Size of the first screen and of every "load earlier" page, plus how many new messages self-heal it."""
+    page = GROUP_ROOM_PAGE_SIZE
+    first = msgs[-page:]
+    first_b = sum(m["bytes"] for m in first)
+    first_f = sum(m["frozenBytes"] for m in first)
+    first_after = sum(m["afterBytes"] for m in first)
+    worst_b = 0
+    worst_f = 0
+    end = len(msgs) - page
+    while end > 0:
+        pg = msgs[max(0, end - page) : end]
+        b = sum(m["bytes"] for m in pg)
+        if b > worst_b:
+            worst_b = b
+            worst_f = sum(m["frozenBytes"] for m in pg)
+        end -= page
+
+    limit_b = limit_kb * 1024.0
+    clean_sizes = sorted(m["bytes"] for m in first if m["frozenBytes"] == 0)
+    typical = clean_sizes[len(clean_sizes) // 2] if clean_sizes else 2048
+    typical = max(512, int(typical))
+    need: int | None = 0 if first_b < limit_b else None
+    if need is None:
+        for k in range(1, len(first) + 1):
+            if sum(m["bytes"] for m in first[k:]) + k * typical < limit_b:
+                need = k
+                break
+    return {
+        "firstBytes": first_b,
+        "firstFrozenBytes": first_f,
+        "firstAfterBytes": first_after,
+        "worstPageBytes": worst_b,
+        "worstPageFrozenBytes": worst_f,
+        "selfHealMsgs": need,
+    }
+
+
+def _scan_group_frozen_stats(orch_conn: sqlite3.Connection) -> dict[str, Any]:
+    """Read-only scan of bot_group_messages.turns[].frozenItems size across all groups & rooms."""
+    loaded = _load_group_rooms(orch_conn)
+    empty = {"groups": [], "affectedGroups": 0, "affectedMessages": 0, "reclaimBytes": 0, "reclaimMb": 0.0}
+    if loaded is None:
+        return empty
+    group_names, rooms = loaded
+
+    by_group: dict[str, dict[str, Any]] = {}
+    affected_messages = 0
+    total_reclaim_bytes = 0
+    for (gid, _thread), msgs in rooms.items():
+        g = by_group.setdefault(
+            gid,
+            {
+                "msg_count": 0,
+                "total_bytes": 0,
+                "total_after_bytes": 0,
+                "total_frozen_bytes": 0,
+                "frozen_msgs": 0,
+                "first": None,
+                "worst_page": (0, 0),
+            },
+        )
+        for m in msgs:
+            g["msg_count"] += 1
+            g["total_bytes"] += m["bytes"]
+            g["total_after_bytes"] += m["afterBytes"]
+            g["total_frozen_bytes"] += m["frozenBytes"]
+            if m["bytes"] != m["afterBytes"] or m["frozenBytes"] > 0:
+                g["frozen_msgs"] += 1
+                affected_messages += 1
+                total_reclaim_bytes += max(0, m["bytes"] - m["afterBytes"])
+        st = _room_page_stats(msgs)
+        if g["first"] is None or st["firstBytes"] > g["first"]["firstBytes"]:
+            g["first"] = st
+        if st["worstPageBytes"] > g["worst_page"][0]:
+            g["worst_page"] = (st["worstPageBytes"], st["worstPageFrozenBytes"])
 
     groups_out: list[dict[str, Any]] = []
     affected_groups = 0
-    for gid, totals in by_group_totals.items():
-        rooms = by_group_rooms.get(gid, {})
-        max_last40_bytes = 0
-        max_last40_after_bytes = 0
-        max_last40_frozen_bytes = 0
-        for room_msgs in rooms.values():
-            last40 = room_msgs[-40:]
-            b_sum = sum(m[1] for m in last40)
-            a_sum = sum(m[2] for m in last40)
-            f_sum = sum(m[3] for m in last40)
-            if b_sum > max_last40_bytes:
-                max_last40_bytes = b_sum
-                max_last40_after_bytes = a_sum
-                max_last40_frozen_bytes = f_sum
-        if totals["frozen_msgs"] > 0:
+    for gid, g in by_group.items():
+        first = g["first"] or _room_page_stats([])
+        if g["frozen_msgs"] > 0:
             affected_groups += 1
         groups_out.append(
             {
                 "groupId": gid,
                 "groupName": group_names.get(gid, gid[:8]),
-                "msgCount": totals["msg_count"],
-                "frozenMessages": totals["frozen_msgs"],
-                "totalKb": round(totals["total_bytes"] / 1024.0, 1),
-                "totalAfterKb": round(totals["total_after_bytes"] / 1024.0, 1),
-                "totalFrozenKb": round(totals["total_frozen_bytes"] / 1024.0, 1),
-                "last40Kb": round(max_last40_bytes / 1024.0, 1),
-                "last40WithoutFrozenKb": round(max_last40_after_bytes / 1024.0, 1),
-                "last40FrozenKb": round(max_last40_frozen_bytes / 1024.0, 1),
-                "reclaimBytes": max(0, totals["total_bytes"] - totals["total_after_bytes"]),
+                "msgCount": g["msg_count"],
+                "frozenMessages": g["frozen_msgs"],
+                "totalKb": round(g["total_bytes"] / 1024.0, 1),
+                "totalAfterKb": round(g["total_after_bytes"] / 1024.0, 1),
+                "totalFrozenKb": round(g["total_frozen_bytes"] / 1024.0, 1),
+                "last40Kb": round(first["firstBytes"] / 1024.0, 1),
+                "last40WithoutFrozenKb": round(first["firstAfterBytes"] / 1024.0, 1),
+                "last40FrozenKb": round(first["firstFrozenBytes"] / 1024.0, 1),
+                "worstPageKb": round(g["worst_page"][0] / 1024.0, 1),
+                "worstPageFrozenKb": round(g["worst_page"][1] / 1024.0, 1),
+                "selfHealMsgs": first["selfHealMsgs"],
+                "reclaimBytes": max(0, g["total_bytes"] - g["total_after_bytes"]),
             }
         )
 
@@ -1000,7 +1086,11 @@ def _scan_group_frozen_stats(orch_conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[list[dict[str, Any]], list[str]]:
-    """Audit bot_group_messages.turns[].frozenItems bloat that breaks Orca Mobile initial room loads."""
+    """Audit bot_group_messages.turns[].frozenItems bloat that breaks Orca Mobile room loads.
+
+    Only what Orca Mobile actually loads counts: the first screen (newest 40 messages of a room) is an
+    error, an older "load earlier" page is a warning, and total snapshot weight alone is just a detail line.
+    """
     orch_db = _resolve_support_file(paths, "orchestration.db")
     orch_conn = _open_sqlite_ro(orch_db)
     if orch_conn is None:
@@ -1017,45 +1107,50 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
     if not groups:
         return [], []
 
+    limit_kb = GROUP_FROZEN_MOBILE_LAST40_ERR_KB
+    min_frozen_kb = GROUP_FROZEN_MOBILE_LAST40_MIN_FROZEN_KB
     over_items: list[dict[str, Any]] = []
     for g in groups:
-        last40_kb = float(g.get("last40Kb") or 0.0)
-        last40_frozen_kb = float(g.get("last40FrozenKb") or 0.0)
-        total_frozen_kb = float(g.get("totalFrozenKb") or 0.0)
-        is_err = (
-            (
-                last40_kb >= GROUP_FROZEN_MOBILE_LAST40_ERR_KB
-                and last40_frozen_kb >= GROUP_FROZEN_MOBILE_LAST40_MIN_FROZEN_KB
-            )
-            or total_frozen_kb >= GROUP_FROZEN_TOTAL_ERR_KB
-        )
-        is_warn = not is_err and total_frozen_kb >= GROUP_FROZEN_TOTAL_WARN_KB
-        if is_err or is_warn:
-            over_items.append({**g, "severity": "error" if is_err else "warning"})
+        first_kb = float(g.get("last40Kb") or 0.0)
+        first_frozen_kb = float(g.get("last40FrozenKb") or 0.0)
+        page_kb = float(g.get("worstPageKb") or 0.0)
+        page_frozen_kb = float(g.get("worstPageFrozenKb") or 0.0)
+        if first_kb >= limit_kb and first_frozen_kb >= min_frozen_kb:
+            over_items.append({**g, "kind": "first"})
+        elif page_kb >= limit_kb and page_frozen_kb >= min_frozen_kb:
+            over_items.append({**g, "kind": "page"})
 
+    heavy_groups = [g for g in groups if float(g.get("totalFrozenKb") or 0.0) >= GROUP_FROZEN_TOTAL_WARN_KB]
     if not over_items:
         max_frozen_kb = max((float(g.get("totalFrozenKb") or 0.0) for g in groups), default=0.0)
         return [], [
             tr(
                 lang,
-                f"群消息移群快照: 已巡检 {len(groups)} 个群组（最大快照残留 {round(max_frozen_kb, 1)} KB，无手机端超限风险）",
-                f"Group frozen snapshots: audited {len(groups)} group(s) (max {round(max_frozen_kb, 1)} KB, Mobile-safe)",
+                f"群消息移群快照: 已巡检 {len(groups)} 个群组（最大快照残留 {round(max_frozen_kb, 1)} KB，"
+                f"手机端首屏与翻页均未超限）",
+                f"Group frozen snapshots: audited {len(groups)} group(s) (max {round(max_frozen_kb, 1)} KB; "
+                f"Mobile first screen and earlier pages within limit)",
             )
         ]
 
+    orca_ver = _read_orca_app_version()
+    newer_orca = _orca_newer_than_verified(orca_ver)
     draft = _build_frozen_items_mobile_issue_draft(over_items)
     findings: list[dict[str, Any]] = []
     details: list[str] = [
         tr(
             lang,
-            f"群消息移群快照: {len(over_items)}/{len(groups)} 个群组存在大体积 frozenItems 历史快照（总计可回收 {stats['reclaimMb']} MB）",
-            f"Group frozen snapshots: {len(over_items)}/{len(groups)} group(s) carry large frozenItems snapshots ({stats['reclaimMb']} MB reclaimable)",
+            f"群消息移群快照: {len(over_items)}/{len(groups)} 个群组影响手机端加载，"
+            f"{len(heavy_groups)} 个群组残留 ≥1 MB 快照（合计 {stats['reclaimMb']} MB）",
+            f"Group frozen snapshots: {len(over_items)}/{len(groups)} group(s) affect Mobile loads; "
+            f"{len(heavy_groups)} carry ≥1 MB of snapshots ({stats['reclaimMb']} MB total)",
         )
     ]
     used_ids: set[str] = set()
     for it in over_items:
         safe_gname = redact_text(str(it["groupName"]))
-        is_err = it["severity"] == "error"
+        is_first = it["kind"] == "first"
+        severity = "error" if is_first and not newer_orca else "warning"
         gid = str(it["groupId"])
         short_gid = _sanitize_slug(gid[:8]) or hashlib.sha256(gid.encode("utf-8")).hexdigest()[:8]
         fid = f"group-frozen-bloat-{short_gid}"
@@ -1063,89 +1158,219 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
             fid = f"{fid}-{hashlib.sha256(gid.encode('utf-8')).hexdigest()[:6]}"
         used_ids.add(fid)
 
-        last40_kb = float(it["last40Kb"])
-        last40_after_kb = float(it["last40WithoutFrozenKb"])
+        first_kb = float(it["last40Kb"])
+        first_after_kb = float(it["last40WithoutFrozenKb"])
+        first_frozen_kb = float(it["last40FrozenKb"])
+        page_kb = float(it["worstPageKb"])
         total_frozen_kb = float(it["totalFrozenKb"])
-        last40_frozen_kb = float(it["last40FrozenKb"])
         frozen_msgs = int(it["frozenMessages"])
         msg_count = int(it["msgCount"])
+        heal = it.get("selfHealMsgs")
+        can_self_heal = is_first and isinstance(heal, int) and 0 < heal <= GROUP_FROZEN_SELF_HEAL_MAX_MSGS
+
+        cause_step = tr(
+            lang,
+            f"原因：群「{safe_gname}」此前移出过重会话成员，Orca 把它们的工具记录冻结进 {frozen_msgs} 条群消息"
+            f"（共 {_fmt_size_kb(total_frozen_kb)}）；手机端打开群时首屏 40 条为 {_fmt_size_kb(first_kb)}，"
+            f"手机端上限约 {_fmt_size_kb(limit_kb)}",
+            f'Cause: bloated members were removed from "{safe_gname}" and Orca froze their tool records into '
+            f"{frozen_msgs} messages ({_fmt_size_kb(total_frozen_kb)}); the Mobile first screen (40 messages) is "
+            f"{_fmt_size_kb(first_kb)} vs a limit of about {_fmt_size_kb(limit_kb)}",
+        )
+        no_more_removal = tr(
+            lang,
+            "别再移出这个群里的其他重会话成员，否则会继续叠加冻结快照",
+            "Do not remove more bloated members from this group; each removal adds more frozen snapshots",
+        )
+        new_group_step = tr(
+            lang,
+            "在桌面端新建一个群组，拉入同样的 Bot 接着用；旧群桌面端照常可看，不再需要时可整组删除（删除群组不会产生冻结快照）",
+            "Create a new group on desktop with the same bots and keep working there; the old group stays readable "
+            "on desktop and can be deleted later (deleting a group creates no snapshots)",
+        )
+        issue_step = tr(
+            lang,
+            "需要时点「复制 Issue 草稿」（已匿名，不含群名、Bot 名和消息正文）反馈给 Orca 官方",
+            'Optionally click "Copy issue draft" (anonymized: no group names, bot names, or message text) to report it to Orca',
+        )
+        version_step = (
+            tr(
+                lang,
+                f"你的 Orca 已升级到 {orca_ver}（Doctor 核验到 {ORCA_FROZEN_UNSTRIPPED_VERIFIED_THROUGH} 仍未裁剪），"
+                f"若手机端已能正常打开这个群，可忽略本项",
+                f"Orca is now {orca_ver} (Doctor verified the bug through {ORCA_FROZEN_UNSTRIPPED_VERIFIED_THROUGH}); "
+                f"if this group already opens on Mobile, ignore this item",
+            )
+            if newer_orca
+            else None
+        )
+
+        if is_first:
+            title = tr(
+                lang,
+                f"群聊「{safe_gname}」手机端打不开：首屏 {_fmt_size_kb(first_kb)} 超限",
+                f'Group "{safe_gname}" fails to open on Mobile: first screen {_fmt_size_kb(first_kb)}',
+            )
+            summary = tr(
+                lang,
+                f"{safe_gname} · 首屏 {_fmt_size_kb(first_kb)}（冻结快照占 {_fmt_size_kb(first_frozen_kb)}）",
+                f"{safe_gname} · first screen {_fmt_size_kb(first_kb)} ({_fmt_size_kb(first_frozen_kb)} snapshots)",
+            )
+            if can_self_heal:
+                steps = [
+                    cause_step,
+                    tr(
+                        lang,
+                        f"最省事：继续在这个群正常聊约 {heal} 条，冻结快照会被挤出首屏，手机端自动恢复，无需任何操作",
+                        f"Easiest: keep chatting in this group for about {heal} messages; the snapshots scroll off the "
+                        f"first screen and Mobile recovers by itself",
+                    ),
+                    tr(
+                        lang,
+                        "急用手机端：在桌面端新建一个群组，拉入同样的 Bot 先用",
+                        "Need Mobile right now: create a new group on desktop with the same bots",
+                    ),
+                    no_more_removal,
+                    issue_step,
+                ]
+                hint = tr(
+                    lang,
+                    f"「{safe_gname}」再正常聊约 {heal} 条，手机端会自动恢复；急用就新建群组拉入同样 Bot。别再移出这些群的成员",
+                    f'"{safe_gname}" recovers on Mobile after about {heal} more ordinary messages; if urgent, create a '
+                    f"new group with the same bots. Stop removing members from these groups",
+                )
+            else:
+                steps = [cause_step, new_group_step, no_more_removal, issue_step]
+                hint = None
+            if hint is None:
+                hint = tr(
+                    lang,
+                    "移出成员留下的冻结快照撑爆了手机首屏：新建群组拉入同样 Bot 即可恢复，别再移出这些群的成员",
+                    "Frozen snapshots from removed members overflow the Mobile first screen: create a new group with "
+                    "the same bots, and stop removing members from these groups",
+                )
+            metric = {"currentKb": first_kb, "limitKb": limit_kb}
+        else:
+            title = tr(
+                lang,
+                f"群聊「{safe_gname}」手机端往上翻旧消息可能报错（最重一页 {_fmt_size_kb(page_kb)}）",
+                f'Group "{safe_gname}": scrolling back on Mobile may fail (heaviest page {_fmt_size_kb(page_kb)})',
+            )
+            summary = tr(
+                lang,
+                f"{safe_gname} · 首屏 {_fmt_size_kb(first_kb)} 正常，最重一页 {_fmt_size_kb(page_kb)}",
+                f"{safe_gname} · first screen {_fmt_size_kb(first_kb)} OK, heaviest page {_fmt_size_kb(page_kb)}",
+            )
+            steps = [
+                tr(
+                    lang,
+                    f"群「{safe_gname}」手机端能正常打开（首屏 {_fmt_size_kb(first_kb)}）；只有往上翻到冻结快照集中的那页"
+                    f"（{_fmt_size_kb(page_kb)}）时可能报 reply-too-large",
+                    f'"{safe_gname}" opens on Mobile (first screen {_fmt_size_kb(first_kb)}); only scrolling back to '
+                    f"the snapshot-heavy page ({_fmt_size_kb(page_kb)}) may hit reply-too-large",
+                ),
+                tr(
+                    lang,
+                    "要看这些老消息时用桌面端；平时无需处理",
+                    "Read those older messages on desktop; nothing else to do",
+                ),
+                no_more_removal,
+                issue_step,
+            ]
+            hint = tr(
+                lang,
+                "手机端能打开，只在往上翻老消息时可能报错；可以稍后，别再移出这些群的成员",
+                "Opens on Mobile; only scrolling far back may fail. Can wait; stop removing members from these groups",
+            )
+            metric = {"currentKb": page_kb, "limitKb": limit_kb}
+        if version_step:
+            steps = [version_step, *steps]
 
         findings.append(
             {
                 "id": fid,
                 "dimension": "home_chat_bloat",
-                "severity": "error" if is_err else "warning",
+                "severity": severity,
                 "fixable": False,
                 "fixAction": None,
                 "fixLabel": None,
                 "groupKey": "group-frozen-bloat",
                 "groupTitle": tr(
                     lang,
-                    "群聊历史快照过大，手机端首屏易超限",
-                    "Group frozen snapshots overflow Mobile bridge",
+                    "移出成员留下的冻结快照，影响手机端",
+                    "Frozen snapshots from removed members affect Mobile",
                 ),
-                "title": tr(
-                    lang,
-                    f"群聊「{safe_gname}」移群快照过大，手机端首屏超限 ({last40_kb} KB)"
-                    if is_err
-                    else f"群聊「{safe_gname}」残留移群工具快照 ({total_frozen_kb} KB)",
-                    f'Group "{safe_gname}" frozen snapshots exceed Mobile reply limit ({last40_kb} KB)'
-                    if is_err
-                    else f'Group "{safe_gname}" retains frozen tool snapshots ({total_frozen_kb} KB)',
-                ),
-                "summary": tr(
-                    lang,
-                    f"{safe_gname} · 首屏40条 {_fmt_size_kb(last40_kb)}（快照占 {_fmt_size_kb(total_frozen_kb)}）",
-                    f"{safe_gname} · last 40 {_fmt_size_kb(last40_kb)} (snapshots {_fmt_size_kb(total_frozen_kb)})",
-                ),
-                "hint": tr(
-                    lang,
-                    "Orca 首屏未裁剪移群归档快照：可在桌面端新建替代群组并拉入原成员 Bot 立即恢复手机端，或点「怎么做 → 复制 Issue 草稿」反馈官方",
-                    "Orca initial load includes archived snapshots: create a fresh group on desktop with the same member bots to restore Mobile right away, or copy the anonymized issue draft under How to fix",
-                ),
-                "steps": [
-                    tr(
-                        lang,
-                        f"群「{safe_gname}」移出过重会话成员后，{frozen_msgs} 条群消息内归档了 {_fmt_size_kb(total_frozen_kb)} 冻结工具快照（首屏 40 条达 {_fmt_size_kb(last40_kb)}，不含快照仅 {_fmt_size_kb(last40_after_kb)}）",
-                        f'Group "{safe_gname}" archived {_fmt_size_kb(total_frozen_kb)} of frozenItems across {frozen_msgs} messages after removing bloated member session(s) (last 40: {_fmt_size_kb(last40_kb)} vs {_fmt_size_kb(last40_after_kb)} without snapshots)',
-                    ),
-                    tr(
-                        lang,
-                        "最快无损恢复手机端：在桌面端 Orca 新建一个群组并拉入当前成员 Bot（需要时保留重要结论、删除超限旧群），手机端即可恢复秒开",
-                        "Fastest safe recovery for Mobile: create a fresh group in Orca desktop and add the current member bots (optionally remove the oversized old group after saving key notes)",
-                    ),
-                    tr(
-                        lang,
-                        "点下方「复制 Issue 草稿」（已匿名，不含群名、Bot 名和消息正文），可提交给 Orca 官方改进首屏裁剪",
-                        'Click "Copy issue draft" below (anonymized: no group names, bot names, or message text) to report the initial-load bridge overflow to Orca',
-                    ),
-                ],
+                "title": title,
+                "summary": summary,
+                "hint": hint,
+                "steps": steps,
                 "evidence": tr(
                     lang,
                     f"group={short_gid}, msgs={msg_count}, frozen_msgs={frozen_msgs}, "
-                    f"last40={last40_kb} KB (frozenItems={last40_frozen_kb} KB, stripped={last40_after_kb} KB), "
-                    f"totalFrozen={total_frozen_kb} KB; Orca 移出群成员时把旧工具输出打包进 bot_group_messages.record.turns[].frozenItems，"
-                    f"而 botGroups.read 首屏未自动裁剪该字段，导致手机端报 BridgeReplyUndeliverableError (reply-too-large)。",
+                    f"first40={first_kb} KB (frozenItems={first_frozen_kb} KB, stripped={first_after_kb} KB), "
+                    f"worstPage={page_kb} KB, totalFrozen={total_frozen_kb} KB, selfHealMsgs={heal}, orca={orca_ver}; "
+                    f"Orca 移出群成员时把它的工具记录写入 bot_group_messages.record.turns[].frozenItems，"
+                    f"而打开群聊的首屏/翻页读取不裁剪该字段（已核验至 {ORCA_FROZEN_UNSTRIPPED_VERIFIED_THROUGH}），"
+                    f"手机端超限会报 BridgeReplyUndeliverableError (reply-too-large)。",
                     f"group={short_gid}, msgs={msg_count}, frozen_msgs={frozen_msgs}, "
-                    f"last40={last40_kb} KB (frozenItems={last40_frozen_kb} KB, stripped={last40_after_kb} KB), "
-                    f"totalFrozen={total_frozen_kb} KB; removing a group member archives tool outputs into "
-                    f"bot_group_messages.record.turns[].frozenItems, overflowing Orca Mobile bridge on initial load.",
+                    f"first40={first_kb} KB (frozenItems={first_frozen_kb} KB, stripped={first_after_kb} KB), "
+                    f"worstPage={page_kb} KB, totalFrozen={total_frozen_kb} KB, selfHealMsgs={heal}, orca={orca_ver}; "
+                    f"removing a group member writes its tool records into bot_group_messages.record.turns[].frozenItems "
+                    f"and room reads do not strip them (verified through {ORCA_FROZEN_UNSTRIPPED_VERIFIED_THROUGH}), "
+                    f"so Mobile fails with BridgeReplyUndeliverableError (reply-too-large).",
                 ),
-                "metric": {
-                    "currentKb": last40_kb if is_err else total_frozen_kb,
-                    "limitKb": GROUP_FROZEN_MOBILE_LAST40_ERR_KB if is_err else GROUP_FROZEN_TOTAL_WARN_KB,
-                },
+                "metric": metric,
                 "issueDraft": draft,
             }
         )
         details.append(
             tr(
                 lang,
-                f"  ↳ 群聊「{safe_gname}」: 首屏40条 {last40_kb} KB（剥离后 {last40_after_kb} KB），总 frozenItems {total_frozen_kb} KB / {frozen_msgs} 条",
-                f'  ↳ Group "{safe_gname}": last40 {last40_kb} KB ({last40_after_kb} KB stripped), total frozenItems {total_frozen_kb} KB / {frozen_msgs} msgs',
+                f"  ↳ 群聊「{safe_gname}」: 首屏 {first_kb} KB（剥离后 {first_after_kb} KB），最重一页 {page_kb} KB，"
+                f"总 frozenItems {total_frozen_kb} KB / {frozen_msgs} 条",
+                f'  ↳ Group "{safe_gname}": first screen {first_kb} KB ({first_after_kb} KB stripped), heaviest page '
+                f"{page_kb} KB, total frozenItems {total_frozen_kb} KB / {frozen_msgs} msgs",
             )
         )
     return findings, details
+
+
+def _estimate_member_freeze_bytes(
+    s_conn: sqlite3.Connection,
+    journal_cols: set[str],
+    session_id: str,
+    ops_all: list[str],
+    ops_first: list[str],
+    session_bytes: int,
+) -> int:
+    """Estimate frozenItems bytes Orca would write into the room's first screen if this member were removed.
+
+    Orca freezes each of the member's group turns (by operationId) when it leaves. Journal rows carry the
+    operationId inside turn_id / turn_item_id, so the turns visible on the first screen can be sized
+    directly; unmatched turns fall back to the session's average turn size.
+    """
+    first_ops = set(ops_first)
+    if not first_ops:
+        return 0
+    per_op: dict[str, int] = {}
+    id_cols = [c for c in ("turn_id", "turn_item_id") if c in journal_cols]
+    if id_cols and "payload_json" in journal_cols:
+        blob_expr = "coalesce(length(output_blob), 0)" if "output_blob" in journal_cols else "0"
+        query = (
+            f"SELECT {', '.join(id_cols)}, coalesce(length(payload_json), 0), {blob_expr} "
+            "FROM journal_items WHERE session_id=?"
+        )
+        for row in s_conn.execute(query, (session_id,)):
+            size = int(row[-2] or 0) + int(row[-1] or 0)
+            for val in row[: len(id_cols)]:
+                if isinstance(val, str) and val:
+                    m_tok = RE_OP_TOKEN.search(val)
+                    if m_tok:
+                        per_op[m_tok.group(1)] = per_op.get(m_tok.group(1), 0) + size
+                        break
+    avg = session_bytes / max(1, len(set(ops_all)))
+    total = sum(per_op.get(op, avg) for op in first_ops)
+    return int(total * GROUP_FREEZE_EXPANSION)
 
 
 def _check_active_group_member_bloat(
@@ -1283,6 +1508,7 @@ def _check_active_group_member_bloat(
                     "bytes": total_bytes,
                     "kb": kb,
                     "blob_kb": blob_kb,
+                    "blob_bytes": blob_bytes,
                     "warn_kb": warn_kb,
                     "err_kb": err_kb,
                     "status": member_status,
@@ -1291,6 +1517,61 @@ def _check_active_group_member_bloat(
 
         measured.sort(key=lambda x: (-float(x["kb"]), -int(x["items"]), str(x["group_name"]), str(x["bot_name"])))
         used_fids: set[str] = set()
+
+        # Freeze preflight: Orca writes a removed member's turn items into its group messages
+        # (frozenItems). Project what that does to the room's Mobile first screen before ever
+        # advising "remove and re-add", summed per room because users follow every step.
+        room_plans: dict[tuple[str, str], dict[str, Any]] = {}
+        flagged = [m for m in measured if m["status"] != "ok"]
+        if flagged:
+            loaded_rooms = None
+            try:
+                loaded_rooms = _load_group_rooms(orch_conn)
+            except sqlite3.Error:
+                loaded_rooms = None
+            if loaded_rooms is not None:
+                _names, rooms = loaded_rooms
+                for m in flagged:
+                    rk = (m["group_id"], m["thread_id"] or "")
+                    msgs = rooms.get(rk, [])
+                    plan = room_plans.get(rk)
+                    if plan is None:
+                        st = _room_page_stats(msgs)
+                        plan = {
+                            "firstBytes": st["firstBytes"],
+                            "existingOverflow": (
+                                st["firstBytes"] >= GROUP_FROZEN_MOBILE_LAST40_ERR_KB * 1024
+                                and st["firstFrozenBytes"] >= GROUP_FROZEN_MOBILE_LAST40_MIN_FROZEN_KB * 1024
+                            ),
+                            "extraBytes": 0,
+                        }
+                        room_plans[rk] = plan
+                    sid = m["session_id"]
+                    ops_all = [op for msg in msgs for (t_sid, op) in msg["turns"] if t_sid == sid]
+                    ops_first = [
+                        op for msg in msgs[-GROUP_ROOM_PAGE_SIZE:] for (t_sid, op) in msg["turns"] if t_sid == sid
+                    ]
+                    try:
+                        plan["extraBytes"] += _estimate_member_freeze_bytes(
+                            s_conn,
+                            journal_cols,
+                            sid,
+                            ops_all,
+                            ops_first,
+                            int(m["bytes"]) + int(m.get("blob_bytes") or 0),
+                        )
+                    except sqlite3.Error:
+                        plan["extraBytes"] += int((int(m["bytes"]) + int(m.get("blob_bytes") or 0)) * GROUP_FREEZE_EXPANSION)
+                for plan in room_plans.values():
+                    first_kb = round(plan["firstBytes"] / 1024.0, 1)
+                    proj_kb = round((plan["firstBytes"] + plan["extraBytes"]) / 1024.0, 1)
+                    plan["firstKb"] = first_kb
+                    plan["projectedKb"] = proj_kb
+                    plan["state"] = (
+                        "unsafe"
+                        if plan["existingOverflow"] or proj_kb >= GROUP_FREEZE_SAFE_LAST40_KB
+                        else "safe"
+                    )
 
         for m in measured:
             safe_gname = redact_text(m["group_name"])
@@ -1363,6 +1644,122 @@ def _check_active_group_member_bloat(
             limit_tag_zh = f"阈值 {int(m['err_kb'])} KB" if is_err else f"建议 < {int(m['warn_kb'])} KB"
             limit_tag_en = f"limit {int(m['err_kb'])} KB" if is_err else f"target < {int(m['warn_kb'])} KB"
 
+            plan = room_plans.get((m["group_id"], m["thread_id"] or ""), {"state": "unknown"})
+            plan_state = plan["state"]
+            reset_zh = (
+                "请在群设置中将该 Bot 移出群聊再重新加回（若为群默认回复人则重新选回），"
+                "即可在完整保留群历史消息的前提下刷新为 0 KB 新会话；重施工任务请改走独立 worker 或 --chat new。"
+            )
+            reset_en = (
+                "Remove this bot from the group in Group Settings and add it back "
+                "(re-select it if it is the default replier) to reset its session to 0 KB "
+                "while preserving full group history; route heavy tasks to an isolated worker or --chat new."
+            )
+            base_zh = (
+                f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_zh}), "
+                f"{scope_zh}成员 {safe_bname}（{m['agent']}）当前 {m['kb']} KB / {m['items']} 条{blob_note_zh}"
+                f"（建议上限 < {int(m['warn_kb'])} KB / 严重阈值 {int(m['err_kb'])} KB）；"
+            )
+            base_en = (
+                f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_en}), "
+                f"{scope_en} member {safe_bname} ({m['agent']}) is at {m['kb']} KB / {m['items']} items{blob_note_en} "
+                f"(target < {int(m['warn_kb'])} KB; critical >= {int(m['err_kb'])} KB). "
+            )
+            group_key = "group-chat-bloat"
+            group_title = tr(lang, "Bot 群聊会话过大", "Bot group sessions too large")
+            if plan_state == "unsafe":
+                cur_kb = plan["firstKb"]
+                proj_kb = plan["projectedKb"]
+                existing = plan["existingOverflow"]
+                why_zh = (
+                    f"群里已有冻结快照撑满手机首屏（{_fmt_size_kb(cur_kb)}），再移出会继续叠加"
+                    if existing
+                    else f"移出会把它近期的工具记录冻结进群消息，预估手机首屏从 {_fmt_size_kb(cur_kb)} 涨到约 {_fmt_size_kb(proj_kb)}"
+                )
+                why_en = (
+                    f"frozen snapshots already fill the Mobile first screen ({_fmt_size_kb(cur_kb)}); removing more adds to them"
+                    if existing
+                    else f"removing it freezes its recent tool records into group messages: Mobile first screen "
+                    f"{_fmt_size_kb(cur_kb)} → about {_fmt_size_kb(proj_kb)}"
+                )
+                evidence = tr(
+                    lang,
+                    base_zh
+                    + f"不要移出再加回：{why_zh}（手机端上限约 {_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}）。"
+                    f"改为新建群组拉入同样 Bot（新群全新会话，旧群不产生冻结快照）；重施工任务请改走独立 worker 或 --chat new。",
+                    base_en
+                    + f"Do not remove and re-add: {why_en} (Mobile limit about "
+                    f"{_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}). Create a new group with the same bots instead "
+                    f"(fresh sessions, no snapshots in the old group); route heavy tasks to an isolated worker or --chat new.",
+                )
+                steps = [
+                    tr(
+                        lang,
+                        f"{scope_zh}：别移出「{safe_bname}」（{why_zh}，会超过手机端上限）",
+                        f'{scope_en}: do not remove "{safe_bname}" ({why_en}, over the Mobile limit)',
+                    ),
+                    tr(
+                        lang,
+                        f"在桌面端新建一个群组替代「{safe_gname}」，拉入同样的 Bot：新群里每个 Bot 都是全新会话",
+                        f'Create a new group on desktop to replace "{safe_gname}" with the same bots: every bot starts a fresh session',
+                    ),
+                    tr(
+                        lang,
+                        "旧群不用动，桌面端照常可查；确认不再需要时可整组删除（删除群组不会产生冻结快照）",
+                        "Leave the old group as is (readable on desktop); delete the whole group once you no longer need it "
+                        "(deleting a group creates no snapshots)",
+                    ),
+                ]
+                hint = tr(
+                    lang,
+                    "别移出这些成员：移出会把工具记录冻结进群消息、撑爆手机首屏；改为新建群组拉入同样 Bot",
+                    "Do not remove these members: removal freezes their tool records into the group and overflows Mobile; "
+                    "create a new group with the same bots instead",
+                )
+                group_key = "group-chat-bloat-freeze-risk"
+                group_title = tr(
+                    lang,
+                    "Bot 群聊会话过大（别移出，会撑爆手机端）",
+                    "Bot group sessions too large (removing them would break Mobile)",
+                )
+            elif plan_state == "safe":
+                proj_kb = plan["projectedKb"]
+                evidence = tr(
+                    lang,
+                    base_zh + reset_zh + f"已预估移出后手机首屏约 {_fmt_size_kb(proj_kb)}，低于安全线。",
+                    base_en + reset_en + f" Projected Mobile first screen after removal: about {_fmt_size_kb(proj_kb)} (safe).",
+                )
+                steps = [
+                    tr(
+                        lang,
+                        f"{scope_zh}：把「{safe_bname}」移出再加回（预估移出后手机首屏约 {_fmt_size_kb(proj_kb)}，安全）",
+                        f'{scope_en}: remove "{safe_bname}" and add it back (projected Mobile first screen about '
+                        f"{_fmt_size_kb(proj_kb)}, safe)",
+                    ),
+                ]
+                hint = tr(
+                    lang,
+                    "在群设置里把它移出再加回：会话清零、群历史保留，每个约 30 秒（加回重选默认回复人；已预估不会撑爆手机端）",
+                    "Remove and re-add in Group Settings: resets the session & keeps history (~30s each; re-select the "
+                    "default replier; checked that Mobile stays within limit)",
+                )
+            else:
+                evidence = tr(lang, base_zh + reset_zh, base_en + reset_en)
+                steps = [
+                    tr(
+                        lang,
+                        f"{scope_zh}：把「{safe_bname}」移出再加回（未能预估手机端影响；常用手机端就改为新建群组）",
+                        f'{scope_en}: remove "{safe_bname}" and add it back (Mobile impact could not be estimated; '
+                        f"if you use Mobile, create a new group instead)",
+                    ),
+                ]
+                hint = tr(
+                    lang,
+                    "在群设置里把它移出再加回：会话清零、群历史保留，每个约 30 秒（常用手机端时优先新建群组，以免冻结快照撑爆首屏）",
+                    "Remove and re-add in Group Settings: resets the session & keeps history (~30s each; if you use "
+                    "Mobile, prefer a new group so frozen snapshots cannot overflow it)",
+                )
+
             findings.append(
                 {
                     "id": fid,
@@ -1377,45 +1774,27 @@ def _check_active_group_member_bloat(
                         if is_err
                         else f"{scope_en} {safe_bname} session growing large ({m['kb']} KB)",
                     ),
-                    "evidence": tr(
-                        lang,
-                        f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_zh}), "
-                        f"{scope_zh}成员 {safe_bname}（{m['agent']}）当前 {m['kb']} KB / {m['items']} 条{blob_note_zh}"
-                        f"（建议上限 < {int(m['warn_kb'])} KB / 严重阈值 {int(m['err_kb'])} KB）；"
-                        f"请在群设置中将该 Bot 移出群聊再重新加回（若为群默认回复人则重新选回），"
-                        f"即可在完整保留群历史消息的前提下刷新为 0 KB 新会话；重施工任务请改走独立 worker 或 --chat new。",
-                        f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_en}), "
-                        f"{scope_en} member {safe_bname} ({m['agent']}) is at {m['kb']} KB / {m['items']} items{blob_note_en} "
-                        f"(target < {int(m['warn_kb'])} KB; critical >= {int(m['err_kb'])} KB). "
-                        f"Remove this bot from the group in Group Settings and add it back "
-                        f"(re-select it if it is the default replier) to reset its session to 0 KB "
-                        f"while preserving full group history; route heavy tasks to an isolated worker or --chat new.",
-                    ),
+                    "evidence": evidence,
                     "fixable": False,
                     "fixAction": None,
                     "fixLabel": None,
-                    "groupKey": "group-chat-bloat",
-                    "groupTitle": tr(lang, "Bot 群聊会话过大", "Bot group sessions too large"),
+                    "groupKey": group_key,
+                    "groupTitle": group_title,
                     "summary": tr(
                         lang,
                         f"{safe_bname} · {safe_gname}" + (f" / {safe_tname}" if safe_tname else ""),
                         f"{safe_bname} · {safe_gname}" + (f" / {safe_tname}" if safe_tname else ""),
                     ),
-                    "hint": tr(
-                        lang,
-                        "在群设置里把它移出再加回：会话清零、群历史保留，每个约 30 秒（加回重选默认回复人；若会话已达数 MB 且常用手机端，建议直接新建群组以免归档快照超手机首屏上限）",
-                        "Remove and re-add in Group Settings: resets session & keeps history (~30s each; re-select default replier; for multi-MB sessions used on Mobile, prefer creating a fresh group to avoid archived snapshot overflow)",
-                    ),
-                    "steps": [
-                        tr(
-                            lang,
-                            f"{scope_zh}：把「{safe_bname}」移出再加回",
-                            f'{scope_en}: remove "{safe_bname}" and add it back',
-                        ),
-                    ],
+                    "hint": hint,
+                    "steps": steps,
                     "metric": {
                         "currentKb": m["kb"],
                         "limitKb": m["err_kb"] if is_err else m["warn_kb"],
+                    },
+                    "freezeCheck": {
+                        "state": plan_state,
+                        "firstKb": plan.get("firstKb"),
+                        "projectedKb": plan.get("projectedKb"),
                     },
                 }
             )
