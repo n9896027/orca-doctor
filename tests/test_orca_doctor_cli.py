@@ -1873,6 +1873,52 @@ class TestOrcaDoctorCli(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, src)
 
+    def test_collect_orca_usage_stats_readonly_and_excludes_pr_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            self.assertIsNone(cli._collect_orca_usage_stats(paths, now_ms=1_800_000_000_000))
+
+            stats_file = root / "orca-stats.json"
+            stats_file.write_text("{corrupt json", encoding="utf-8")
+            self.assertIsNone(cli._collect_orca_usage_stats(paths, now_ms=1_800_000_000_000))
+
+            first_ms = 1_796_577_261_602
+            now_ms = first_ms + int(5.15 * 86_400_000)
+            stats_file.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "aggregates": {
+                            "totalAgentsSpawned": 2628,
+                            "totalPRsCreated": 23,
+                            "totalAgentTimeMs": 2_644_029_729,
+                            "countedPRs": ["https://github.com/private-org/secret-repo/pull/99"],
+                            "firstEventAt": first_ms,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = cli._collect_orca_usage_stats(paths, now_ms=now_ms)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res["humanDays"], 5.15)
+            self.assertEqual(res["agentDays"], 30.6)
+            self.assertEqual(res["parallelRatio"], 5.94)
+            self.assertEqual(res["totalAgentsSpawned"], 2628)
+            self.assertEqual(res["totalPRsCreated"], 23)
+            dumped = json.dumps(res)
+            self.assertNotIn("secret-repo", dumped)
+            self.assertNotIn("countedPRs", dumped)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -90,6 +90,9 @@ const I18N = {
     quickFixBusy: '处理中…',
     trendChip: (h, d) => `会话库 ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
     trendCollecting: (h) => `趋势采集中（${h}/6h）`,
+    worktimeChip: (hSpan, aSpan, ratio) => (ratio ? `工时 人/机 ${hSpan} / ${aSpan} · ${ratio}×` : `工时 人/机 ${hSpan} / ${aSpan}`),
+    worktimeTip: (since, hHours, aHours, ratio, spawned, prs) =>
+      `起算 ${since} · 自然时长 ${hHours}h / 智能体累计 ${aHours}h${ratio ? `（等效 ${ratio}× 并行）` : ''} · 已启动 ${spawned} 次 · 已创建 ${prs} PR`,
     verdictYou: (n) => `需要你处理 ${n} 件`,
     verdictAuto: (n) => `Doctor 能代劳 ${n} 件，点一下就好`,
     verdictLater: (n) => `没有急事，${n} 件可以稍后看`,
@@ -281,6 +284,9 @@ const I18N = {
     quickFixBusy: 'Fixing…',
     trendChip: (h, d) => `Session DB ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
     trendCollecting: (h) => `Collecting trend (${h}/6h)`,
+    worktimeChip: (hSpan, aSpan, ratio) => (ratio ? `Worktime Human/AI ${hSpan} / ${aSpan} · ${ratio}×` : `Worktime Human/AI ${hSpan} / ${aSpan}`),
+    worktimeTip: (since, hHours, aHours, ratio, spawned, prs) =>
+      `Since ${since} · Wall ${hHours}h / Agent ${aHours}h${ratio ? ` (${ratio}× parallel)` : ''} · ${spawned} spawned · ${prs} PRs`,
     verdictYou: (n) => `${n} thing${n > 1 ? 's' : ''} need${n > 1 ? '' : 's'} you`,
     verdictAuto: (n) => `Doctor can handle ${n} item${n > 1 ? 's' : ''} in one click`,
     verdictLater: (n) => `Nothing urgent · ${n} can wait`,
@@ -1614,6 +1620,15 @@ function renderFleetAndWorkspaces(snap) {
     .join('')
 }
 
+function fmtWorktimeSpan(ms, lang) {
+  const n = Math.max(0, Number(ms) || 0)
+  const days = n / 86_400_000
+  if (days >= 0.1) return `${days.toFixed(1)}${lang === 'en' ? 'd' : '天'}`
+  const hours = n / 3_600_000
+  if (hours >= 1) return `${hours.toFixed(1)}${lang === 'en' ? 'h' : '小时'}`
+  return `${Math.max(1, Math.round(n / 60_000))}${lang === 'en' ? 'm' : '分'}`
+}
+
 function renderOptimizer(snap) {
   const dict = t()
   const sec = $('optimizerSection')
@@ -1655,20 +1670,40 @@ function renderOptimizer(snap) {
   const m = opt.metrics || {}
   const metricsEl = $('optimizerMetricsStrip')
   if (metricsEl) {
-    const chips = [
-      dict.optMetricsTabs(m.totalTabs ?? 0, m.agentTabs ?? 0, m.busiestTabWorkspace, m.busiestTabCount ?? 0),
-      dict.optMetricsProc(m.mainMb ?? 0, m.rendererMb ?? 0),
-      dict.optMetricsDb(m.sessionDbMb ?? 0, m.sessionWalMb ?? 0, m.aiVaultDbMb ?? 0),
-    ]
+    const chips = []
+    const us = snap.telemetry?.usageStats
+    if (us && (Number(us.agentTimeMs) > 0 || Number(us.totalAgentsSpawned) > 0)) {
+      const hSpan = fmtWorktimeSpan(us.humanTimeMs, currentLang)
+      const aSpan = fmtWorktimeSpan(us.agentTimeMs, currentLang)
+      const ratio = typeof us.parallelRatio === 'number' && us.parallelRatio > 0 ? us.parallelRatio.toFixed(1) : ''
+      const hHours = ((Number(us.humanTimeMs) || 0) / 3_600_000).toFixed(1)
+      const aHours = ((Number(us.agentTimeMs) || 0) / 3_600_000).toFixed(1)
+      const spawnedTxt = Number(us.totalAgentsSpawned || 0).toLocaleString()
+      const prsTxt = Number(us.totalPRsCreated || 0).toLocaleString()
+      chips.push({
+        text: dict.worktimeChip(hSpan, aSpan, ratio),
+        cls: 'is-worktime',
+        title: dict.worktimeTip(us.sinceText || '--', hHours, aHours, ratio, spawnedTxt, prsTxt),
+      })
+    }
+    chips.push(
+      { text: dict.optMetricsTabs(m.totalTabs ?? 0, m.agentTabs ?? 0, m.busiestTabWorkspace, m.busiestTabCount ?? 0), cls: '', title: '' },
+      { text: dict.optMetricsProc(m.mainMb ?? 0, m.rendererMb ?? 0), cls: '', title: '' },
+      { text: dict.optMetricsDb(m.sessionDbMb ?? 0, m.sessionWalMb ?? 0, m.aiVaultDbMb ?? 0), cls: '', title: '' },
+    )
     const trend = snap.telemetry?.trend
     if (trend) {
-      chips.push(
-        trend.ready
+      chips.push({
+        text: trend.ready
           ? dict.trendChip(trend.windowHours, trend.sessionDeltaMb)
           : dict.trendCollecting(Math.floor(trend.hoursCollected || 0)),
-      )
+        cls: '',
+        title: '',
+      })
     }
-    metricsEl.innerHTML = chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')
+    metricsEl.innerHTML = chips
+      .map((c) => `<span class="ev-chip${c.cls ? ` ${c.cls}` : ''}"${c.title ? ` title="${escapeHtml(c.title)}"` : ''}>${escapeHtml(c.text)}</span>`)
+      .join('')
   }
 
   const actList = $('optimizerActionsList')

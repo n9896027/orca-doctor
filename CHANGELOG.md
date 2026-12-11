@@ -2,6 +2,9 @@
 
 ## [1.4.4] - 2026-12-12
 
+### Added
+- **Human vs. AI Worktime & Parallel Ratio Telemetry**: Added read-only `_collect_orca_usage_stats` parsing numeric aggregates (`firstEventAt`, `totalAgentTimeMs`, `totalAgentsSpawned`, `totalPRsCreated`) from local `orca-stats.json` (never emitting `countedPRs` URLs) and surfaced a first-screen `工时 人/机 X.X天 / Y.Y天 · Z.Z×` (`Worktime Human/AI`) chip in the Performance Optimizer strip so users can directly compare wall-clock days against cumulative multi-agent worktime.
+
 ### Fixed
 - **Calibrate Mobile Group Snapshot Limit to Real 4 MiB (4096 KB) Payload Cap**: Verified against Orca `v1.4.305` IPC limits (`4,194,304` bytes / 4.0 MiB in `reply_too_large`). Raised `GROUP_FROZEN_MOBILE_LAST40_ERR_KB` from `1500 KB` to `4096 KB` (with a `3072 KB` pre-warning tier and `4096 KB` scroll-back threshold), eliminating false-positive critical errors on healthy 2–3 MB groups.
 - **Always Show Version Pill in Sidebar Header**: `#versionPill` was previously overwritten with polling seconds (`15s`) in `panel/doctor.js` and hidden below `378px` in `panel/doctor.css`, making it invisible in Orca's default `366px` sidebar. It now stays visible in a clean neutral badge beside the title (`Doctor v1.4.4`) while keeping poll interval info in its tooltip.

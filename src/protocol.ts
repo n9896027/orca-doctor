@@ -269,6 +269,18 @@ export interface DoctorOptimizeResponse {
   snapshot: DoctorSnapshot | null
 }
 
+export interface DoctorUsageStats {
+  firstEventAt: number
+  sinceText: string
+  humanTimeMs: number
+  agentTimeMs: number
+  humanDays: number
+  agentDays: number
+  parallelRatio: number | null
+  totalAgentsSpawned: number
+  totalPRsCreated: number
+}
+
 export interface DoctorTelemetry {
   macHistory: DoctorMacSample[]
   memoryBuckets: DoctorMemoryBucket[]
@@ -280,6 +292,7 @@ export interface DoctorTelemetry {
   fleetNodes?: DoctorFleetNode[]
   optimizer?: DoctorOptimizerState | null
   trend?: DoctorTrendState | null
+  usageStats?: DoctorUsageStats | null
 }
 
 export interface DoctorSnapshot {

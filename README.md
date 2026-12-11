@@ -44,6 +44,9 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 <!-- release-highlights:start -->
 ### What's New in v1.4.4 (2026-12-12)
 
+#### Added
+- **Human vs. AI Worktime & Parallel Ratio Telemetry**: Added read-only `_collect_orca_usage_stats` parsing numeric aggregates (`firstEventAt`, `totalAgentTimeMs`, `totalAgentsSpawned`, `totalPRsCreated`) from local `orca-stats.json` (never emitting `countedPRs` URLs) and surfaced a first-screen `工时 人/机 X.X天 / Y.Y天 · Z.Z×` (`Worktime Human/AI`) chip in the Performance Optimizer strip so users can directly compare wall-clock days against cumulative multi-agent worktime.
+
 #### Fixed
 - **Calibrate Mobile Group Snapshot Limit to Real 4 MiB (4096 KB) Payload Cap**: Verified against Orca `v1.4.305` IPC limits (`4,194,304` bytes / 4.0 MiB in `reply_too_large`). Raised `GROUP_FROZEN_MOBILE_LAST40_ERR_KB` from `1500 KB` to `4096 KB` (with a `3072 KB` pre-warning tier and `4096 KB` scroll-back threshold), eliminating false-positive critical errors on healthy 2–3 MB groups.
 - **Always Show Version Pill in Sidebar Header**: `#versionPill` was previously overwritten with polling seconds (`15s`) in `panel/doctor.js` and hidden below `378px` in `panel/doctor.css`, making it invisible in Orca's default `366px` sidebar. It now stays visible in a clean neutral badge beside the title (`Doctor v1.4.4`) while keeping poll interval info in its tooltip.
@@ -148,7 +151,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 ### 最近更新
 
-- **`v1.4.4` 4 MiB 真实阈值校准、忽略取消态误报与界面去噪**：对照 Orca `v1.4.305` 真实 4 MiB（4096 KB）IPC 上限校准群聊移动端快照检测，消除 2–3 MB 健康群聊的红灯误报；跳过被主动取消（`Cancelled before Orca saw it finish.`）的自动化运行避免清理僵尸任务后立刻触发重跑告警；7 格维度灯同步展示每格异常数并在无急事时自动展开「可以稍后」，支持逐条或「全部忽略」（指标增长 >= 1.5 倍自动复出，底部可恢复）；顶栏常驻显示 `Doctor v1.4.4` 与断连重开指引。
+- **`v1.4.4` 4 MiB 真实阈值校准、人机工时对照与界面去噪**：对照 Orca `v1.4.305` 真实 4 MiB（4096 KB）IPC 上限校准群聊移动端快照检测，消除 2–3 MB 健康群聊的红灯误报；跳过被主动取消（`Cancelled before Orca saw it finish.`）的自动化运行避免清理僵尸任务后立刻触发重跑告警；首屏新增「工时 人/机」与并发倍率胶囊（直读本机 `orca-stats.json` 聚合数值，绝不暴露 PR 仓库链接）；7 格维度灯同步展示每格异常数并在无急事时自动展开「可以稍后」，支持逐条或「全部忽略」（指标增长 >= 1.5 倍自动复出，底部可恢复）；顶栏常驻显示 `Doctor v1.4.4` 与断连重开指引。
 - **`v1.4.3` 不再让「移出再加回」撑爆手机端**：Orca 移出群成员时会把它的工具记录冻结进群消息（`frozenItems`），打开群聊时不裁剪（核验至 Orca 1.4.305）。Doctor 现在先按房间预估移出后的手机首屏体积，低于 1000 KB 才建议「移出再加回」，否则改为建议新建群组；已有冻结快照只在首屏超限时报故障，旧消息翻页超限降为可稍后，并估算再聊多少条手机端会自动恢复。Orca 升级到更新版本后，首屏超限项自动降为提醒并提示复核。
 - **`v1.4.2` 严格只读合规版 & `frozenItems` 手机超限预检**：全面移除对 Orca 私有 SQLite（`orchestration.db` / `profile-state.db`）的离线直写与退出重拉辅助函数（`#10`）；保留只读的移群归档快照 `frozenItems` 手机超限检测（提供匿名上游 Issue 草稿与桌面端新建群组恢复指引）和 6 项客户端流畅度设置核查（附精确设置菜单路径与一键复制清单）。
 - **`v1.4.0` 先分拣、少决策**：异常队列顶部只给一句结论（如「需要你处理 1 件 · Doctor 能代劳 1 件 · 1 件可以稍后」），下面分三层：**Doctor 能代劳**（一个「全部处理」按钮）、**需要你动手**（默认展开，每个问题一行加一句怎么做）、**可以稍后**（默认收起）。所有群会话过大合成一张卡，步骤、证据和会诊都收在「怎么做 / 详情」里。

@@ -4478,6 +4478,58 @@ def _collect_performance_optimizer(
     return _finalize_optimizer_with_process(base_state, orca_process, lang)
 
 
+def _collect_orca_usage_stats(paths: DoctorPaths, now_ms: int) -> dict[str, Any] | None:
+    """Read numeric Human vs. AI worktime aggregates from local orca-stats.json (never emits PR URLs)."""
+    stats_path = _resolve_support_file(paths, "orca-stats.json")
+    if not stats_path.is_file() or is_protected_path(stats_path):
+        return None
+    try:
+        data = json.loads(stats_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    agg = data.get("aggregates") if isinstance(data, dict) else None
+    if not isinstance(agg, dict):
+        return None
+    raw_first = agg.get("firstEventAt")
+    if not isinstance(raw_first, (int, float)) or isinstance(raw_first, bool):
+        return None
+    first_ms = int(raw_first)
+    if first_ms <= 0 or first_ms > now_ms:
+        return None
+
+    def _nonneg_int(key: str) -> int:
+        raw = agg.get(key)
+        if raw is None or isinstance(raw, bool):
+            return 0
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+
+    agent_ms = _nonneg_int("totalAgentTimeMs")
+    spawned = _nonneg_int("totalAgentsSpawned")
+    prs = _nonneg_int("totalPRsCreated")
+    if agent_ms <= 0 and spawned <= 0:
+        return None
+
+    human_ms = max(0, now_ms - first_ms)
+    human_days = round(human_ms / 86_400_000.0, 2)
+    agent_days = round(agent_ms / 86_400_000.0, 2)
+    ratio = round(agent_ms / human_ms, 2) if human_ms >= 60_000 else None
+    since_text = datetime.datetime.fromtimestamp(first_ms / 1000.0, tz=local_tz()).strftime("%Y-%m-%d %H:%M")
+    return {
+        "firstEventAt": first_ms,
+        "sinceText": since_text,
+        "humanTimeMs": human_ms,
+        "agentTimeMs": agent_ms,
+        "humanDays": human_days,
+        "agentDays": agent_days,
+        "parallelRatio": ratio,
+        "totalAgentsSpawned": spawned,
+        "totalPRsCreated": prs,
+    }
+
+
 def run_audit(
     paths: DoctorPaths, lang: str = "zh", watch_agents: list[str] | None = None, include_fleet: bool = True
 ) -> dict[str, Any]:
@@ -4576,6 +4628,7 @@ def run_audit(
             "busiestWorkspaces": busiest_workspaces,
             "fleetNodes": fleet_nodes,
             "optimizer": optimizer_state,
+            "usageStats": _collect_orca_usage_stats(paths, now_ms),
         },
         "findings": findings,
         "dimensions": dimensions,
