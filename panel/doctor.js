@@ -57,6 +57,7 @@ const localConsultedFindings = new Map()
 let confirmReconsultFindingId = ''
 let openingConsultChatId = ''
 const openDimensions = new Set()
+let activeInspectorDim = ''
 let autoOpenedOnLoad = false
 let optimizingAction = ''
 let fixingAll = false
@@ -92,6 +93,9 @@ const I18N = {
     ledNominal: (p, tot) => `${p}/${tot} 正常`,
     ledIgnored: (n) => `${n} 已忽略`,
     restoreTitle: '恢复已忽略项',
+    dimStatusLabels: { ok: '正常', warning: '待处理', error: '故障' },
+    locateCardBtn: '定位卡片 ↓',
+    closeInspectorTitle: '收起维度详情',
     heroLeverageKicker: 'AI 算力杠杆',
     heroSmoothKicker: '客户端流畅度',
     heroWorktime: (hSpan, aSpan) => `人 ${hSpan} → 机 ${aSpan}`,
@@ -105,6 +109,7 @@ const I18N = {
       `起算 ${since} · 自然时长 ${hHours}h / 智能体累计 ${aHours}h${ratio ? `（等效 ${ratio}× 并行）` : ''} · ${spawned} 次启动 · ${prs} PR`,
     healBtnObsidian: (n) => `一键自愈 ${n} 项 ✦`,
     healBtnCarbon: (n) => `一键自愈 ${n} 项 ◆`,
+    healSubBase: '合并队列与安全优化，一次收口',
     healSub: (dismissed) => (dismissed > 0 ? `合并队列与安全优化 · ${dismissed} 项已忽略` : '合并队列与安全优化，一次收口'),
     nominalLine: '运行态最优 · 在线清理项已精简',
     dismissedBar: (n) => `已忽略 ${n} 项`,
@@ -194,6 +199,16 @@ const I18N = {
     autoMeta: (e, c, ev, o) => `${e}启用 · ${c}定时 · ${ev}事件 · ${o}单次`,
     autoEmpty: '暂无自动化调度数据',
     extraCron: (n) => `另有 ${n} 条后台周期任务`,
+    cronPeriods: [
+      { key: 'morning', name: '早', range: '06–12' },
+      { key: 'afternoon', name: '中', range: '12–18' },
+      { key: 'evening', name: '晚', range: '18–24' },
+      { key: 'night', name: '夜', range: '00–06' },
+    ],
+    cronCadenceName: '全天',
+    cronCadenceRange: '轮巡',
+    cronPeriodIdle: '空闲 · 无定点任务',
+    dayLabels: { wkdy: '工作日', wknd: '周末', d0: '周日', d1: '周一', d2: '周二', d3: '周三', d4: '周四', d5: '周五', d6: '周六' },
     optSettingsWarnSummary: (w, tot) => `流畅度设置核查：${w}/${tot} 项建议调整`,
     optSettingsOkSummary: (tot) => `流畅度设置核查：${tot}/${tot} 项已达推荐`,
     optSettingsOtherOk: (n) => `✓ 其余 ${n} 项已达推荐状态`,
@@ -249,10 +264,10 @@ const I18N = {
     skinCarbon: '◆ Carbon',
     skinTip: 'Toggle material skin (A1 Obsidian Halo ⇄ A3 Forged Carbon Gold)',
     dimShort: {
-      runtime_watchdog: 'Guard',
-      home_chat_bloat: 'Chats',
+      runtime_watchdog: 'Core',
+      home_chat_bloat: 'Chat',
       automation_health: 'Cron',
-      plugin_health: 'Plugs',
+      plugin_health: 'Plug',
       soul_and_group_hygiene: 'SOUL',
       mcp_privilege_boundary: 'MCP',
       mac_vitals_and_orphans: 'Mac',
@@ -263,6 +278,9 @@ const I18N = {
     ledNominal: (p, tot) => `${p}/${tot} nominal`,
     ledIgnored: (n) => `${n} muted`,
     restoreTitle: 'Restore muted items',
+    dimStatusLabels: { ok: 'OK', warning: 'Warn', error: 'Error' },
+    locateCardBtn: 'Locate ↓',
+    closeInspectorTitle: 'Close dimension details',
     heroLeverageKicker: 'PARALLEL LEVERAGE',
     heroSmoothKicker: 'SMOOTHNESS',
     heroWorktime: (hSpan, aSpan) => `Human ${hSpan} → AI ${aSpan}`,
@@ -276,6 +294,7 @@ const I18N = {
       `Since ${since} · Wall ${hHours}h / Agent ${aHours}h${ratio ? ` (${ratio}× parallel)` : ''} · ${spawned} spawned · ${prs} PRs`,
     healBtnObsidian: (n) => `Self-Heal ${n} ✦`,
     healBtnCarbon: (n) => `Self-Heal ${n} ◆`,
+    healSubBase: 'Unified queue & safe cleanup',
     healSub: (dismissed) => (dismissed > 0 ? `Unified queue & safe cleanup · ${dismissed} muted` : 'Unified queue & safe cleanup'),
     nominalLine: 'Runtime optimal · online cleanups clear',
     dismissedBar: (n) => `${n} muted`,
@@ -365,6 +384,16 @@ const I18N = {
     autoMeta: (e, c, ev, o) => `${e} on · ${c} cron · ${ev} evt · ${o} 1x`,
     autoEmpty: 'No automation telemetry',
     extraCron: (n) => `+${n} background schedule(s)`,
+    cronPeriods: [
+      { key: 'morning', name: 'Morn', range: '06–12' },
+      { key: 'afternoon', name: 'Noon', range: '12–18' },
+      { key: 'evening', name: 'Eve', range: '18–24' },
+      { key: 'night', name: 'Night', range: '00–06' },
+    ],
+    cronCadenceName: '24h',
+    cronCadenceRange: 'loop',
+    cronPeriodIdle: 'Quiet · no fixed jobs',
+    dayLabels: { wkdy: 'Wkdy', wknd: 'Wknd', d0: 'Sun', d1: 'Mon', d2: 'Tue', d3: 'Wed', d4: 'Thu', d5: 'Fri', d6: 'Sat' },
     optSettingsWarnSummary: (w, tot) => `Client Settings: ${w}/${tot} recommended to tune`,
     optSettingsOkSummary: (tot) => `Client Settings: ${tot}/${tot} optimal`,
     optSettingsOtherOk: (n) => `✓ ${n} other setting${n > 1 ? 's' : ''} optimal`,
@@ -530,6 +559,9 @@ function renderHeaderAndMatrix(snap) {
 
   const strip = $('matrixStrip')
   const dims = snap.dimensions || []
+  if (activeInspectorDim && !dims.some((d) => d.id === activeInspectorDim)) {
+    activeInspectorDim = ''
+  }
   const dimCounts = new Map()
   for (const f of snap.findings || []) {
     if (f?.dimension) dimCounts.set(f.dimension, (dimCounts.get(f.dimension) || 0) + 1)
@@ -540,23 +572,65 @@ function renderHeaderAndMatrix(snap) {
         const count = dimCounts.get(d.id) || 0
         const shortLbl = dict.dimShort[d.id] || d.title
         const titleTxt = count > 0 ? `${shortLbl} (${count}): ${d.summary}` : `${shortLbl}: ${d.summary}`
-        return `<button type="button" class="matrix-cell is-${escapeHtml(d.status)}" data-jump-dim="${escapeHtml(d.id)}" title="${escapeHtml(titleTxt)}" aria-label="${escapeHtml(titleTxt)}"><i class="matrix-bar" aria-hidden="true"></i></button>`
+        const isActive = activeInspectorDim === d.id
+        return `<button type="button" class="matrix-cell is-${escapeHtml(d.status)}${isActive ? ' is-active' : ''}" data-jump-dim="${escapeHtml(d.id)}" aria-expanded="${isActive ? 'true' : 'false'}" title="${escapeHtml(titleTxt)}" aria-label="${escapeHtml(titleTxt)}"><i class="matrix-dot" aria-hidden="true"></i><span class="matrix-lbl">${escapeHtml(shortLbl)}</span></button>`
       })
       .join('')
   }
 
-  const meta = $('hudStatusMeta')
-  if (meta) {
-    const passed = snap.summary?.passedDimensions ?? 0
-    const tot = snap.summary?.totalDimensions ?? 7
-    const dismissedCount = Number(snap.dismissedCount) || 0
-    const nominalSpan = `<span>${escapeHtml(dict.ledNominal(passed, tot))}</span>`
-    const mutedHtml =
-      dismissedCount > 0
-        ? `<span>·</span><button type="button" class="hud-restore-link" data-restore-dismissed="1" title="${escapeHtml(dict.restoreTitle)}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.ledIgnored(dismissedCount))} ↺</button>`
-        : ''
-    meta.innerHTML = nominalSpan + mutedHtml
+  renderDimInspector(snap)
+}
+
+function renderDimInspector(snap) {
+  const dict = t()
+  const insp = $('dimInspector')
+  if (!insp) return
+  if (!activeInspectorDim) {
+    insp.hidden = true
+    insp.innerHTML = ''
+    return
   }
+  const dim = (snap.dimensions || []).find((d) => d.id === activeInspectorDim)
+  if (!dim) {
+    insp.hidden = true
+    insp.innerHTML = ''
+    return
+  }
+
+  const stLbl = dict.dimStatusLabels?.[dim.status] || dim.status
+  const dimFindings = (snap.findings || []).filter((f) => f?.dimension === dim.id)
+  let rowsHtmlList = ''
+  if (dimFindings.length) {
+    rowsHtmlList = dimFindings
+      .slice(0, 3)
+      .map((f) => {
+        const busyFix = Boolean(f.fixAction && fixingActions.has(f.fixAction))
+        const actionBtn =
+          f.fixable && f.fixAction
+            ? `<button type="button" class="btn btn-primary btn-compact" data-fix="${escapeHtml(f.fixAction)}" ${busyFix || fixingAll ? 'disabled' : ''}>${escapeHtml(busyFix ? dict.fixing : f.fixLabel || dict.fixDefault)}</button>`
+            : `<button type="button" class="btn btn-ghost btn-compact" data-locate-dim="${escapeHtml(dim.id)}">${escapeHtml(dict.locateCardBtn)}</button>`
+        return `<li class="dim-insp-row"><span class="dim-insp-row-txt" title="${escapeHtml(f.title)}">${escapeHtml(f.summary || f.title)}</span>${actionBtn}</li>`
+      })
+      .join('')
+  } else if (Array.isArray(dim.details) && dim.details.length) {
+    rowsHtmlList = dim.details
+      .slice(0, 3)
+      .map((line) => `<li class="dim-insp-row"><span class="dim-insp-row-txt" title="${escapeHtml(line)}">${escapeHtml(line)}</span></li>`)
+      .join('')
+  }
+
+  insp.hidden = false
+  insp.innerHTML = `
+    <div class="dim-insp-head">
+      <div class="dim-insp-title-group">
+        <i class="matrix-dot" aria-hidden="true"></i>
+        <span class="dim-insp-title">${escapeHtml(dim.title)}</span>
+        <span class="dim-insp-pill is-${escapeHtml(dim.status)}">${escapeHtml(stLbl)}</span>
+      </div>
+      <button type="button" class="dim-insp-close" data-close-inspector="1" title="${escapeHtml(dict.closeInspectorTitle)}" aria-label="${escapeHtml(dict.closeInspectorTitle)}">×</button>
+    </div>
+    <div class="dim-insp-summary">${escapeHtml(dim.summary)}</div>
+    ${rowsHtmlList ? `<ul class="dim-insp-list">${rowsHtmlList}</ul>` : ''}`
 }
 
 function renderHeroPod(snap) {
@@ -813,12 +887,16 @@ function renderAutoTier(tri, dismissedCount) {
     : currentSkin === 'carbon'
       ? dict.healBtnCarbon(tri.autoItems.length)
       : dict.healBtnObsidian(tri.autoItems.length)
+  const subHtml =
+    dismissedCount > 0
+      ? `${escapeHtml(dict.healSubBase || dict.healSub(0))} · <button type="button" class="hud-restore-link" data-restore-dismissed="1" title="${escapeHtml(dict.restoreTitle)}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.ledIgnored(dismissedCount))} ↺</button>`
+      : escapeHtml(dict.healSub(0))
   return `
     <div class="heal-strip-shell">
       <div class="heal-strip">
         <div class="heal-copy">
           <div class="heal-title" title="${escapeHtml(lines.join(' · '))}">${escapeHtml(headline)}</div>
-          <div class="heal-sub">${escapeHtml(dict.healSub(dismissedCount))}</div>
+          <div class="heal-sub">${subHtml}</div>
         </div>
         <button type="button" class="btn-heal" data-fix-all="1" ${busy ? 'disabled' : ''}>${escapeHtml(btnText)}</button>
       </div>
@@ -1303,6 +1381,62 @@ function formatCronMoment(job) {
   return `${h}:${pad2(job.minutes?.[0] ?? 0)}`
 }
 
+function parseJobHours(hourSpec) {
+  const raw = String(hourSpec || '').trim()
+  if (!raw || raw.includes('*') || raw.includes('/')) return null
+  const out = new Set()
+  for (const tok of raw.split(',')) {
+    const part = tok.trim()
+    if (!part) continue
+    if (/^\d+$/.test(part)) {
+      const h = Number(part)
+      if (h >= 0 && h <= 23) out.add(h)
+      else return null
+    } else if (/^\d+-\d+$/.test(part)) {
+      const [aStr, bStr] = part.split('-')
+      const a = Number(aStr)
+      const b = Number(bStr)
+      if (a >= 0 && b <= 23 && a <= b) {
+        for (let h = a; h <= b; h += 1) out.add(h)
+      } else {
+        return null
+      }
+    } else {
+      return null
+    }
+  }
+  return out.size ? Array.from(out).sort((a, b) => a - b) : null
+}
+
+function parseJobDayBadge(rrule, dict) {
+  const raw = String(rrule || '').trim()
+  if (!raw) return ''
+  const dl = dict.dayLabels || {}
+  if (/FREQ=/i.test(raw)) {
+    const m = /BYDAY=([^;]+)/i.exec(raw)
+    if (!m) return ''
+    const days = m[1]
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+    if (!days.length || days.length === 7) return ''
+    const keySet = days.slice().sort().join(',')
+    if (keySet === 'FR,MO,TH,TU,WE') return dl.wkdy || 'Wkdy'
+    if (keySet === 'SA,SU') return dl.wknd || 'Wknd'
+    const mapIcal = { SU: dl.d0, MO: dl.d1, TU: dl.d2, WE: dl.d3, TH: dl.d4, FR: dl.d5, SA: dl.d6 }
+    if (days.length === 1 && mapIcal[days[0]]) return mapIcal[days[0]]
+    return days.map((d) => mapIcal[d] || d).slice(0, 2).join('/')
+  }
+  const parts = raw.split(/\s+/)
+  if (parts.length !== 5) return ''
+  const dow = parts[4].trim().toUpperCase()
+  if (!dow || dow === '*') return ''
+  if (dow === '1-5' || dow === 'MON-FRI') return dl.wkdy || 'Wkdy'
+  if (dow === '0,6' || dow === '6,0' || dow === '6-7' || dow === 'SAT,SUN') return dl.wknd || 'Wknd'
+  const mapNum = { 0: dl.d0, 7: dl.d0, 1: dl.d1, 2: dl.d2, 3: dl.d3, 4: dl.d4, 5: dl.d5, 6: dl.d6, SUN: dl.d0, MON: dl.d1, TUE: dl.d2, WED: dl.d3, THU: dl.d4, FRI: dl.d5, SAT: dl.d6 }
+  return mapNum[dow] || dow
+}
+
 function renderAutomationRuler(snap) {
   const dict = t()
   const auto = snap.telemetry?.automations
@@ -1365,12 +1499,85 @@ function renderAutomationRuler(snap) {
     })
     .join('')
 
-  const chipsHtml = (auto.cronJobs || [])
-    .map((job) => {
-      const isCollide = (job.minutes || []).some((m) => collideSet.has(m))
-      return `<div class="cron-chip" title="${escapeHtml(job.name)} · ${escapeHtml(job.rrule)}"><i class="cron-dot ${isCollide ? 'is-collide' : ''}" aria-hidden="true"></i><span class="mono">${escapeHtml(formatCronMoment(job))}</span><span>${escapeHtml(job.name)}</span></div>`
-    })
-    .join('')
+  const periodsMeta = dict.cronPeriods || [
+    { key: 'morning', name: '早', range: '06–12' },
+    { key: 'afternoon', name: '中', range: '12–18' },
+    { key: 'evening', name: '晚', range: '18–24' },
+    { key: 'night', name: '夜', range: '00–06' },
+  ]
+  const buckets = { morning: [], afternoon: [], evening: [], night: [] }
+  const cadenceJobs = []
+
+  for (const job of auto.cronJobs || []) {
+    const isCollide = (job.minutes || []).some((m) => collideSet.has(m))
+    const hours = job.hourly ? null : parseJobHours(job.hourSpec)
+    if (!hours || hours.length > 4) {
+      cadenceJobs.push({ job, isCollide, min0: job.minutes?.[0] ?? 0 })
+      continue
+    }
+    const dayBadge = parseJobDayBadge(job.rrule, dict)
+    const min0 = job.minutes?.[0] ?? 0
+    for (const h of hours) {
+      const key = h >= 6 && h < 12 ? 'morning' : h >= 12 && h < 18 ? 'afternoon' : h >= 18 ? 'evening' : 'night'
+      buckets[key].push({
+        job,
+        h,
+        m: min0,
+        sortKey: h * 60 + min0,
+        timeStr: `${pad2(h)}:${pad2(min0)}`,
+        dayBadge,
+        isCollide,
+      })
+    }
+  }
+
+  for (const k of Object.keys(buckets)) {
+    buckets[k].sort((a, b) => a.sortKey - b.sortKey || String(a.job.name).localeCompare(String(b.job.name)))
+  }
+  cadenceJobs.sort((a, b) => a.min0 - b.min0 || String(a.job.name).localeCompare(String(b.job.name)))
+
+  const counts = periodsMeta.map((p) => buckets[p.key].length)
+  const maxCnt = Math.max(0, ...counts)
+  const scheduleHtml = (auto.cronJobs || []).length
+    ? (() => {
+        const heatHtml = periodsMeta
+          .map((p, i) => {
+            const cnt = counts[i]
+            const pct = maxCnt > 0 ? Math.round((cnt / maxCnt) * 100) : 0
+            const cls = `${cnt === 0 ? ' is-empty' : ''}${cnt > 0 && cnt === maxCnt ? ' is-peak' : ''}`
+            return `<div class="period-heat-cell${cls}" title="${escapeHtml(p.name)} (${escapeHtml(p.range)}): ${cnt}"><span>${escapeHtml(p.name)}</span><span class="period-heat-cnt">${cnt}</span>${cnt > 0 ? `<i class="period-heat-fill" style="width:${pct}%"></i>` : ''}</div>`
+          })
+          .join('')
+
+        const bandsHtml = periodsMeta
+          .map((p) => {
+            const list = buckets[p.key]
+            const isPeak = list.length > 0 && list.length === maxCnt
+            const bandCls = `${list.length === 0 ? ' is-empty' : ''}${isPeak ? ' is-peak' : ''}`
+            const rowsHtml = list.length
+              ? list
+                  .map(
+                    (e) =>
+                      `<div class="period-job-row" title="${escapeHtml(e.job.name)} · ${escapeHtml(e.job.rrule)}"><i class="cron-dot${e.isCollide ? ' is-collide' : ''}" aria-hidden="true"></i><span class="period-job-time">${escapeHtml(e.timeStr)}</span><span class="period-job-name">${escapeHtml(e.job.name)}</span>${e.dayBadge ? `<span class="period-job-day">${escapeHtml(e.dayBadge)}</span>` : ''}</div>`,
+                  )
+                  .join('')
+              : `<span class="period-empty-txt">${escapeHtml(dict.cronPeriodIdle)}</span>`
+            return `<div class="period-band${bandCls}"><div class="period-tag"><span class="period-tag-name">${escapeHtml(p.name)}</span><span class="period-tag-range">${escapeHtml(p.range)}</span></div><div class="period-rows">${rowsHtml}</div></div>`
+          })
+          .join('')
+
+        const cadenceHtml = cadenceJobs.length
+          ? `<div class="period-band"><div class="period-tag"><span class="period-tag-name">${escapeHtml(dict.cronCadenceName)}</span><span class="period-tag-range">${escapeHtml(dict.cronCadenceRange)}</span></div><div class="cadence-chips">${cadenceJobs
+              .map(
+                ({ job, isCollide }) =>
+                  `<span class="cadence-item" title="${escapeHtml(job.name)} · ${escapeHtml(job.rrule)}"><i class="cron-dot${isCollide ? ' is-collide' : ''}" aria-hidden="true"></i><span class="mono">${escapeHtml(formatCronMoment(job))}</span><span class="cadence-name">${escapeHtml(job.name)}</span></span>`,
+              )
+              .join('')}</div></div>`
+          : ''
+
+        return `<div class="period-heat-bar">${heatHtml}</div><div class="period-bands">${bandsHtml}${cadenceHtml}</div>`
+      })()
+    : ''
 
   const extraCron = auto.cronCount - (auto.cronJobs || []).length
   const noteHtml = extraCron > 0 ? `<p class="cron-note">${escapeHtml(dict.extraCron(extraCron))}</p>` : ''
@@ -1382,7 +1589,7 @@ function renderAutomationRuler(snap) {
       ${nowHtml}
       ${pinsHtml}
     </svg>
-    <div class="cron-chips">${chipsHtml}</div>
+    ${scheduleHtml}
     ${noteHtml}`
 }
 
@@ -1736,7 +1943,10 @@ async function doFix(action) {
   if (!action || fixingActions.has(action) || !api?.plugin) return
   fixingActions.add(action)
   failedFixMessages.delete(action)
-  if (snapshot) renderFindings(snapshot)
+  if (snapshot) {
+    renderHeaderAndMatrix(snapshot)
+    renderFindings(snapshot)
+  }
   try {
     const res = await api.plugin.request('doctor.fix', { action })
     if (res?.snapshot) renderAll(res.snapshot)
@@ -1745,17 +1955,26 @@ async function doFix(action) {
       showBanner('ok', res.message || dict.fixOkDefault)
     } else {
       failedFixMessages.set(action, res?.message || dict.fixErrDefault)
-      if (snapshot) renderFindings(snapshot)
+      if (snapshot) {
+        renderHeaderAndMatrix(snapshot)
+        renderFindings(snapshot)
+      }
       showBanner('err', res?.message || dict.fixErrDefault)
     }
   } catch (err) {
     const msg = err?.message || String(err)
     failedFixMessages.set(action, msg)
-    if (snapshot) renderFindings(snapshot)
+    if (snapshot) {
+      renderHeaderAndMatrix(snapshot)
+      renderFindings(snapshot)
+    }
     showBanner('err', t().fixCallErr(msg))
   } finally {
     fixingActions.delete(action)
-    if (snapshot) renderFindings(snapshot)
+    if (snapshot) {
+      renderHeaderAndMatrix(snapshot)
+      renderFindings(snapshot)
+    }
   }
 }
 
@@ -1765,6 +1984,7 @@ async function doFixAll() {
   const tri = triageFindings(snapshot)
   if (!tri.autoItems.length) return
   fixingAll = true
+  renderHeaderAndMatrix(snapshot)
   renderFindings(snapshot)
   let ok = 0
   let lastSnap = null
@@ -2012,27 +2232,58 @@ $('toggleAllBotsBtn')?.addEventListener('click', () => {
 
 $('matrixStrip')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-jump-dim]')
-  if (!btn) return
+  if (!btn || !snapshot) return
   const dimId = btn.dataset.jumpDim
   if (!dimId) return
-  const card = [...$('findingsBody').querySelectorAll('[data-dim]')].find((el) => el.dataset.dim === dimId)
-  if (card) {
-    const laterDetails = card.closest('.tier-later')
-    if (laterDetails instanceof HTMLDetailsElement && !laterDetails.open) {
-      laterTierUserPref = true
-      lastRenderedLaterOpen = true
-      laterDetails.open = true
-    }
-    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  activeInspectorDim = activeInspectorDim === dimId ? '' : dimId
+  renderHeaderAndMatrix(snapshot)
+})
+
+$('dimInspector')?.addEventListener('click', (e) => {
+  const closeBtn = e.target.closest('[data-close-inspector]')
+  if (closeBtn) {
+    activeInspectorDim = ''
+    if (snapshot) renderHeaderAndMatrix(snapshot)
     return
   }
-  const dimsDrawer = $('dimsDetails')
-  if (dimsDrawer instanceof HTMLDetailsElement) dimsDrawer.open = true
-  openDimensions.add(dimId)
-  const target = document.getElementById(`dim-${dimId}`)
-  if (target instanceof HTMLDetailsElement) {
-    target.open = true
-    target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  const fixBtn = e.target.closest('[data-fix]')
+  if (fixBtn) {
+    void doFix(fixBtn.dataset.fix)
+    return
+  }
+  const locateBtn = e.target.closest('[data-locate-dim]')
+  if (locateBtn) {
+    const dimId = locateBtn.dataset.locateDim
+    const card = [...($('findingsBody')?.querySelectorAll('[data-dim]') || [])].find((el) => el.dataset.dim === dimId)
+    activeInspectorDim = ''
+    if (snapshot) renderHeaderAndMatrix(snapshot)
+    if (card) {
+      const laterDetails = card.closest('.tier-later')
+      if (laterDetails instanceof HTMLDetailsElement && !laterDetails.open) {
+        laterTierUserPref = true
+        lastRenderedLaterOpen = true
+        laterDetails.open = true
+      }
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      return
+    }
+    const dimsDrawer = $('dimsDetails')
+    if (dimsDrawer instanceof HTMLDetailsElement) dimsDrawer.open = true
+    if (dimId) {
+      openDimensions.add(dimId)
+      const target = document.getElementById(`dim-${dimId}`)
+      if (target instanceof HTMLDetailsElement) {
+        target.open = true
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }
+    }
+  }
+})
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && activeInspectorDim) {
+    activeInspectorDim = ''
+    if (snapshot) renderHeaderAndMatrix(snapshot)
   }
 })
 

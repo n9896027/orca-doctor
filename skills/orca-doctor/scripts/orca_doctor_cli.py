@@ -326,19 +326,88 @@ def _parse_cron_minutes(expr: str) -> set[int] | None:
 
 
 def _parse_cron_schedule(expr: str) -> dict[str, Any] | None:
-    """Parse 5-field cron expression into sorted trigger minutes and hourly cadence."""
+    """Parse 5-field cron or RFC 5545 iCal RRULE into sorted trigger minutes and hourly cadence."""
     if not isinstance(expr, str):
         return None
-    parts = expr.strip().split()
+    raw = expr.strip()
+    if not raw:
+        return None
+
+    if "FREQ=" in raw.upper():
+        kv: dict[str, str] = {}
+        for part in raw.split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            kv[k.strip().upper()] = v.strip().upper()
+        freq = kv.get("FREQ", "")
+        if not freq:
+            return None
+
+        interval = 1
+        if "INTERVAL" in kv:
+            if not kv["INTERVAL"].isdigit() or int(kv["INTERVAL"]) <= 0:
+                return None
+            interval = int(kv["INTERVAL"])
+
+        mins: list[int] = [0]
+        if "BYMINUTE" in kv:
+            parsed_mins: list[int] = []
+            for tok in kv["BYMINUTE"].split(","):
+                tok = tok.strip()
+                if not tok.isdigit():
+                    return None
+                val = int(tok)
+                if not (0 <= val <= 59):
+                    return None
+                parsed_mins.append(val)
+            if not parsed_mins:
+                return None
+            mins = sorted(set(parsed_mins))
+
+        if freq == "MINUTELY":
+            return {
+                "minutes": list(range(0, 60, interval)),
+                "hourly": True,
+                "hourSpec": "*",
+            }
+        if freq == "HOURLY":
+            return {
+                "minutes": mins,
+                "hourly": True,
+                "hourSpec": "*" if interval == 1 else f"*/{interval}",
+            }
+        if freq in ("DAILY", "WEEKLY"):
+            hour_raw = kv.get("BYHOUR", "0")
+            parsed_hours: list[str] = []
+            for tok in hour_raw.split(","):
+                tok = tok.strip()
+                if not tok.isdigit():
+                    return None
+                val = int(tok)
+                if not (0 <= val <= 23):
+                    return None
+                parsed_hours.append(str(val))
+            if not parsed_hours:
+                return None
+            return {
+                "minutes": mins,
+                "hourly": False,
+                "hourSpec": ",".join(parsed_hours),
+            }
+        return None
+
+    parts = raw.split()
     if len(parts) != 5:
         return None
-    mins = _parse_cron_minutes(expr)
-    if mins is None:
+    mins_set = _parse_cron_minutes(raw)
+    if mins_set is None:
         return None
     hour_spec = parts[1].strip()
     hourly = hour_spec == "*" or hour_spec.startswith("*/")
     return {
-        "minutes": sorted(mins),
+        "minutes": sorted(mins_set),
         "hourly": hourly,
         "hourSpec": hour_spec,
     }

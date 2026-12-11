@@ -97,6 +97,18 @@ class TestOrcaDoctorCli(unittest.TestCase):
             cli._parse_cron_schedule("0 10 * * *"),
             {"minutes": [0], "hourly": False, "hourSpec": "10"},
         )
+        self.assertEqual(
+            cli._parse_cron_schedule("FREQ=DAILY;BYHOUR=9;BYMINUTE=30"),
+            {"minutes": [30], "hourly": False, "hourSpec": "9"},
+        )
+        self.assertEqual(
+            cli._parse_cron_schedule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=17;BYMINUTE=30"),
+            {"minutes": [30], "hourly": False, "hourSpec": "17"},
+        )
+        self.assertEqual(
+            cli._parse_cron_schedule("FREQ=HOURLY;INTERVAL=2;BYMINUTE=20"),
+            {"minutes": [20], "hourly": True, "hourSpec": "*/2"},
+        )
         self.assertIsNone(cli._parse_cron_schedule("invalid cron"))
 
         now_ms = int(time.time() * 1000)
