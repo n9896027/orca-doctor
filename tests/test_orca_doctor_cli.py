@@ -1504,7 +1504,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
         )
 
     def test_group_frozen_payload_audit_and_anonymized_issue_draft(self) -> None:
-        heavy_blob = "X" * (600 * 1024)
+        heavy_blob = "X" * (1100 * 1024)
         secret_sentinel = "CONFIDENTIAL_CHAT_LINE_DO_NOT_LEAK"
         records = [
             (
@@ -1573,32 +1573,50 @@ class TestOrcaDoctorCli(unittest.TestCase):
             ]
 
         with tempfile.TemporaryDirectory() as td:
-            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(1600))
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(4300))
             with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
                 findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="en")
             self.assertEqual(len(findings), 1)
             f = findings[0]
             self.assertEqual(f["severity"], "warning")
             self.assertEqual(f["groupKey"], "group-frozen-page-bloat")
-            self.assertIn("scroll-back only", f["summary"])
             self.assertFalse(f["fixable"])
             self.assertNotIn("offlineAction", f)
-            self.assertIn("scrolling back", f["title"])
-            self.assertGreaterEqual(f["metric"]["currentKb"], 1500.0)
+            self.assertIn("exceeds 4 MB", f["title"])
+            self.assertGreaterEqual(f["metric"]["currentKb"], 4096.0)
             # Title number must match the meter (no "over limit" claim below the limit)
             self.assertGreaterEqual(f["metric"]["currentKb"], f["metric"]["limitKb"])
 
-        # Total snapshot weight alone (page below the Mobile limit) is a detail line, not a finding
+        # Total snapshot weight alone (older page 2.9 MB below the 4 MiB Mobile limit) is a detail line, not a finding
         with tempfile.TemporaryDirectory() as td:
-            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(1100))
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(2900))
+            findings, details = cli._check_group_frozen_payload_bloat(paths, lang="en")
+            self.assertEqual(findings, [])
+            self.assertTrue(details)
+
+        # First-screen frozen payload at 2.7 MB (below 3 MiB warn / 4 MiB limit) is not a false alarm
+        with tempfile.TemporaryDirectory() as td:
+            first_screen_ok = [
+                (
+                    f"m-fs-{i}",
+                    {
+                        "id": f"m-fs-{i}",
+                        "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                        "text": "ok",
+                        "turns": [{"sessionId": "bot-group-member-old001", "frozenItems": [{"body": "W" * (900 * 1024)}]}],
+                    },
+                )
+                for i in range(3)
+            ]
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="OkFirstScreen", msg_records=first_screen_ok)
             findings, details = cli._check_group_frozen_payload_bloat(paths, lang="en")
             self.assertEqual(findings, [])
             self.assertTrue(details)
 
     def test_group_frozen_first_screen_self_heal_and_version_gate(self) -> None:
-        # 3 heavy frozen messages at the old end of the first screen: a few new messages push them off screen
+        # 5 heavy frozen messages at the old end of the first screen: a few new messages push them off screen
         records: list[tuple[str, dict[str, Any]]] = []
-        for i in range(3):
+        for i in range(5):
             records.append(
                 (
                     f"m-heavy-{i}",
@@ -1610,7 +1628,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
                             {
                                 "sessionId": "bot-group-member-old001",
                                 "operationId": f"179699583684{i}-bd71ab2d7ebe7b43a8378270e1c6567c",
-                                "frozenItems": [{"body": "F" * (600 * 1024)}],
+                                "frozenItems": [{"body": "F" * (900 * 1024)}],
                             }
                         ],
                     },
@@ -1621,7 +1639,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
                 f"m-{i}",
                 {"id": f"m-{i}", "groupId": "grp99999-aaaa-0000-0000-000000000000", "text": "hi", "turns": []},
             )
-            for i in range(30)
+            for i in range(25)
         ]
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_frozen_group_fixture(Path(td), group_name="HealGroup", msg_records=records)
@@ -1631,13 +1649,12 @@ class TestOrcaDoctorCli(unittest.TestCase):
             f = findings[0]
             self.assertEqual(f["severity"], "error")
             self.assertEqual(f["groupKey"], "group-frozen-bloat")
-            self.assertIn("首屏", f["title"])
-            self.assertIn("首屏超限", f["summary"])
+            self.assertIn("超手机端 4 MB 上限", f["title"])
             joined = "\n".join(f["steps"])
-            self.assertIn("继续正常聊约", joined)
+            self.assertIn("继续聊约", joined)
             self.assertIn("HealGroup", joined)
             self.assertIn("别再移出", joined)
-            self.assertIn("再正常聊约", f["hint"])
+            self.assertIn("自动恢复", f["hint"])
 
             # Adding an older-page-only bloated group in the same scan keeps its groupKey separate
             o_conn = sqlite3.connect(str(paths.orca_support_dir / "orchestration.db"))
@@ -1665,7 +1682,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
                             "id": "p-old-0",
                             "groupId": "grp88888-bbbb-0000-0000-000000000000",
                             "text": "old",
-                            "turns": [{"sessionId": "bot-group-member-old002", "frozenItems": [{"body": "W" * (1600 * 1024)}]}],
+                            "turns": [{"sessionId": "bot-group-member-old002", "frozenItems": [{"body": "W" * (4300 * 1024)}]}],
                         }
                     ),
                 ),
@@ -1792,7 +1809,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertGreaterEqual(f["freezeCheck"]["projectedKb"], cli.GROUP_FREEZE_SAFE_LAST40_KB)
             joined = "\n".join(f["steps"])
             self.assertIn("别移出", joined)
-            self.assertIn("新建一个群组", joined)
+            self.assertIn("新建群组", joined)
             self.assertNotIn("移出再加回", joined)
             self.assertNotIn("移出群聊再重新加回", f["evidence"])
 
@@ -1806,18 +1823,19 @@ class TestOrcaDoctorCli(unittest.TestCase):
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "safe")
             self.assertEqual(f["groupKey"], "group-chat-bloat")
-            self.assertIn("移出再加回", f["steps"][0])
+            self.assertIn("移出「HeavyBot」再加回", f["steps"][0])
             self.assertIn("安全", f["steps"][0])
 
     def test_group_member_bloat_blocks_removal_when_room_already_overflows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_member_freeze_fixture(
-                Path(td), member_turns_at=list(range(0, 20)), total_msgs=80, per_turn_kb=90, prior_frozen_kb=1800
+                Path(td), member_turns_at=list(range(0, 20)), total_msgs=80, per_turn_kb=90, prior_frozen_kb=4400
             )
             _dim, findings, _ = cli._check_home_chat_bloat(paths, lang="en")
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "unsafe")
-            self.assertIn("already fill", f["steps"][0])
+            self.assertIn("do not remove", f["steps"][0])
+            self.assertIn("4.3 MB", f["steps"][0])
             frozen = [x for x in findings if x["id"].startswith("group-frozen-bloat-")]
             self.assertEqual(len(frozen), 1)
 

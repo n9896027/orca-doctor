@@ -3,8 +3,11 @@
 ## [1.4.4] - 2026-12-12
 
 ### Fixed
+- **Calibrate Mobile Group Snapshot Limit to Real 4 MiB (4096 KB) Payload Cap**: Verified against Orca `v1.4.305` IPC limits (`4,194,304` bytes / 4.0 MiB in `reply_too_large`). Raised `GROUP_FROZEN_MOBILE_LAST40_ERR_KB` from `1500 KB` to `4096 KB` (with a `3072 KB` pre-warning tier and `4096 KB` scroll-back threshold), eliminating false-positive critical errors on healthy 2–3 MB groups.
 - **Always Show Version Pill in Sidebar Header**: `#versionPill` was previously overwritten with polling seconds (`15s`) in `panel/doctor.js` and hidden below `378px` in `panel/doctor.css`, making it invisible in Orca's default `366px` sidebar. It now stays visible in a clean neutral badge beside the title (`Doctor v1.4.4`) while keeping poll interval info in its tooltip.
 - **Stale Panel Reopen Guidance on Scan Timeout / Channel Close**: When the plugin is upgraded or restarted while an older panel instance remains open, clicking Scan now detects disconnected/timed-out IPC channels (28s guard) and explicitly instructs the user to click Orca's top-right `Doctor` toolbar button to close and reopen the panel.
+- **Decluttered Sidebar UI & Triage Cards**: Removed the redundant verdict box at the top of the panel, aggregated stuck/broken automation runs into compact summary chips, shortened card hints/steps to eliminate duplicate text walls, and collapsed passed client-smoothness items into a single summary line with warning-first display.
+- **Dismiss & Auto-Reopen for Non-Auto-Fixable Findings**: Added `doctor.dismissFinding` and `doctor.restoreDismissed` worker handlers with persistent storage (`doctor.dismissedFindings`). Users can mute non-auto-fixable cards from the UI, while Doctor automatically resurfaces them if a metric regrows by >= 1.5x (`>= 150%` of dismissed size) or when restored from the footer bar.
 - **Separate First-Screen Critical vs. Scroll-Back Frozen Snapshot Cards**: `_check_group_frozen_payload_bloat` now uses distinct `groupKey`s (`group-frozen-bloat` for first-screen errors vs. `group-frozen-page-bloat` for scroll-back warnings) with compact summaries and group-named self-heal steps, preventing low-urgency scroll-back warnings from mixing into critical first-screen action cards.
 
 ## [1.4.3] - 2026-12-12

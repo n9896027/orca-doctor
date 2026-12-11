@@ -33,8 +33,8 @@ let openingConsultChatId = ''
 const openDimensions = new Set()
 let autoOpenedOnLoad = false
 let optimizingAction = ''
-let optimizerSettingsAutoOpened = false
 let fixingAll = false
+let dismissBusy = false
 const openMoreKeys = new Set()
 let laterTierOpen = false
 
@@ -97,11 +97,18 @@ const I18N = {
     verdictSubLater: (n) => `${n} 件可以稍后`,
     tierAuto: 'Doctor 能代劳',
     tierLater: (n) => `可以稍后（${n}）`,
-    fixAllBtn: '全部处理',
+    fixAllBtn: '一键处理',
     fixAllBusy: '处理中…',
     fixAllDone: (ok, total) => `已处理 ${ok}/${total} 件`,
-    howTo: '怎么做',
-    more: '详情',
+    howTo: '更多',
+    more: '更多',
+    dismissBtn: '忽略',
+    dismissBusy: '…',
+    dismissErr: (e) => `忽略失败：${e}`,
+    dismissedBar: (n) => `已忽略 ${n} 项`,
+    restoreDismissedBtn: '恢复显示',
+    autoSumStuck: (n) => `清理 ${n} 个卡死自动化运行`,
+    autoSumRerun: (n) => `重跑 ${n} 个失败自动化`,
     rowLimit: (cur, lim) => `${cur} / 上限 ${lim}`,
     rowLater: '可稍后',
     moreRows: (n) => `还有 ${n} 项`,
@@ -211,6 +218,8 @@ const I18N = {
     optOnlineLean: '暂无可在线一键清理的冗余项（旧日志/闲置仓/滞留终端均为 0）。',
     optSettingsWarnSummary: (w, tot) => `客户端流畅度设置核查：${w}/${tot} 项建议调整（改后自动变绿）`,
     optSettingsOkSummary: (tot) => `客户端流畅度设置核查：${tot}/${tot} 项已达推荐状态`,
+    optSettingsOtherOk: (n) => `✓ 其余 ${n} 项已达推荐状态`,
+    optSettingsAllOk: (n) => `✓ 全部 ${n} 项已达推荐状态`,
     optSettingCur: '当前',
     optSettingRec: '建议',
     optOkDefault: '安全优化已完成并复检。',
@@ -281,8 +290,15 @@ const I18N = {
     fixAllBtn: 'Fix all',
     fixAllBusy: 'Fixing…',
     fixAllDone: (ok, total) => `Handled ${ok}/${total}`,
-    howTo: 'How to fix',
-    more: 'Details',
+    howTo: 'More',
+    more: 'More',
+    dismissBtn: 'Dismiss',
+    dismissBusy: '…',
+    dismissErr: (e) => `Failed to dismiss: ${e}`,
+    dismissedBar: (n) => `${n} dismissed`,
+    restoreDismissedBtn: 'Restore',
+    autoSumStuck: (n) => `Clear ${n} stuck automation run${n > 1 ? 's' : ''}`,
+    autoSumRerun: (n) => `Rerun ${n} failed automation${n > 1 ? 's' : ''}`,
     rowLimit: (cur, lim) => `${cur} / limit ${lim}`,
     rowLater: 'can wait',
     moreRows: (n) => `${n} more`,
@@ -392,6 +408,8 @@ const I18N = {
     optOnlineLean: 'No safe online cleanups pending (rotated logs, stale repos & reclaimable workers are clear).',
     optSettingsWarnSummary: (w, tot) => `Client Performance Settings: ${w}/${tot} recommended to tune (auto-updates)`,
     optSettingsOkSummary: (tot) => `Client Performance Settings: ${tot}/${tot} optimal`,
+    optSettingsOtherOk: (n) => `✓ ${n} other setting${n > 1 ? 's' : ''} optimal`,
+    optSettingsAllOk: (n) => `✓ All ${n} settings optimal`,
     optSettingCur: 'Now',
     optSettingRec: 'Target',
     optOkDefault: 'Safe optimization complete and re-verified.',
@@ -705,47 +723,45 @@ function consultActionsHtml(f, snap) {
   return { actionHtml, confirmHtml, consultFailMsg }
 }
 
-function renderVerdict(tri, total) {
-  const dict = t()
-  const nYou = tri.you.length
-  const nAuto = tri.autoItems.length
-  const nLater = tri.later.length
-  let tone = 'ok'
-  let headline = dict.verdictAllClear
-  const subs = []
-  if (nYou) {
-    tone = 'err'
-    headline = dict.verdictYou(nYou)
-    if (nAuto) subs.push(dict.verdictSubAuto(nAuto))
-    if (nLater) subs.push(dict.verdictSubLater(nLater))
-  } else if (nAuto) {
-    tone = 'auto'
-    headline = dict.verdictAuto(nAuto)
-    if (nLater) subs.push(dict.verdictSubLater(nLater))
-  } else if (nLater) {
-    tone = 'calm'
-    headline = dict.verdictLater(nLater)
+function summarizeAutoItems(autoItems, dict) {
+  let stuckCount = 0
+  let rerunCount = 0
+  const ordered = []
+  for (const item of autoItems) {
+    const act = String(item.action || '')
+    if (act.startsWith('cancel_stuck_automation_run:')) {
+      if (stuckCount === 0) ordered.push({ kind: 'stuck' })
+      stuckCount += 1
+    } else if (act.startsWith('rerun_automation:')) {
+      if (rerunCount === 0) ordered.push({ kind: 'rerun' })
+      rerunCount += 1
+    } else {
+      ordered.push({ kind: 'single', label: item.label })
+    }
   }
-  if (!total && !nAuto) tone = 'ok'
-  return `
-    <div class="verdict is-${tone}">
-      <span class="verdict-dot" aria-hidden="true"></span>
-      <span class="verdict-text"><strong>${escapeHtml(headline)}</strong>${subs.length ? `<span class="verdict-sub">${escapeHtml(subs.join(' · '))}</span>` : ''}</span>
-    </div>`
+  return ordered.map((entry) => {
+    if (entry.kind === 'stuck') return dict.autoSumStuck(stuckCount)
+    if (entry.kind === 'rerun') return dict.autoSumRerun(rerunCount)
+    return entry.label
+  })
 }
 
 function renderAutoTier(tri) {
   const dict = t()
   if (!tri.autoItems.length) return ''
-  const shown = tri.autoItems.slice(0, 3).map((a) => a.label)
-  const extra = tri.autoItems.length - shown.length
+  const lines = summarizeAutoItems(tri.autoItems, dict)
+  const shown = lines.slice(0, 3)
+  const extra = lines.length - shown.length
   const busy = fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
   return `
     <section class="tier tier-auto">
       <div class="tier-row">
         <div class="tier-main">
           <span class="tier-label">${escapeHtml(dict.tierAuto)}</span>
-          <span class="tier-line">${escapeHtml(shown.join(' · '))}${extra > 0 ? escapeHtml(` · ${dict.moreRows(extra)}`) : ''}</span>
+          <ul class="tier-auto-list">
+            ${shown.map((lbl) => `<li>${escapeHtml(lbl)}</li>`).join('')}
+            ${extra > 0 ? `<li class="is-more">${escapeHtml(dict.moreRows(extra))}</li>` : ''}
+          </ul>
         </div>
         <button type="button" class="btn btn-primary btn-compact" data-fix-all="1" ${busy ? 'disabled' : ''}>${escapeHtml(busy ? dict.fixAllBusy : dict.fixAllBtn)}</button>
       </div>
@@ -785,7 +801,7 @@ function detailsHtml(g, snap, label, openByDefault) {
     ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consult.consultFailMsg))}</span>`
     : ''
   const buttons = [
-    steps.length ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
+    steps.length > 1 ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
     issueDraft ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-issue="${escapeHtml(g.key)}">${escapeHtml(dict.copyIssue)}</button>` : '',
     consult.actionHtml,
   ]
@@ -808,27 +824,33 @@ function detailsHtml(g, snap, label, openByDefault) {
 function groupTitleOf(g) {
   const dict = t()
   if (g.items.length > 1) return `${g.lead.groupTitle || g.lead.title} · ${dict.groupCount(g.items.length)}`
-  return g.lead.groupTitle && String(g.lead.groupKey || '').startsWith('group-chat-bloat') ? g.lead.groupTitle : g.lead.title
+  return g.lead.title
 }
 
-function countBadge(g) {
+function dismissBtnHtml(g) {
   const dict = t()
-  const w = g.items.length - g.errorCount
-  return dict.countBadge(g.errorCount, w)
+  const ids = g.items.filter((f) => !f.fixable && f.id).map((f) => f.id)
+  if (!ids.length) return ''
+  return `<button type="button" class="btn btn-ghost btn-compact tri-dismiss-btn" data-dismiss-ids="${escapeHtml(ids.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissBtn)}</button>`
 }
 
 function renderYouCard(g, snap) {
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
+  const m = g.items.length === 1 ? g.lead.metric : null
+  const metricLine =
+    m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0
+      ? `<span class="tri-single-metric">${escapeHtml(dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)))}</span>`
+      : ''
   return `
     <article class="tri-card is-you">
       <div class="tri-card-top">
         <h3 class="tri-title">${escapeHtml(groupTitleOf(g))}</h3>
-        <span class="tri-badge">${escapeHtml(countBadge(g))}</span>
+        ${dismissBtnHtml(g)}
       </div>
-      ${g.lead.hint ? `<p class="tri-hint">${escapeHtml(g.lead.hint)}</p>` : ''}
-      ${rowsHtml(g, 4)}
-      ${detailsHtml(g, snap, dict.howTo, isOpen)}
+      ${g.lead.hint || metricLine ? `<p class="tri-hint">${escapeHtml(g.lead.hint || '')}${metricLine}</p>` : ''}
+      ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
+      ${detailsHtml(g, snap, dict.more, isOpen)}
     </article>`
 }
 
@@ -843,8 +865,10 @@ function renderLaterTier(tri, snap) {
         <div class="tri-later-item">
           <div class="tri-later-head">
             <span class="tri-later-title">${escapeHtml(groupTitleOf(g))}</span>
+            ${dismissBtnHtml(g)}
           </div>
           ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
+          ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
           ${detailsHtml(g, snap, dict.more, isOpen)}
         </div>`
     })
@@ -856,18 +880,69 @@ function renderLaterTier(tri, snap) {
     </details>`
 }
 
+function renderDismissedFooter(count) {
+  const dict = t()
+  if (!count) return ''
+  return `
+    <div class="dismissed-bar">
+      <span>${escapeHtml(dict.dismissedBar(count))}</span>
+      <button type="button" class="btn-link" data-restore-dismissed="1" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.restoreDismissedBtn)}</button>
+    </div>`
+}
+
 function renderFindings(snap) {
   const dict = t()
   const meta = $('findingsMeta')
   const listEl = $('findingsBody')
   const total = snap.findings.length
+  const dismissedCount = Number(snap.dismissedCount) || 0
   const tri = triageFindings(snap)
   meta.textContent = total ? dict.findingsTotal(total) : dict.findingsNone
+
+  if (!tri.autoItems.length && !tri.you.length && !tri.later.length) {
+    listEl.innerHTML = `
+      <div class="verdict is-ok">
+        <span class="verdict-dot" aria-hidden="true"></span>
+        <span class="verdict-text"><strong>${escapeHtml(dict.verdictAllClear)}</strong></span>
+        ${dismissedCount > 0 ? `<button type="button" class="btn-link verdict-restore" data-restore-dismissed="1" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(`${dict.dismissedBar(dismissedCount)} · ${dict.restoreDismissedBtn}`)}</button>` : ''}
+      </div>`
+    return
+  }
 
   const youHtml = tri.you.length
     ? `<section class="tier tier-you">${tri.you.map((g) => renderYouCard(g, snap)).join('')}</section>`
     : ''
-  listEl.innerHTML = renderVerdict(tri, total) + renderAutoTier(tri) + youHtml + renderLaterTier(tri, snap)
+  listEl.innerHTML = renderAutoTier(tri) + youHtml + renderLaterTier(tri, snap) + renderDismissedFooter(dismissedCount)
+}
+
+async function doDismissFindings(ids) {
+  if (dismissBusy || !api?.plugin || !ids?.length) return
+  dismissBusy = true
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.dismissFinding', { ids })
+    if (res?.snapshot) renderAll(res.snapshot)
+  } catch (err) {
+    showBanner('err', t().dismissErr(err?.message || err))
+  } finally {
+    dismissBusy = false
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
+async function doRestoreDismissed() {
+  if (dismissBusy || !api?.plugin) return
+  dismissBusy = true
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.restoreDismissed')
+    if (res?.snapshot) renderAll(res.snapshot)
+  } catch (err) {
+    showBanner('err', t().dismissErr(err?.message || err))
+  } finally {
+    dismissBusy = false
+    if (snapshot) renderFindings(snapshot)
+  }
 }
 
 async function doFixAll() {
@@ -1526,7 +1601,7 @@ function renderOptimizer(snap) {
 
   const summaryEl = $('optimizerSummary')
   if (summaryEl) {
-    summaryEl.textContent = opt.summary || ''
+    summaryEl.hidden = true
   }
 
   const actions = Array.isArray(opt.autoActions) ? opt.autoActions : []
@@ -1566,43 +1641,19 @@ function renderOptimizer(snap) {
 
   const actList = $('optimizerActionsList')
   if (actList) {
-    if (!actions.length) {
-      actList.innerHTML = `<div class="opt-lean-bar"><span class="all-clear-dot" aria-hidden="true"></span><span>${escapeHtml(dict.optOnlineLean)}</span></div>`
-    } else {
-      actList.innerHTML = actions
-        .map((a) => {
-          const isThisBusy = optimizingAction === a.action || optimizingAction === 'optimize_all:safe'
-          const revTag = a.reversible ? `<span class="opt-rev-tag">${escapeHtml(dict.optReversible)}</span>` : ''
-          const btnTxt = isThisBusy ? dict.optStepBusy : dict.optStepRun
-          return `
-            <div class="opt-action-row">
-              <div class="opt-action-info">
-                <div class="opt-action-title-row">
-                  <span class="opt-action-title">${escapeHtml(a.title)}</span>
-                  ${revTag}
-                </div>
-                <p class="opt-action-detail">${escapeHtml(a.detail)}</p>
-              </div>
-              <button type="button" class="btn btn-secondary opt-step-btn" data-opt-action="${escapeHtml(a.action)}" ${busy ? 'disabled' : ''}>${escapeHtml(btnTxt)}</button>
-            </div>
-          `
-        })
-        .join('')
-    }
+    actList.hidden = true
+    actList.innerHTML = ''
   }
 
   const checks = Array.isArray(opt.settingChecks) ? opt.settingChecks : []
-  const warnCnt = checks.filter((c) => c.status === 'warn').length
-  const detailsEl = $('optimizerSettingsDetails')
+  const warnChecks = checks.filter((c) => c.status === 'warn')
+  const warnCnt = warnChecks.length
+  const okCnt = checks.length - warnCnt
   const summaryTextEl = $('optimizerSettingsSummaryText')
   const settingsListEl = $('optimizerSettingsList')
   if (summaryTextEl) {
     summaryTextEl.textContent =
       warnCnt > 0 ? dict.optSettingsWarnSummary(warnCnt, checks.length) : dict.optSettingsOkSummary(checks.length)
-  }
-  if (detailsEl && !optimizerSettingsAutoOpened) {
-    detailsEl.open = warnCnt > 0
-    optimizerSettingsAutoOpened = true
   }
 
   const toolbarEl = $('optimizerSettingsToolbar')
@@ -1621,29 +1672,28 @@ function renderOptimizer(snap) {
   }
 
   if (settingsListEl) {
-    settingsListEl.innerHTML = checks
+    const warnHtml = warnChecks
       .map((c) => {
-        const isWarn = c.status === 'warn'
-        const dotCls = isWarn ? 'is-warn' : 'is-ok'
-        const glyph = isWarn ? '!' : '✓'
-        const recHtml = isWarn
-          ? `<div class="opt-setting-rec">${escapeHtml(dict.optSettingRec)}: ${escapeHtml(c.recommended)}</div>`
-          : ''
         return `
-          <div class="opt-setting-row ${dotCls}">
-            <span class="opt-setting-glyph ${dotCls}" aria-hidden="true">${glyph}</span>
+          <div class="opt-setting-row is-warn">
+            <span class="opt-setting-glyph is-warn" aria-hidden="true">!</span>
             <div class="opt-setting-body">
               <div class="opt-setting-top">
                 <span class="opt-setting-title">${escapeHtml(c.title)}</span>
                 <span class="opt-setting-cur">${escapeHtml(c.current)}</span>
               </div>
-              ${recHtml}
+              <div class="opt-setting-rec">${escapeHtml(dict.optSettingRec)}: ${escapeHtml(c.recommended)}</div>
               <div class="opt-setting-path">${escapeHtml(c.path)}</div>
             </div>
           </div>
         `
       })
       .join('')
+    const okNoteHtml =
+      okCnt > 0
+        ? `<p class="opt-settings-ok-note">${escapeHtml(warnCnt > 0 ? dict.optSettingsOtherOk(okCnt) : dict.optSettingsAllOk(okCnt))}</p>`
+        : ''
+    settingsListEl.innerHTML = warnHtml + okNoteHtml
   }
 }
 
@@ -1968,11 +2018,6 @@ if ($('optimizerActionsList')) {
     }
   })
 }
-if ($('optimizerSettingsDetails')) {
-  $('optimizerSettingsDetails').addEventListener('toggle', () => {
-    optimizerSettingsAutoOpened = true
-  })
-}
 if ($('optimizerSettingsToolbar')) {
   $('optimizerSettingsToolbar').addEventListener('click', (e) => {
     const copyBtn = e.target.closest('[data-copy-settings]')
@@ -2029,6 +2074,18 @@ $('findingsBody').addEventListener('click', (e) => {
   const fixAllBtn = e.target.closest('[data-fix-all]')
   if (fixAllBtn) {
     void doFixAll()
+    return
+  }
+  const dismissBtn = e.target.closest('[data-dismiss-ids]')
+  if (dismissBtn) {
+    const raw = dismissBtn.dataset.dismissIds || ''
+    const ids = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    if (ids.length) void doDismissFindings(ids)
+    return
+  }
+  const restoreBtn = e.target.closest('[data-restore-dismissed]')
+  if (restoreBtn) {
+    void doRestoreDismissed()
     return
   }
   const copyStepsBtn = e.target.closest('[data-copy-steps]')

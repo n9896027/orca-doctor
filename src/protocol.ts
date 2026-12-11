@@ -308,7 +308,13 @@ export interface DoctorSnapshot {
   dimensions: DoctorDimension[]
   proposeBotRequestedAt?: number | null
   consultedFindings?: Record<string, DoctorConsultRecord>
+  dismissedCount?: number
   cliCommand?: string
+}
+
+export interface DoctorDismissedRecord {
+  dismissedAt: number
+  metricKb?: number | null
 }
 
 export interface DoctorConsultRecord {
@@ -370,6 +376,13 @@ declare module 'orca' {
     'doctor.openConsultChat': { input: { targetBot: string; chatId: string }; output: DoctorOpenConsultChatResponse }
     'doctor.proposeBot': { output: DoctorProposeBotResponse }
     'doctor.testAlert': { output: DoctorTestAlertResponse }
+    'doctor.dismissFinding': {
+      input: { ids?: string[]; id?: string }
+      output: { ok: boolean; dismissedCount: number; snapshot: DoctorSnapshot | null }
+    }
+    'doctor.restoreDismissed': {
+      output: { ok: boolean; dismissedCount: number; snapshot: DoctorSnapshot | null }
+    }
   }
   interface PluginPanelEvents {
     'doctor.updated': { snapshot: DoctorSnapshot }
