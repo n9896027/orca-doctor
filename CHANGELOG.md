@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.4.3] - 2026-12-12
+
+### Fixed
+- **No More "Remove and Re-add" That Breaks Mobile**: Removing a group member makes Orca freeze that member's turn records into the group's messages (`turns[].frozenItems`), and Orca (verified through v1.4.305) does not strip them when a room opens. Doctor used to advise "remove and re-add" for every bloated member, which could push the room's Mobile first screen over the limit and then raise a new snapshot error. Doctor now estimates, per room, how large the Mobile first screen gets after removal (journal size of the member's turns on that screen × 2), sums every flagged member in the same room, and only advises removal when the result stays under 1000 KB. Otherwise, or when the room already overflows, it says not to remove and to create a new group with the same bots (`groupKey: group-chat-bloat-freeze-risk`, `freezeCheck` on the finding).
+- **Frozen Snapshot Severity Matches What Mobile Loads**: Only the first screen (newest 40 messages of a room) is an error. A heavy older "load earlier" page is a warning ("opens on Mobile, scrolling back may fail"). Total snapshot weight alone is a detail line. Titles now always agree with the meter, so a group under the limit is no longer shown as over the limit.
+
+### Added
+- **Self-Heal Estimate**: For an overflowing first screen, Doctor computes how many ordinary new messages push the snapshots off screen. Up to 30 messages, the first step is "keep chatting, Mobile recovers by itself"; otherwise it recommends a new group. Every snapshot card also says not to remove more members from that group.
+- **Orca Version Gate**: The installed Orca version is recorded in the evidence. On an Orca newer than the last verified release (1.4.305), a first-screen overflow drops to a warning with a note to recheck on Mobile.
+- `skills/orca-doctor/references/orca-internals.md` documents the removal → `frozenItems` mechanism for consults.
+
 ## [1.4.2] - 2026-12-10
 
 ### Removed

@@ -806,7 +806,7 @@ function detailsHtml(g, snap, label, openByDefault) {
 function groupTitleOf(g) {
   const dict = t()
   if (g.items.length > 1) return `${g.lead.groupTitle || g.lead.title} · ${dict.groupCount(g.items.length)}`
-  return g.lead.groupTitle && g.lead.groupKey === 'group-chat-bloat' ? g.lead.groupTitle : g.lead.title
+  return g.lead.groupTitle && String(g.lead.groupKey || '').startsWith('group-chat-bloat') ? g.lead.groupTitle : g.lead.title
 }
 
 function countBadge(g) {
@@ -1666,7 +1666,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.4.2'
+    const ver = snap.pluginVersion || '1.4.3'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)

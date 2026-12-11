@@ -18,10 +18,10 @@ Install and enable the Orca plugin n9896027/orca-doctor
 orca plugin install n9896027/orca-doctor
 ```
 
-最新正式版 / Latest release: [v1.4.2](https://github.com/n9896027/orca-doctor/releases/tag/v1.4.2)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
+最新正式版 / Latest release: [v1.4.3](https://github.com/n9896027/orca-doctor/releases/tag/v1.4.3)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.2-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.3-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -42,13 +42,16 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.4.2 (2026-12-10)
+### What's New in v1.4.3 (2026-12-12)
 
-#### Removed
-- **Strict Read-Only SQLite Compliance (#10)**: Removed all direct writes to Orca's private SQLite databases (`orchestration.db` and `profile-state.db`) as well as the `osascript` quit/relaunch helpers (`prune-group-frozen`, `tune-settings`, `doctor.pruneGroupFrozen`, `doctor.tuneSettings`, and the `tuneSettings` command) to comply with Orca community plugin directory policy.
+#### Fixed
+- **No More "Remove and Re-add" That Breaks Mobile**: Removing a group member makes Orca freeze that member's turn records into the group's messages (`turns[].frozenItems`), and Orca (verified through v1.4.305) does not strip them when a room opens. Doctor used to advise "remove and re-add" for every bloated member, which could push the room's Mobile first screen over the limit and then raise a new snapshot error. Doctor now estimates, per room, how large the Mobile first screen gets after removal (journal size of the member's turns on that screen × 2), sums every flagged member in the same room, and only advises removal when the result stays under 1000 KB. Otherwise, or when the room already overflows, it says not to remove and to create a new group with the same bots (`groupKey: group-chat-bloat-freeze-risk`, `freezeCheck` on the finding).
+- **Frozen Snapshot Severity Matches What Mobile Loads**: Only the first screen (newest 40 messages of a room) is an error. A heavy older "load earlier" page is a warning ("opens on Mobile, scrolling back may fail"). Total snapshot weight alone is a detail line. Titles now always agree with the meter, so a group under the limit is no longer shown as over the limit.
 
-#### Changed
-- **Read-Only `frozenItems` & Settings Audits with Guided Recovery**: `_check_group_frozen_payload_bloat` and the 6-item client performance settings check remain strictly read-only, surfacing the anonymized upstream issue draft, exact Orca Settings menu paths, a one-click checklist copy button, and safe desktop group replacement steps so users can adjust settings or recover Mobile loads inside Orca without out-of-band DB mutations.
+#### Added
+- **Self-Heal Estimate**: For an overflowing first screen, Doctor computes how many ordinary new messages push the snapshots off screen. Up to 30 messages, the first step is "keep chatting, Mobile recovers by itself"; otherwise it recommends a new group. Every snapshot card also says not to remove more members from that group.
+- **Orca Version Gate**: The installed Orca version is recorded in the evidence. On an Orca newer than the last verified release (1.4.305), a first-screen overflow drops to a warning with a note to recheck on Mobile.
+- `skills/orca-doctor/references/orca-internals.md` documents the removal → `frozenItems` mechanism for consults.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
@@ -145,6 +148,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 ### 最近更新
 
+- **`v1.4.3` 不再让「移出再加回」撑爆手机端**：Orca 移出群成员时会把它的工具记录冻结进群消息（`frozenItems`），打开群聊时不裁剪（核验至 Orca 1.4.305）。Doctor 现在先按房间预估移出后的手机首屏体积，低于 1000 KB 才建议「移出再加回」，否则改为建议新建群组；已有冻结快照只在首屏超限时报故障，旧消息翻页超限降为可稍后，并估算再聊多少条手机端会自动恢复。Orca 升级到更新版本后，首屏超限项自动降为提醒并提示复核。
 - **`v1.4.2` 严格只读合规版 & `frozenItems` 手机超限预检**：全面移除对 Orca 私有 SQLite（`orchestration.db` / `profile-state.db`）的离线直写与退出重拉辅助函数（`#10`）；保留只读的移群归档快照 `frozenItems` 手机超限检测（提供匿名上游 Issue 草稿与桌面端新建群组恢复指引）和 6 项客户端流畅度设置核查（附精确设置菜单路径与一键复制清单）。
 - **`v1.4.0` 先分拣、少决策**：异常队列顶部只给一句结论（如「需要你处理 1 件 · Doctor 能代劳 1 件 · 1 件可以稍后」），下面分三层：**Doctor 能代劳**（一个「全部处理」按钮）、**需要你动手**（默认展开，每个问题一行加一句怎么做）、**可以稍后**（默认收起）。所有群会话过大合成一张卡，步骤、证据和会诊都收在「怎么做 / 详情」里。
 - **`v1.3.0` 从「看病」到「治病」**：

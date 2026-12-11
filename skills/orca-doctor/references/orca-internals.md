@@ -39,3 +39,11 @@
 - 当前 Orca（v1.4.292）`orca bot chats` 仅支持 `list`/`open`，Plugin Host API 仅支持 `terminal.close`，**无法通过 CLI 或插件静默批量关闭历史支线聊天**。防堆积应优先改为在自动化 Prompt 里复用固定 `--chat <sessionId>`。
 - 对原生 Chat 会话（`orca_session_id:...`）禁止调用 `terminal.focus`，应调 `workspace.open` 打开对应 Bot 工作区。
 - Codex 全局 `~/.codex/config.toml` 的 `[mcp_servers.<name>]` 会被 Codex Bot 静态名录展示，但 Codex 运行时实际遵从各自节下的 `enabled = false` 门禁（通过 `codex mcp list --json` 仅抽查 `(name, enabled)` 验真）。
+
+## 5. 群成员「移出再加回」与 `frozenItems`（核验至 Orca v1.4.305）
+
+- **移出成员会冻结它的工具记录**：群设置里移出一个成员时，Orca（`bot-groups` 的成员变更路径）会遍历该群所有消息，把属于这个成员会话的每个 turn 标记 `revoked: true`，并把该 turn 的 journal 条目整份写入 `bot_group_messages.record.turns[].frozenItems`。实测冻结体积约为该成员同一批 turn 的 `payload_json + output_blob` 的 1.4～1.9 倍。
+- **打开群聊不裁剪 `frozenItems`**：首屏读取（`listBotGroupRoomMessages`，按房间取最新 40 条）和「加载更早」翻页都返回完整记录；只有增量回复唤醒路径会在超过 512 KB 时裁掉 `frozenItems`。所以移出一个近期很活跃的重会话成员，会让手机端首屏超限，报 `BridgeReplyUndeliverableError (reply-too-large)`。
+- **只有首屏 40 条决定手机端能否打开**：冻结快照落在更老的消息里时，手机端照常能打开，只是往上翻到那一页可能报错；冻结快照总量本身不影响打开。
+- **安全替代**：新建群组拉入同样的 Bot（每个成员都是新会话，旧群不会被改写）；删除整个群组会直接删消息，也不会产生冻结快照。已超限的群只要再产生足够多的普通消息，冻结快照就会被挤出首屏。
+- **Doctor 的处理**：建议「移出再加回」之前先按房间预估移出后的首屏体积（低于 1000 KB 才建议），已超限或预估超限时改为建议新建群组；已有的冻结快照按「首屏 / 翻页」分级，并给出自动恢复所需的大致消息数。Orca 升级到更新版本后，首屏超限项降为提醒并提示复核。
