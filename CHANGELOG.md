@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.4] - 2026-12-12
+
+### Fixed
+- **Always Show Version Pill in Sidebar Header**: `#versionPill` was previously overwritten with polling seconds (`15s`) in `panel/doctor.js` and hidden below `378px` in `panel/doctor.css`, making it invisible in Orca's default `366px` sidebar. It now stays visible in a clean neutral badge beside the title (`Doctor v1.4.4`) while keeping poll interval info in its tooltip.
+- **Stale Panel Reopen Guidance on Scan Timeout / Channel Close**: When the plugin is upgraded or restarted while an older panel instance remains open, clicking Scan now detects disconnected/timed-out IPC channels (28s guard) and explicitly instructs the user to click Orca's top-right `Doctor` toolbar button to close and reopen the panel.
+- **Separate First-Screen Critical vs. Scroll-Back Frozen Snapshot Cards**: `_check_group_frozen_payload_bloat` now uses distinct `groupKey`s (`group-frozen-bloat` for first-screen errors vs. `group-frozen-page-bloat` for scroll-back warnings) with compact summaries and group-named self-heal steps, preventing low-urgency scroll-back warnings from mixing into critical first-screen action cards.
+
 ## [1.4.3] - 2026-12-12
 
 ### Fixed

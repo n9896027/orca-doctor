@@ -1206,6 +1206,12 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
         )
 
         if is_first:
+            group_key = "group-frozen-bloat"
+            group_title = tr(
+                lang,
+                "移出成员留下的冻结快照，影响手机首屏",
+                "Frozen snapshots from removed members block Mobile open",
+            )
             title = tr(
                 lang,
                 f"群聊「{safe_gname}」手机端打不开：首屏 {_fmt_size_kb(first_kb)} 超限",
@@ -1213,16 +1219,16 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
             )
             summary = tr(
                 lang,
-                f"{safe_gname} · 首屏 {_fmt_size_kb(first_kb)}（冻结快照占 {_fmt_size_kb(first_frozen_kb)}）",
-                f"{safe_gname} · first screen {_fmt_size_kb(first_kb)} ({_fmt_size_kb(first_frozen_kb)} snapshots)",
+                f"{safe_gname} · 首屏超限",
+                f"{safe_gname} · first screen",
             )
             if can_self_heal:
                 steps = [
                     cause_step,
                     tr(
                         lang,
-                        f"最省事：继续在这个群正常聊约 {heal} 条，冻结快照会被挤出首屏，手机端自动恢复，无需任何操作",
-                        f"Easiest: keep chatting in this group for about {heal} messages; the snapshots scroll off the "
+                        f"最省事：在群「{safe_gname}」继续正常聊约 {heal} 条，冻结快照会被挤出首屏，手机端自动恢复，无需任何操作",
+                        f'Easiest: keep chatting in "{safe_gname}" for about {heal} messages; the snapshots scroll off the '
                         f"first screen and Mobile recovers by itself",
                     ),
                     tr(
@@ -1241,8 +1247,6 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
                 )
             else:
                 steps = [cause_step, new_group_step, no_more_removal, issue_step]
-                hint = None
-            if hint is None:
                 hint = tr(
                     lang,
                     "移出成员留下的冻结快照撑爆了手机首屏：新建群组拉入同样 Bot 即可恢复，别再移出这些群的成员",
@@ -1251,6 +1255,12 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
                 )
             metric = {"currentKb": first_kb, "limitKb": limit_kb}
         else:
+            group_key = "group-frozen-page-bloat"
+            group_title = tr(
+                lang,
+                "群聊旧消息翻页快照偏大（手机端能打开）",
+                "Older group pages carry large snapshots (Mobile opens fine)",
+            )
             title = tr(
                 lang,
                 f"群聊「{safe_gname}」手机端往上翻旧消息可能报错（最重一页 {_fmt_size_kb(page_kb)}）",
@@ -1258,8 +1268,8 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
             )
             summary = tr(
                 lang,
-                f"{safe_gname} · 首屏 {_fmt_size_kb(first_kb)} 正常，最重一页 {_fmt_size_kb(page_kb)}",
-                f"{safe_gname} · first screen {_fmt_size_kb(first_kb)} OK, heaviest page {_fmt_size_kb(page_kb)}",
+                f"{safe_gname} · 仅翻旧页",
+                f"{safe_gname} · scroll-back only",
             )
             steps = [
                 tr(
@@ -1294,12 +1304,8 @@ def _check_group_frozen_payload_bloat(paths: DoctorPaths, lang: str = "zh") -> t
                 "fixable": False,
                 "fixAction": None,
                 "fixLabel": None,
-                "groupKey": "group-frozen-bloat",
-                "groupTitle": tr(
-                    lang,
-                    "移出成员留下的冻结快照，影响手机端",
-                    "Frozen snapshots from removed members affect Mobile",
-                ),
+                "groupKey": group_key,
+                "groupTitle": group_title,
                 "title": title,
                 "summary": summary,
                 "hint": hint,

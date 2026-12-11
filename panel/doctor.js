@@ -184,6 +184,7 @@ const I18N = {
     dimNoDetails: '无额外明细',
     rescanOk: (p, t) => `已完成全量体检（${p}/${t} 通过）。`,
     rescanErr: (e) => `体检失败：${e}`,
+    panelReloadHint: '插件已在后台更新或重启：请点 Orca 窗口右上角「Doctor」按钮关闭面板，再点一次重新打开。',
     fixOkDefault: '修复成功并已复检。',
     fixErrDefault: '修复失败，请检查日志或重试。',
     fixCallErr: (e) => `修复调用异常：${e}`,
@@ -364,6 +365,7 @@ const I18N = {
     dimNoDetails: 'No extra details',
     rescanOk: (p, t) => `Full audit complete (${p}/${t} passed).`,
     rescanErr: (e) => `Audit failed: ${e}`,
+    panelReloadHint: 'Plugin was updated or restarted: click the "Doctor" button in Orca’s top-right toolbar to close this panel, then click it again to reopen.',
     fixOkDefault: 'Fix applied and re-verified.',
     fixErrDefault: 'Fix failed. Check logs or retry.',
     fixCallErr: (e) => `Fix invocation failed: ${e}`,
@@ -1666,11 +1668,11 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.4.3'
+    const ver = snap.pluginVersion || '1.4.4'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
-    verEl.textContent = `${interval}s`
+    verEl.textContent = `v${ver}`
     verEl.classList.toggle('is-slow', !isFast)
     verEl.title = `Doctor for Orca v${ver} · ${rateTxt}`
   }
@@ -1738,13 +1740,21 @@ async function doRescan() {
   const btn = $('rescanBtn')
   btn.disabled = true
   btn.textContent = dict.rescanBusy
+  let timer = null
   try {
-    const next = await api.plugin.request('doctor.rescan')
+    const rescanPromise = api.plugin.request('doctor.rescan')
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), 28000)
+    })
+    const next = await Promise.race([rescanPromise, timeoutPromise])
     renderAll(next)
     showBanner('ok', t().rescanOk(next.summary.passedDimensions, next.summary.totalDimensions))
   } catch (err) {
-    showBanner('err', t().rescanErr(err?.message || err))
+    const msg = String(err?.message || err || '')
+    const staleChannel = /channel|disposed|closed|disconnected|not running|timeout/i.test(msg)
+    showBanner('err', staleChannel ? t().panelReloadHint : t().rescanErr(msg))
   } finally {
+    if (timer) clearTimeout(timer)
     scanning = false
     btn.disabled = false
     btn.textContent = t().rescanBtn

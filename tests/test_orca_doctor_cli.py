@@ -1579,6 +1579,8 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             f = findings[0]
             self.assertEqual(f["severity"], "warning")
+            self.assertEqual(f["groupKey"], "group-frozen-page-bloat")
+            self.assertIn("scroll-back only", f["summary"])
             self.assertFalse(f["fixable"])
             self.assertNotIn("offlineAction", f)
             self.assertIn("scrolling back", f["title"])
@@ -1628,11 +1630,63 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             f = findings[0]
             self.assertEqual(f["severity"], "error")
+            self.assertEqual(f["groupKey"], "group-frozen-bloat")
             self.assertIn("首屏", f["title"])
+            self.assertIn("首屏超限", f["summary"])
             joined = "\n".join(f["steps"])
-            self.assertIn("继续在这个群正常聊约", joined)
+            self.assertIn("继续正常聊约", joined)
+            self.assertIn("HealGroup", joined)
             self.assertIn("别再移出", joined)
             self.assertIn("再正常聊约", f["hint"])
+
+            # Adding an older-page-only bloated group in the same scan keeps its groupKey separate
+            o_conn = sqlite3.connect(str(paths.orca_support_dir / "orchestration.db"))
+            o_conn.execute(
+                "INSERT INTO bot_groups(id, record) VALUES (?, ?)",
+                (
+                    "grp88888-bbbb-0000-0000-000000000000",
+                    json.dumps(
+                        {
+                            "id": "grp88888-bbbb-0000-0000-000000000000",
+                            "name": "PageOnlyGroup",
+                            "members": [],
+                            "formerSessionIds": ["bot-group-member-old002"],
+                        }
+                    ),
+                ),
+            )
+            o_conn.execute(
+                "INSERT INTO bot_group_messages(id, group_id, record) VALUES (?, ?, ?)",
+                (
+                    "p-old-0",
+                    "grp88888-bbbb-0000-0000-000000000000",
+                    json.dumps(
+                        {
+                            "id": "p-old-0",
+                            "groupId": "grp88888-bbbb-0000-0000-000000000000",
+                            "text": "old",
+                            "turns": [{"sessionId": "bot-group-member-old002", "frozenItems": [{"body": "W" * (1600 * 1024)}]}],
+                        }
+                    ),
+                ),
+            )
+            for idx in range(41):
+                o_conn.execute(
+                    "INSERT INTO bot_group_messages(id, group_id, record) VALUES (?, ?, ?)",
+                    (
+                        f"p-new-{idx}",
+                        "grp88888-bbbb-0000-0000-000000000000",
+                        json.dumps({"id": f"p-new-{idx}", "groupId": "grp88888-bbbb-0000-0000-000000000000", "text": "ok", "turns": []}),
+                    ),
+                )
+            o_conn.commit()
+            o_conn.close()
+            with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
+                mixed_findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="zh")
+            by_group_id = {x["id"]: x for x in mixed_findings}
+            self.assertEqual(by_group_id["group-frozen-bloat-grp99999"]["groupKey"], "group-frozen-bloat")
+            self.assertEqual(by_group_id["group-frozen-bloat-grp88888"]["groupKey"], "group-frozen-page-bloat")
+            self.assertEqual(by_group_id["group-frozen-bloat-grp88888"]["severity"], "warning")
 
             # Newer Orca than Doctor verified: soften to warning and say so
             with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.400"):

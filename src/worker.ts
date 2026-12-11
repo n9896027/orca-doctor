@@ -293,7 +293,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.4.3'
+  return '1.4.4'
 }
 
 export function resolveOrcaBin(custom?: string): string {
