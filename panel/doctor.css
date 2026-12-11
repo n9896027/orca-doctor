@@ -302,6 +302,7 @@ input {
   font-weight: 700;
   line-height: 1;
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .matrix-cell.is-ok .matrix-icon {
@@ -882,6 +883,13 @@ input {
   gap: 8px;
 }
 
+.tri-later-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
 .dismissed-bar {
   display: flex;
   align-items: center;
@@ -1048,13 +1056,22 @@ input {
 .tier-later > summary {
   cursor: pointer;
   list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-2);
 }
 
-.tier-later > summary::before { content: '▸ '; color: var(--muted); }
+.tier-later > summary::before { content: '▸ '; color: var(--muted); flex: none; }
 .tier-later[open] > summary::before { content: '▾ '; }
+
+.tier-dismiss-all {
+  margin-left: auto;
+  font-size: 11px;
+  flex: none;
+}
 
 .tier-later-body {
   margin-top: 8px;

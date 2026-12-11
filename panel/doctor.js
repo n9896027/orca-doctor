@@ -36,7 +36,8 @@ let optimizingAction = ''
 let fixingAll = false
 let dismissBusy = false
 const openMoreKeys = new Set()
-let laterTierOpen = false
+let laterTierUserPref = null
+let lastRenderedLaterOpen = false
 
 const I18N = {
   zh: {
@@ -107,6 +108,7 @@ const I18N = {
     dismissErr: (e) => `忽略失败：${e}`,
     dismissedBar: (n) => `已忽略 ${n} 项`,
     restoreDismissedBtn: '恢复显示',
+    dismissAllBtn: '全部忽略',
     autoSumStuck: (n) => `清理 ${n} 个卡死自动化运行`,
     autoSumRerun: (n) => `重跑 ${n} 个失败自动化`,
     rowLimit: (cur, lim) => `${cur} / 上限 ${lim}`,
@@ -297,6 +299,7 @@ const I18N = {
     dismissErr: (e) => `Failed to dismiss: ${e}`,
     dismissedBar: (n) => `${n} dismissed`,
     restoreDismissedBtn: 'Restore',
+    dismissAllBtn: 'Dismiss all',
     autoSumStuck: (n) => `Clear ${n} stuck automation run${n > 1 ? 's' : ''}`,
     autoSumRerun: (n) => `Rerun ${n} failed automation${n > 1 ? 's' : ''}`,
     rowLimit: (cur, lim) => `${cur} / limit ${lim}`,
@@ -504,9 +507,15 @@ function renderHeaderAndMatrix(snap) {
 
   const strip = $('matrixStrip')
   const dims = snap.dimensions || []
+  const dimCounts = new Map()
+  for (const f of snap.findings || []) {
+    if (f?.dimension) dimCounts.set(f.dimension, (dimCounts.get(f.dimension) || 0) + 1)
+  }
   strip.innerHTML = dims
     .map((d) => {
       const label = dict.dimShort[d.id] || d.title.slice(0, 4)
+      const count = dimCounts.get(d.id) || 0
+      const glyph = d.status !== 'ok' && count > 1 ? `${statusGlyph(d.status)}${count}` : statusGlyph(d.status)
       return `
         <button
           type="button"
@@ -514,7 +523,7 @@ function renderHeaderAndMatrix(snap) {
           data-jump-dim="${escapeHtml(d.id)}"
           title="${escapeHtml(d.title)}: ${escapeHtml(d.summary)}"
         >
-          <span class="matrix-icon" aria-hidden="true">${statusGlyph(d.status)}</span>
+          <span class="matrix-icon" aria-hidden="true">${escapeHtml(glyph)}</span>
           <span class="matrix-lbl">${escapeHtml(label)}</span>
         </button>
       `
@@ -607,6 +616,14 @@ function getConsultedRecord(snap, findingId) {
   return localConsultedFindings.get(findingId) || null
 }
 
+function isBatchAutoFixable(f) {
+  return Boolean(f && f.fixable && f.fixAction && !String(f.fixAction).startsWith('rerun_automation:'))
+}
+
+function isDismissibleFinding(f) {
+  return Boolean(f && f.id && (!f.fixable || String(f.fixAction || '').startsWith('rerun_automation:')))
+}
+
 function groupFindings(findings) {
   const groups = []
   const byKey = new Map()
@@ -626,6 +643,7 @@ function groupFindings(findings) {
     g.severity = g.errorCount > 0 ? 'error' : 'warning'
     g.lead = g.items[0]
     g.fixable = g.items.every((f) => f.fixable && f.fixAction)
+    g.autoBatchable = g.items.every(isBatchAutoFixable)
   }
   return groups
 }
@@ -658,7 +676,7 @@ function triageFindings(snap) {
   const you = []
   const later = []
   for (const g of groups) {
-    if (g.fixable) {
+    if (g.autoBatchable) {
       for (const f of g.items) autoItems.push({ kind: 'fix', label: f.summary || f.title, action: f.fixAction })
     } else if (g.severity === 'error') {
       you.push(g)
@@ -778,7 +796,10 @@ function rowsHtml(g, maxRows) {
         .map((f) => {
           const isErr = f.severity === 'error'
           const m = f.metric
-          const size = m && Number(m.currentKb) > 0 ? dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)) : ''
+          const size =
+            m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0
+              ? dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb))
+              : ''
           const laterTag = !isErr && g.errorCount > 0 ? `<span class="tri-later-tag">${escapeHtml(dict.rowLater)}</span>` : ''
           return `
             <li class="tri-row">
@@ -829,7 +850,7 @@ function groupTitleOf(g) {
 
 function dismissBtnHtml(g) {
   const dict = t()
-  const ids = g.items.filter((f) => !f.fixable && f.id).map((f) => f.id)
+  const ids = g.items.filter(isDismissibleFinding).map((f) => f.id)
   if (!ids.length) return ''
   return `<button type="button" class="btn btn-ghost btn-compact tri-dismiss-btn" data-dismiss-ids="${escapeHtml(ids.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissBtn)}</button>`
 }
@@ -843,7 +864,7 @@ function renderYouCard(g, snap) {
       ? `<span class="tri-single-metric">${escapeHtml(dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)))}</span>`
       : ''
   return `
-    <article class="tri-card is-you">
+    <article class="tri-card is-you" data-dim="${escapeHtml(g.lead.dimension || '')}">
       <div class="tri-card-top">
         <h3 class="tri-title">${escapeHtml(groupTitleOf(g))}</h3>
         ${dismissBtnHtml(g)}
@@ -857,15 +878,25 @@ function renderYouCard(g, snap) {
 function renderLaterTier(tri, snap) {
   const dict = t()
   if (!tri.later.length) return ''
+  const laterItemCount = tri.later.reduce((sum, g) => sum + g.items.length, 0)
+  const defaultOpen = !tri.you.length && !tri.autoItems.length
+  const tierOpen = laterTierUserPref !== null ? laterTierUserPref : defaultOpen
+  lastRenderedLaterOpen = tierOpen
+  const allDismissIds = tri.later.flatMap((g) => g.items.filter(isDismissibleFinding).map((f) => f.id))
+  const dismissAllHtml =
+    allDismissIds.length > 1
+      ? `<button type="button" class="btn-link tier-dismiss-all" data-dismiss-ids="${escapeHtml(allDismissIds.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissAllBtn)}</button>`
+      : ''
   const items = tri.later
     .map((g) => {
       const isOpen = openMoreKeys.has(g.key)
       const oneLine = g.lead.hint || g.lead.summary || ''
+      const fixHtml = g.items.length === 1 && g.lead.fixable && g.lead.fixAction ? fixButtonHtml(g.lead) : ''
       return `
-        <div class="tri-later-item">
+        <div class="tri-later-item" data-dim="${escapeHtml(g.lead.dimension || '')}">
           <div class="tri-later-head">
             <span class="tri-later-title">${escapeHtml(groupTitleOf(g))}</span>
-            ${dismissBtnHtml(g)}
+            <span class="tri-later-actions">${fixHtml}${dismissBtnHtml(g)}</span>
           </div>
           ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
           ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
@@ -874,8 +905,8 @@ function renderLaterTier(tri, snap) {
     })
     .join('')
   return `
-    <details class="tier tier-later" ${laterTierOpen ? 'open' : ''}>
-      <summary>${escapeHtml(dict.tierLater(tri.later.length))}</summary>
+    <details class="tier tier-later" ${tierOpen ? 'open' : ''}>
+      <summary class="tier-later-summary"><span>${escapeHtml(dict.tierLater(laterItemCount))}</span>${dismissAllHtml}</summary>
       <div class="tier-later-body">${items}</div>
     </details>`
 }
@@ -979,6 +1010,7 @@ async function doFixAll() {
     }
   } finally {
     fixingAll = false
+    laterTierUserPref = null
     if (lastSnap) renderAll(lastSnap)
     else if (snapshot) renderFindings(snapshot)
   }
@@ -2062,6 +2094,17 @@ $('matrixStrip').addEventListener('click', (e) => {
   if (!btn) return
   const dimId = btn.dataset.jumpDim
   if (!dimId) return
+  const card = [...$('findingsBody').querySelectorAll('[data-dim]')].find((el) => el.dataset.dim === dimId)
+  if (card) {
+    const laterDetails = card.closest('.tier-later')
+    if (laterDetails instanceof HTMLDetailsElement && !laterDetails.open) {
+      laterTierUserPref = true
+      lastRenderedLaterOpen = true
+      laterDetails.open = true
+    }
+    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    return
+  }
   openDimensions.add(dimId)
   const target = document.getElementById(`dim-${dimId}`)
   if (target instanceof HTMLDetailsElement) {
@@ -2078,6 +2121,8 @@ $('findingsBody').addEventListener('click', (e) => {
   }
   const dismissBtn = e.target.closest('[data-dismiss-ids]')
   if (dismissBtn) {
+    e.preventDefault()
+    e.stopPropagation()
     const raw = dismissBtn.dataset.dismissIds || ''
     const ids = raw.split(',').map((s) => s.trim()).filter(Boolean)
     if (ids.length) void doDismissFindings(ids)
@@ -2161,7 +2206,10 @@ $('findingsBody').addEventListener(
     const el = e.target
     if (!(el instanceof HTMLDetailsElement)) return
     if (el.classList.contains('tier-later')) {
-      laterTierOpen = el.open
+      if (el.open !== lastRenderedLaterOpen) {
+        laterTierUserPref = el.open
+        lastRenderedLaterOpen = el.open
+      }
     } else if (el.dataset.moreKey) {
       if (el.open) openMoreKeys.add(el.dataset.moreKey)
       else openMoreKeys.delete(el.dataset.moreKey)

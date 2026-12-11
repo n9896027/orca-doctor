@@ -1239,3 +1239,81 @@ test('doctor.dismissFinding hides non-fixable findings, updates status bar, auto
   assert.equal(restored.snapshot?.findings.length, 1)
   assert.equal(restored.snapshot?.status, 'warning')
 })
+
+test('doctor.dismissFinding supports trend warnings and rerun_automation findings while guarding batch fixes', async () => {
+  const host = makeHost({ language: 'zh' })
+  const snap = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 4, totalDimensions: 7, errorCount: 0, warningCount: 3, fixableCount: 2 },
+    dimensions: [
+      { id: 'runtime_watchdog', label: '守护', status: 'warning', summary: '会话库增长' },
+      { id: 'home_chat_bloat', label: '聊天', status: 'ok', summary: '正常' },
+      { id: 'automation_health', label: '调度', status: 'warning', summary: '失败与卡死' },
+      { id: 'plugin_health', label: '插件', status: 'ok', summary: '正常' },
+      { id: 'soul_and_group_hygiene', label: '守则', status: 'ok', summary: '正常' },
+      { id: 'mcp_privilege_boundary', label: '权限', status: 'ok', summary: '正常' },
+      { id: 'mac_vitals_and_orphans', label: '散热', status: 'ok', summary: '正常' },
+    ],
+    findings: [
+      {
+        id: 'trend-session-db-growth',
+        dimension: 'runtime_watchdog',
+        severity: 'warning',
+        title: 'Orca 会话库增长过快',
+        evidence: 'session=715MB',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+        metric: { currentKb: 715 * 1024, limitKb: 0 },
+      },
+      {
+        id: 'auto-fail-11111111-5',
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: '自动化失败',
+        evidence: 'exit 1',
+        fixable: true,
+        fixAction: 'rerun_automation:11111111-2222-4333-8444-555555555555',
+        fixLabel: '重新运行',
+      },
+      {
+        id: 'auto-stuck-22222222-run1',
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: '自动化悬空卡死',
+        evidence: 'stuck',
+        fixable: true,
+        fixAction: 'cancel_stuck_automation_run:22222222-2222-4333-8444-555555555555:run-1',
+        fixLabel: '清理僵尸运行',
+      },
+    ],
+  })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(snap), stderr: '', exitCode: 1 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+  const res = await activeWorker.request('doctor.dismissFinding', {
+    ids: ['trend-session-db-growth', 'auto-fail-11111111-5', 'auto-stuck-22222222-run1'],
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.dismissedCount, 2)
+  assert.deepEqual(
+    res.snapshot?.findings.map((f) => f.id),
+    ['auto-stuck-22222222-run1'],
+  )
+})

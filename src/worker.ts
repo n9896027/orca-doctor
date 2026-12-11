@@ -139,6 +139,7 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       fixable: false,
       fixAction: null,
       fixLabel: null,
+      metric: { currentKb: Math.round(trend.sessionNowMb * 1024), limitKb: 0 },
       summary: tr(
         lang,
         `现 ${Math.round(trend.sessionNowMb)} MB · 每天约 +${Math.round(trend.sessionPerDayMb)} MB`,
@@ -186,6 +187,7 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       fixable: false,
       fixAction: null,
       fixLabel: null,
+      metric: { currentKb: Math.round(trend.rendererNowMb * 1024), limitKb: Math.round(TREND_RENDERER_WARN_MB * 1024) },
       summary: tr(
         lang,
         `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
@@ -234,7 +236,12 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
   return out
 }
 
-/** Hide non-fixable findings dismissed by the user unless their metric worsens >= 50%. */
+/** Allow dismissing manual warnings or per-run automation rerun alerts (not batch auto-fixes). */
+export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | 'fixAction'>): boolean {
+  return Boolean(f.id && (!f.fixable || String(f.fixAction || '').startsWith('rerun_automation:')))
+}
+
+/** Hide dismissible findings muted by the user unless their metric worsens >= 50%. */
 export function applyDismissedFindings(
   snap: DoctorSnapshot,
   dismissed: Record<string, DoctorDismissedRecord>,
@@ -253,7 +260,7 @@ export function applyDismissedFindings(
     if (f.dimension) {
       beforeByDim.set(f.dimension, (beforeByDim.get(f.dimension) ?? 0) + 1)
     }
-    const rec = !f.fixable && f.id ? dismissed[f.id] : undefined
+    const rec = isDismissibleFinding(f) ? dismissed[f.id] : undefined
     const curKb = typeof f.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
     const recKb = typeof rec?.metricKb === 'number' && Number.isFinite(rec.metricKb) ? rec.metricKb : null
     const worsened = curKb !== null && recKb !== null && recKb > 0 && curKb >= recKb * DISMISS_REOPEN_GROWTH_RATIO
@@ -1338,7 +1345,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     const sourceFindings = rawLatest?.findings ?? latest?.findings ?? []
     for (const id of ids) {
       const f = sourceFindings.find((item) => item.id === id)
-      if (f?.fixable) continue
+      if (!f || !isDismissibleFinding(f)) continue
       const curKb =
         typeof f?.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
       nextMap[id] = curKb !== null ? { dismissedAt: ts, metricKb: curKb } : { dismissedAt: ts }

@@ -2134,6 +2134,24 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
     )
 
 
+def _is_cancelled_automation_run(run: dict[str, Any]) -> bool:
+    """Distinguish intentional/user cancellations from genuine automation failures."""
+    st = str(run.get("status") or "").strip().lower()
+    err = str(run.get("error") or "").strip().lower()
+    if st in ("cancelled", "canceled"):
+        return True
+    if st in ("failed", "dispatch_failed"):
+        return (
+            err in ("cancelled", "canceled")
+            or err.startswith(("cancelled ", "canceled ", "cancelled:", "canceled:"))
+            or "cancelled before orca" in err
+            or "canceled before orca" in err
+            or "cancelled by user" in err
+            or "canceled by user" in err
+        )
+    return False
+
+
 def _check_automation_health(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     empty_telemetry = {
         "enabledCount": 0,
@@ -2292,12 +2310,14 @@ def _check_automation_health(paths: DoctorPaths, lang: str = "zh") -> tuple[dict
                 st = str(latest.get("status") or "")
                 aid = str(a.get("id") or "")
                 name = str(a.get("name") or aid[:8])
-                if st in ("failed", "dispatch_failed"):
+                if st in ("failed", "dispatch_failed") and not _is_cancelled_automation_run(latest):
                     err_msg = redact_text(str(latest.get("error") or st))[:160]
                     can_rerun = bool(RE_AUTOMATION_UUID.match(aid))
+                    rnum = latest.get("runNumber")
+                    fid = f"auto-fail-{aid[:8]}-{rnum}" if rnum is not None else f"auto-fail-{aid[:8]}"
                     findings.append(
                         {
-                            "id": f"auto-fail-{aid[:8]}",
+                            "id": fid,
                             "dimension": "automation_health",
                             "severity": "warning",
                             "title": tr(

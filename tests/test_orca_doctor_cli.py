@@ -1269,20 +1269,34 @@ class TestOrcaDoctorCli(unittest.TestCase):
             )
             aid = "11111111-2222-4333-8444-555555555555"
 
-            def fake_orca(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
-                if args[:2] == ["automations", "list"]:
-                    return True, {"automations": [{"id": aid, "name": "Daily Summary", "enabled": True, "on": [], "lastRunAt": "2026-12-10T08:00:00Z"}]}, ""
-                if args[:2] == ["automations", "runs"]:
-                    return True, {"runs": [{"id": "run-1", "runNumber": 5, "status": "dispatch_failed", "error": "Cancelled"}]}, ""
-                return True, {}, ""
+            def run_case(run_obj: dict[str, Any]) -> list[dict[str, Any]]:
+                def fake_orca(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                    if args[:2] == ["automations", "list"]:
+                        return True, {"automations": [{"id": aid, "name": "Daily Summary", "enabled": True, "on": [], "lastRunAt": "2026-12-10T08:00:00Z"}]}, ""
+                    if args[:2] == ["automations", "runs"]:
+                        return True, {"runs": [run_obj]}, ""
+                    return True, {}, ""
 
-            with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
-                _dim, findings, _tele = cli._check_automation_health(paths, lang="en")
-            fail = [f for f in findings if f["id"].startswith("auto-fail-")]
+                with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
+                    _dim, findings, _tele = cli._check_automation_health(paths, lang="en")
+                return [f for f in findings if f["id"].startswith("auto-fail-")]
+
+            fail = run_case({"id": "run-1", "runNumber": 5, "status": "dispatch_failed", "error": "Agent process exited with code 1"})
             self.assertEqual(len(fail), 1)
+            self.assertEqual(fail[0]["id"], f"auto-fail-{aid[:8]}-5")
             self.assertTrue(fail[0]["fixable"])
             self.assertEqual(fail[0]["fixAction"], f"rerun_automation:{aid}")
             self.assertIn("Run #5", fail[0]["summary"])
+
+            # Cancelled runs (including Orca's "Cancelled before Orca saw it finish." message) must not trigger failure alerts
+            self.assertEqual(
+                run_case({"id": "run-2", "runNumber": 6, "status": "dispatch_failed", "error": "Cancelled before Orca saw it finish."}),
+                [],
+            )
+            self.assertEqual(
+                run_case({"id": "run-3", "runNumber": 7, "status": "cancelled", "error": ""}),
+                [],
+            )
 
     def test_group_member_bloat_pi_vs_cloud_thresholds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
