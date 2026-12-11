@@ -104,7 +104,7 @@ const I18N = {
     heroScaleTip: (since, hHours, aHours, ratio, spawned, prs) =>
       `起算 ${since} · 自然时长 ${hHours}h / 智能体累计 ${aHours}h${ratio ? `（等效 ${ratio}× 并行）` : ''} · ${spawned} 次启动 · ${prs} PR`,
     healBtnObsidian: (n) => `一键自愈 ${n} 项 ✦`,
-    healBtnCarbon: (n) => `⚡ 一键自愈 · ${n}`,
+    healBtnCarbon: (n) => `一键自愈 ${n} 项 ◆`,
     healSub: (dismissed) => (dismissed > 0 ? `合并队列与安全优化 · ${dismissed} 项已忽略` : '合并队列与安全优化，一次收口'),
     nominalLine: '运行态最优 · 在线清理项已精简',
     dismissedBar: (n) => `已忽略 ${n} 项`,
@@ -275,7 +275,7 @@ const I18N = {
     heroScaleTip: (since, hHours, aHours, ratio, spawned, prs) =>
       `Since ${since} · Wall ${hHours}h / Agent ${aHours}h${ratio ? ` (${ratio}× parallel)` : ''} · ${spawned} spawned · ${prs} PRs`,
     healBtnObsidian: (n) => `Self-Heal ${n} ✦`,
-    healBtnCarbon: (n) => `⚡ HEAL · ${n}`,
+    healBtnCarbon: (n) => `Self-Heal ${n} ◆`,
     healSub: (dismissed) => (dismissed > 0 ? `Unified queue & safe cleanup · ${dismissed} muted` : 'Unified queue & safe cleanup'),
     nominalLine: 'Runtime optimal · online cleanups clear',
     dismissedBar: (n) => `${n} muted`,
@@ -1044,7 +1044,7 @@ function renderVitalsBand(snap) {
         const shortName = dict.memShortLabels[b.kind] || b.label
         capItems.push(`${shortName} ${Number(b.gb || 0).toFixed(1)}G`)
       }
-      const capHtml = `<div class="band-caption mono" style="margin-top:4px"><span>${escapeHtml(capItems.slice(0, 3).join(' · '))}</span><span>${escapeHtml(capItems.slice(3).join(' · '))}</span></div>`
+      const capHtml = `<div class="mem-cap-row mono">${capItems.map((c) => `<span class="mem-cap-item">${escapeHtml(c)}</span>`).join('')}</div>`
 
       if (currentSkin === 'carbon') {
         const totalTicks = 36

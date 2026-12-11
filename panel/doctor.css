@@ -92,11 +92,11 @@ html[data-skin="carbon"] {
     linear-gradient(180deg, #191815 0%, #101012 100%);
   --heal-rim: linear-gradient(
     135deg,
-    rgba(248, 220, 156, 0.55) 0%,
-    rgba(104, 84, 48, 0.28) 55%,
-    rgba(208, 158, 72, 0.45) 100%
+    rgba(228, 184, 99, 0.3) 0%,
+    rgba(88, 72, 44, 0.18) 52%,
+    rgba(196, 150, 70, 0.24) 100%
   );
-  --heal-inner: linear-gradient(125deg, #1b1915 0%, #121110 100%);
+  --heal-inner: linear-gradient(125deg, #171613 0%, #11100f 100%);
 
   --c-kern: #4e4a42;
   --c-model: #dfd5c2;
@@ -748,13 +748,25 @@ html[data-skin="carbon"] .heal-strip {
 
 html[data-skin="carbon"] .btn-heal {
   border-radius: 6px;
-  background: linear-gradient(180deg, #fbe9bc 0%, #e0b25a 48%, #ac7923 100%);
-  border: 1px solid #ffeeb9;
-  color: #171104;
-  font-weight: 700;
+  background:
+    linear-gradient(135deg, rgba(228, 184, 99, 0.13) 0%, rgba(228, 184, 99, 0.03) 55%, rgba(228, 184, 99, 0.09) 100%),
+    linear-gradient(180deg, #232019 0%, #151310 100%);
+  border: 1px solid rgba(228, 184, 99, 0.44);
+  color: #eed7a6;
+  font-weight: 500;
+  letter-spacing: 0.01em;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 245, 0.78),
-    0 3px 12px rgba(224, 178, 90, 0.26);
+    inset 0 1px 0 rgba(255, 241, 204, 0.16),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.55),
+    0 2px 6px rgba(0, 0, 0, 0.36);
+}
+html[data-skin="carbon"] .btn-heal:hover:not(:disabled) {
+  border-color: rgba(242, 204, 128, 0.68);
+  color: #faf0d7;
+  background:
+    linear-gradient(135deg, rgba(228, 184, 99, 0.2) 0%, rgba(228, 184, 99, 0.06) 55%, rgba(228, 184, 99, 0.14) 100%),
+    linear-gradient(180deg, #29251c 0%, #191713 100%);
+  filter: none;
 }
 
 html.light .btn-heal {
@@ -1054,6 +1066,20 @@ html.light .btn-heal {
   gap: 8px;
   font-size: 10px;
   color: var(--muted);
+}
+
+.mem-cap-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 9px;
+  margin-top: 5px;
+  font-size: 9.8px;
+  color: var(--muted);
+}
+
+.mem-cap-item {
+  white-space: nowrap;
 }
 
 .chart-wrap {
@@ -1551,6 +1577,17 @@ html[data-skin="carbon"] .seg-tab.is-active {
   color: var(--accent-ink);
   border-color: transparent;
   font-weight: 600;
+}
+html[data-skin="carbon"] .btn-primary {
+  background: linear-gradient(180deg, #252119 0%, #171511 100%);
+  color: #eed7a6;
+  border-color: rgba(228, 184, 99, 0.44);
+  font-weight: 500;
+  box-shadow: inset 0 1px 0 rgba(255, 241, 204, 0.14);
+}
+html[data-skin="carbon"] .btn-primary:hover:not(:disabled) {
+  border-color: rgba(242, 204, 128, 0.66);
+  color: #faf0d7;
 }
 .btn-warn-confirm {
   background: var(--warn);
