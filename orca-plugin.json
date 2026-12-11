@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.4.4",
-  "description": "Zero-token 7-dimension clinical diagnostics, 1-click performance optimizer, paired fleet & workspace vitals, self-healing, and CleanNest telemetry for Orca (EN/简体中文). 零 Token 7 维生态体检、一键性能优化、配对节点监控与 CleanNest 遥测。",
+  "version": "1.4.5",
+  "description": "Zero-token 7-dimension clinical diagnostics, dual-skin Precision HUD (Obsidian ⇄ Forged Carbon Gold), human-vs-AI worktime leverage, 1-click safe optimizer, paired fleet & workspace vitals, and CleanNest telemetry for Orca (EN/简体中文). 零 Token 7 维只读体检、黑曜/锻造碳金双皮肤 HUD、人机算力杠杆、一键安全优化与 CleanNest 遥测。",
   "author": {
     "name": "n9896027",
     "url": "https://github.com/n9896027"
@@ -15,25 +15,25 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Doctor for Orca: 7-dimension audit, paired fleet vitals, CleanNest 30m thermal curve, memory spectrum & 1-click fixes"
+    "alt": "Doctor for Orca v1.4.5: Dual-skin Precision Telemetry HUD (Obsidian & Forged Carbon), worktime leverage, 7-dim inspector & 1-click fixes"
   },
   "screenshots": [
     {
       "path": "assets/screenshot-en.png",
-      "alt": "Doctor for Orca English dark telemetry sidebar panel inside Orca",
-      "caption": "English Dark · 7-dimension matrix, paired fleet & active workspaces, CleanNest 30m thermal curve & unified memory",
+      "alt": "Doctor for Orca English dual-skin Precision Telemetry HUD with inline 7-dim inspector and 4-period cron view",
+      "caption": "English Dark · Forged Carbon & Obsidian skins, 5.9× worktime leverage, inline 7-dim inspector & 4-period cron",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-zh.png",
-      "alt": "Doctor for Orca Simplified Chinese dark telemetry sidebar panel inside Orca",
-      "caption": "简体中文深色 · 7 维健康灯带、配对编队节点与工作区负载、CleanNest 热力波形与自动化错峰刻度",
+      "alt": "Doctor for Orca 简体中文黑曜与锻造碳金双皮肤遥测面板、原地维度快检卡与早中晚夜定时视图",
+      "caption": "简体中文深色 · 黑曜 ⇄ 锻造碳金双皮肤切换、人机算力杠杆、7 维原地快检与早中晚夜定时调度",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-light.png",
-      "alt": "Doctor for Orca light theme bilingual telemetry panels with fleet and workspace monitoring",
-      "caption": "Light Theme · Adaptive fast/slow polling, Orca app process vitals & bilingual CleanNest integration",
+      "alt": "Doctor for Orca native macOS light appearance bilingual telemetry panels with paired fleet and CleanNest fallback",
+      "caption": "Light Theme · Native light appearance (EN / 中文), paired fleet vitals, inline inspector & POSIX fallback",
       "theme": "light"
     }
   ],

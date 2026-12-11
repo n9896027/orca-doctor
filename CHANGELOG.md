@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.5] - 2026-12-12
+
+### Changed
+- **Refreshed Store & README Showcase Assets (`assets/*.png`)**: Replaced legacy `v1.1.1` screenshots (`cover.png`, `screenshot-en.png`, `screenshot-zh.png`, `screenshot-light.png`) and `orca-plugin.json` gallery captions with authentic `1600×1000` renders of the shipped Dual-Skin Precision HUD (`A1 Obsidian Halo` ⇄ `A3 Forged Carbon Gold`), showcasing human-vs-AI worktime leverage, the 7-dimension labeled micro-key inline inspector, the 4-period (`Morning / Noon / Evening / Night`) cron schedule view, and bilingual dark/light appearances.
+- **Documentation Sync**: Updated `README.md` with material-skin toggle instructions (`◆ 黑曜` / `◆ 碳金`) and a consolidated `v1.4.4–v1.4.5` capability summary alongside the release highlights.
+
 ## [1.4.4] - 2026-12-12
 
 ### Added
