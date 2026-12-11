@@ -1091,11 +1091,15 @@ function renderVitalsBand(snap) {
   if (sumLine) {
     if (hist.length >= 2) {
       const temps = hist.map((p) => p.tempC).filter((n) => typeof n === 'number')
-      const minT = Math.min(...temps).toFixed(1)
-      const maxT = Math.max(...temps).toFixed(1)
-      sumLine.children[0].textContent = `${avgTxt} · ${minT}–${maxT}°C`
+      if (temps.length) {
+        const minT = Math.min(...temps).toFixed(1)
+        const maxT = Math.max(...temps).toFixed(1)
+        sumLine.textContent = `${avgTxt} · ${minT}–${maxT}°C`
+      } else {
+        sumLine.textContent = `${avgTxt}${fanTxt}`
+      }
     } else {
-      sumLine.children[0].textContent = `${avgTxt}${fanTxt}`
+      sumLine.textContent = `${avgTxt}${fanTxt}`
     }
   }
   if (cpuEl) cpuEl.textContent = dict.cpuOnly(cpuVal) + (hist.length >= 2 ? fanTxt : '')
