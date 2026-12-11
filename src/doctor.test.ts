@@ -1157,3 +1157,197 @@ test('trend early warnings are injected after 24h growth and keep summary counts
   const stored = host.data().storage['doctor.trendSamples'] as unknown[]
   assert.equal(stored.length, 2)
 })
+
+test('doctor.dismissFinding hides non-fixable findings, updates status bar, auto-reopens at 1.5x growth, and doctor.restoreDismissed restores them', async () => {
+  const host = makeHost({ language: 'zh' })
+  let currentKb = 1000
+  const buildSnap = () =>
+    makeSnapshot({
+      status: 'warning',
+      summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 1, fixableCount: 0 },
+      dimensions: [
+        { id: 'daemon_health', label: '守护进程', status: 'passed', summary: '正常' },
+        { id: 'chat_health', label: '聊天', status: 'warning', summary: '偏高' },
+        { id: 'automation_health', label: '调度', status: 'passed', summary: '正常' },
+        { id: 'plugin_health', label: '插件', status: 'passed', summary: '正常' },
+        { id: 'policy_health', label: '守则', status: 'passed', summary: '正常' },
+        { id: 'permission_health', label: '权限', status: 'passed', summary: '正常' },
+        { id: 'runtime_health', label: '散热', status: 'passed', summary: '正常' },
+      ],
+      findings: [
+        {
+          id: 'chat-bloat-bot',
+          dimension: 'chat_health',
+          severity: 'warning',
+          title: 'Bot 主聊天体积偏高',
+          evidence: `current=${currentKb}KB`,
+          fixable: false,
+          metric: { currentKb, limitKb: 900 },
+        },
+      ],
+    })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(buildSnap()), stderr: '', exitCode: 1 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const initial = await activeWorker.request('doctor.snapshot')
+  assert.equal(initial.status, 'warning')
+  assert.equal(initial.findings.length, 1)
+
+  const dismissed = await activeWorker.request('doctor.dismissFinding', { ids: ['chat-bloat-bot'] })
+  assert.equal(dismissed.ok, true)
+  assert.equal(dismissed.dismissedCount, 1)
+  assert.equal(dismissed.snapshot?.status, 'healthy')
+  assert.equal(dismissed.snapshot?.findings.length, 0)
+  assert.equal(dismissed.snapshot?.summary.warningCount, 0)
+  assert.equal(dismissed.snapshot?.summary.passedDimensions, 7)
+  const sbClean = (host.callsOf('statusBar.update') as Array<{ tone: string; text: string }>).at(-1)!
+  assert.equal(sbClean.tone, 'success')
+
+  // Below 1.5x growth (1400 < 1500): stays dismissed on rescan
+  currentKb = 1400
+  const stillHidden = await activeWorker.request('doctor.rescan')
+  assert.equal(stillHidden.findings.length, 0)
+  assert.equal(stillHidden.dismissedCount, 1)
+
+  // Reaches >= 1.5x growth (1500 >= 1000 * 1.5): automatically reopens
+  currentKb = 1500
+  const reopened = await activeWorker.request('doctor.rescan')
+  assert.equal(reopened.findings.length, 1)
+  assert.equal(reopened.dismissedCount, 0)
+  assert.equal(reopened.status, 'warning')
+
+  // Dismiss again and verify doctor.restoreDismissed brings it back
+  await activeWorker.request('doctor.dismissFinding', { ids: ['chat-bloat-bot'] })
+  const restored = await activeWorker.request('doctor.restoreDismissed')
+  assert.equal(restored.ok, true)
+  assert.equal(restored.dismissedCount, 0)
+  assert.equal(restored.snapshot?.findings.length, 1)
+  assert.equal(restored.snapshot?.status, 'warning')
+})
+
+test('doctor.dismissFinding supports trend warnings and rerun_automation findings while guarding batch fixes', async () => {
+  const host = makeHost({ language: 'zh' })
+  const snap = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 4, totalDimensions: 7, errorCount: 0, warningCount: 3, fixableCount: 2 },
+    dimensions: [
+      { id: 'runtime_watchdog', label: '守护', status: 'warning', summary: '会话库增长' },
+      { id: 'home_chat_bloat', label: '聊天', status: 'ok', summary: '正常' },
+      { id: 'automation_health', label: '调度', status: 'warning', summary: '失败与卡死' },
+      { id: 'plugin_health', label: '插件', status: 'ok', summary: '正常' },
+      { id: 'soul_and_group_hygiene', label: '守则', status: 'ok', summary: '正常' },
+      { id: 'mcp_privilege_boundary', label: '权限', status: 'ok', summary: '正常' },
+      { id: 'mac_vitals_and_orphans', label: '散热', status: 'ok', summary: '正常' },
+    ],
+    findings: [
+      {
+        id: 'trend-session-db-growth',
+        dimension: 'runtime_watchdog',
+        severity: 'warning',
+        title: 'Orca 会话库增长过快',
+        evidence: 'session=715MB',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+        metric: { currentKb: 715 * 1024, limitKb: 0 },
+      },
+      {
+        id: 'auto-fail-11111111-5',
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: '自动化失败',
+        evidence: 'exit 1',
+        fixable: true,
+        fixAction: 'rerun_automation:11111111-2222-4333-8444-555555555555',
+        fixLabel: '重新运行',
+      },
+      {
+        id: 'auto-stuck-22222222-run1',
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: '自动化悬空卡死',
+        evidence: 'stuck',
+        fixable: true,
+        fixAction: 'cancel_stuck_automation_run:22222222-2222-4333-8444-555555555555:run-1',
+        fixLabel: '清理僵尸运行',
+      },
+    ],
+  })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(snap), stderr: '', exitCode: 1 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  await activeWorker.request('doctor.snapshot')
+  const res = await activeWorker.request('doctor.dismissFinding', {
+    ids: ['trend-session-db-growth', 'auto-fail-11111111-5', 'auto-stuck-22222222-run1'],
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.dismissedCount, 2)
+  assert.deepEqual(
+    res.snapshot?.findings.map((f) => f.id),
+    ['auto-stuck-22222222-run1'],
+  )
+})
+
+test('doctor.setSkin persists obsidian/carbon skin in storage and reflects in subsequent snapshots', async () => {
+  const host = makeHost({ language: 'zh' })
+  const snap = makeSnapshot()
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const initial = await activeWorker.request('doctor.snapshot')
+  assert.equal(initial.skin, 'obsidian')
+
+  const switched = await activeWorker.request('doctor.setSkin', { skin: 'carbon' })
+  assert.equal(switched.skin, 'carbon')
+  assert.equal(host.data().storage['doctor.skin'], 'carbon')
+
+  const cached = await activeWorker.request('doctor.snapshot')
+  assert.equal(cached.skin, 'carbon')
+
+  const rescanned = await activeWorker.request('doctor.rescan')
+  assert.equal(rescanned.skin, 'carbon')
+})

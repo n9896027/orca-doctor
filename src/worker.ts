@@ -6,8 +6,10 @@ import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
+  DimensionStatus,
   DoctorConsultRecord,
   DoctorConsultResponse,
+  DoctorDismissedRecord,
   DoctorFinding,
   DoctorFixResponse,
   DoctorFleetNode,
@@ -16,9 +18,11 @@ import type {
   DoctorOptimizeResponse,
   DoctorOptimizeStep,
   DoctorProposeBotResponse,
+  DoctorSkin,
   DoctorSnapshot,
   DoctorTestAlertResponse,
   DoctorTrendState,
+  OverallStatus,
 } from './protocol'
 
 const DEFAULT_REFRESH_SECONDS = 60
@@ -40,6 +44,9 @@ const STORAGE_BOT_PROPOSED_AT = 'doctor.proposeBotRequestedAt'
 const STORAGE_CONSULT_RECORDS = 'doctor.consultRecords'
 const STORAGE_LANGUAGE = 'doctor.language'
 const STORAGE_TREND_SAMPLES = 'doctor.trendSamples'
+const STORAGE_DISMISSED_FINDINGS = 'doctor.dismissedFindings'
+const STORAGE_SKIN = 'doctor.skin'
+const DISMISS_REOPEN_GROWTH_RATIO = 1.5
 const TREND_SAMPLE_MIN_GAP_MS = 30 * 60 * 1000
 const TREND_KEEP_MS = 14 * 24 * 60 * 60 * 1000
 const TREND_MAX_SAMPLES = 800
@@ -134,6 +141,7 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       fixable: false,
       fixAction: null,
       fixLabel: null,
+      metric: { currentKb: Math.round(trend.sessionNowMb * 1024), limitKb: 0 },
       summary: tr(
         lang,
         `现 ${Math.round(trend.sessionNowMb)} MB · 每天约 +${Math.round(trend.sessionPerDayMb)} MB`,
@@ -181,6 +189,7 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       fixable: false,
       fixAction: null,
       fixLabel: null,
+      metric: { currentKb: Math.round(trend.rendererNowMb * 1024), limitKb: Math.round(TREND_RENDERER_WARN_MB * 1024) },
       summary: tr(
         lang,
         `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
@@ -214,6 +223,108 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
   }
 }
 
+export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismissedRecord> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, DoctorDismissedRecord> = {}
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const id = key.trim()
+    if (!id || !val || typeof val !== 'object') continue
+    const dismissedAt = Number((val as any).dismissedAt)
+    if (!Number.isFinite(dismissedAt) || dismissedAt <= 0) continue
+    const metricKbRaw = (val as any).metricKb
+    const metricKb = typeof metricKbRaw === 'number' && Number.isFinite(metricKbRaw) && metricKbRaw > 0 ? metricKbRaw : null
+    out[id] = metricKb !== null ? { dismissedAt, metricKb } : { dismissedAt }
+  }
+  return out
+}
+
+/** Allow dismissing manual warnings or per-run automation rerun alerts (not batch auto-fixes). */
+export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | 'fixAction'>): boolean {
+  return Boolean(f.id && (!f.fixable || String(f.fixAction || '').startsWith('rerun_automation:')))
+}
+
+/** Hide dismissible findings muted by the user unless their metric worsens >= 50%. */
+export function applyDismissedFindings(
+  snap: DoctorSnapshot,
+  dismissed: Record<string, DoctorDismissedRecord>,
+): DoctorSnapshot {
+  const all = Array.isArray(snap.findings) ? snap.findings : []
+  if (!all.length || !Object.keys(dismissed).length) {
+    return { ...snap, dismissedCount: 0 }
+  }
+
+  const beforeByDim = new Map<string, number>()
+  const sevAfterByDim = new Map<string, DimensionStatus>()
+  const kept: DoctorFinding[] = []
+  let dismissedCount = 0
+
+  for (const f of all) {
+    if (f.dimension) {
+      beforeByDim.set(f.dimension, (beforeByDim.get(f.dimension) ?? 0) + 1)
+    }
+    const rec = isDismissibleFinding(f) ? dismissed[f.id] : undefined
+    const curKb = typeof f.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
+    const recKb = typeof rec?.metricKb === 'number' && Number.isFinite(rec.metricKb) ? rec.metricKb : null
+    const worsened = curKb !== null && recKb !== null && recKb > 0 && curKb >= recKb * DISMISS_REOPEN_GROWTH_RATIO
+    if (rec && !worsened) {
+      dismissedCount += 1
+      continue
+    }
+    kept.push(f)
+    if (f.dimension) {
+      const prev = sevAfterByDim.get(f.dimension)
+      if (f.severity === 'error') {
+        sevAfterByDim.set(f.dimension, 'error')
+      } else if (prev !== 'error') {
+        sevAfterByDim.set(f.dimension, 'warning')
+      }
+    }
+  }
+
+  if (dismissedCount === 0) {
+    return { ...snap, dismissedCount: 0 }
+  }
+
+  let clearedBadDims = 0
+  const dimensions = (snap.dimensions || []).map((d) => {
+    if ((beforeByDim.get(d.id) ?? 0) === 0) return d
+    const nextStatus: DimensionStatus = sevAfterByDim.get(d.id) ?? 'ok'
+    if (d.status !== 'ok' && nextStatus === 'ok') {
+      clearedBadDims += 1
+    }
+    return d.status === nextStatus ? d : { ...d, status: nextStatus }
+  })
+
+  const errorCount = kept.filter((f) => f.severity === 'error').length
+  const warningCount = kept.filter((f) => f.severity === 'warning').length
+  const fixableCount = kept.filter((f) => f.fixable).length
+  const passedDimensions = Math.min(
+    snap.summary.totalDimensions,
+    Math.max(0, snap.summary.passedDimensions + clearedBadDims),
+  )
+  const status: OverallStatus =
+    errorCount > 0
+      ? 'error'
+      : warningCount > 0 || passedDimensions < snap.summary.totalDimensions
+        ? 'warning'
+        : 'healthy'
+
+  return {
+    ...snap,
+    status,
+    summary: {
+      ...snap.summary,
+      passedDimensions,
+      errorCount,
+      warningCount,
+      fixableCount,
+    },
+    dimensions,
+    findings: kept,
+    dismissedCount,
+  }
+}
+
 export interface DoctorDeps {
   runCli?: (
     args: string[],
@@ -236,6 +347,10 @@ function normalizeLocale(raw: unknown): DoctorLang | null {
   const clean = raw.trim().toLowerCase()
   if (!clean || clean === 'auto') return null
   return clean.startsWith('zh') ? 'zh' : 'en'
+}
+
+function normalizeSkin(raw: unknown): DoctorSkin {
+  return raw === 'carbon' ? 'carbon' : 'obsidian'
 }
 
 function buildEnv(): NodeJS.ProcessEnv {
@@ -293,7 +408,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.4.3'
+  return '1.4.4'
 }
 
 export function resolveOrcaBin(custom?: string): string {
@@ -582,6 +697,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   const emergencyCmd = `python3 "${scriptPath}" audit`
 
   let alive = true
+  let rawLatest: DoctorSnapshot | null = null
   let latest: DoctorSnapshot | null = null
   let inFlightScan: Promise<DoctorSnapshot> | null = null
   let fixLock = false
@@ -659,6 +775,14 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     if (fromPanel) return fromPanel
     const fromEnv = normalizeLocale(process.env.LC_ALL || process.env.LANG)
     return fromEnv ?? 'en'
+  }
+
+  async function resolveSkin(): Promise<DoctorSkin> {
+    try {
+      return normalizeSkin(await orca.storage.get(STORAGE_SKIN))
+    } catch {
+      return 'obsidian'
+    }
   }
 
   async function readProposedAt(): Promise<number | null> {
@@ -917,6 +1041,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     )
     const consultRecords = await loadConsultRecords(activeFindingIds)
     withTrend.language = lang
+    withTrend.skin = await resolveSkin()
     withTrend.pluginVersion = pluginVersion
     withTrend.pollMode = pollMode
     withTrend.pollIntervalSeconds = pollIntervalSeconds
@@ -952,6 +1077,40 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     return computeTrend(view, ts)
   }
 
+  async function loadDismissedFindings(): Promise<Record<string, DoctorDismissedRecord>> {
+    try {
+      return normalizeDismissedMap(await orca.storage.get(STORAGE_DISMISSED_FINDINGS))
+    } catch {
+      return {}
+    }
+  }
+
+  async function saveDismissedFindings(map: Record<string, DoctorDismissedRecord>): Promise<void> {
+    try {
+      await orca.storage.set(STORAGE_DISMISSED_FINDINGS, map)
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  async function applyAndPublishRaw(
+    rawSnap: DoctorSnapshot,
+    lang: DoctorLang,
+    dismissed?: Record<string, DoctorDismissedRecord>,
+  ): Promise<DoctorSnapshot> {
+    rawLatest = rawSnap
+    const activeMap = dismissed ?? (await loadDismissedFindings())
+    const viewSnap = applyDismissedFindings(rawSnap, activeMap)
+    latest = viewSnap
+    await updateStatusBar(viewSnap, lang)
+    try {
+      orca.panels.post('doctor.updated', { snapshot: trimSnapshotForPost(viewSnap) })
+    } catch {
+      // no open panel
+    }
+    return viewSnap
+  }
+
   async function performScan(): Promise<DoctorSnapshot> {
     if (inFlightScan) return inFlightScan
     inFlightScan = (async () => {
@@ -960,13 +1119,15 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         const lang = await resolveLang()
         const fast = isFastMode()
         const intervalSec = Math.round((fast ? cfg.fastRefreshMs : cfg.refreshMs) / 1000)
-        const snap = await executeAudit(
+        const rawSnap = await executeAudit(
           lang,
           cfg.watchedLaunchAgents,
           cfg.monitorPairedServers,
           fast ? 'fast' : 'slow',
           intervalSec,
         )
+        rawLatest = rawSnap
+        const snap = applyDismissedFindings(rawSnap, await loadDismissedFindings())
         latest = snap
         await updateStatusBar(snap, lang)
         await maybeNotifyErrors(snap, cfg.notifications, lang)
@@ -1071,6 +1232,27 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       }
     }
     return performScan()
+  })
+
+  orca.panels.handle('doctor.setSkin', async (input): Promise<{ skin: DoctorSkin }> => {
+    const skin = normalizeSkin(input?.skin)
+    try {
+      await orca.storage.set(STORAGE_SKIN, skin)
+    } catch {
+      // ignore storage errors
+    }
+    if (rawLatest) {
+      rawLatest = { ...rawLatest, skin }
+    }
+    if (latest) {
+      latest = { ...latest, skin }
+      try {
+        orca.panels.post('doctor.updated', { snapshot: trimSnapshotForPost(latest) })
+      } catch {
+        // no open panel
+      }
+    }
+    return { skin }
   })
 
   orca.panels.handle('doctor.fix', async (input): Promise<DoctorFixResponse> => {
@@ -1184,6 +1366,47 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
 
   orca.panels.handle('doctor.optimize', async (input) => executeOptimize(input?.action))
 
+  orca.panels.handle('doctor.dismissFinding', async (input) => {
+    const rawIds = [
+      ...(Array.isArray(input?.ids) ? input.ids : []),
+      ...(typeof input?.id === 'string' ? [input.id] : []),
+    ]
+    const ids = Array.from(new Set(rawIds.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean)))
+    if (!ids.length) {
+      return { ok: false, dismissedCount: latest?.dismissedCount ?? 0, snapshot: latest }
+    }
+    const existing = await loadDismissedFindings()
+    const nextMap: Record<string, DoctorDismissedRecord> = { ...existing }
+    const ts = now()
+    const sourceFindings = rawLatest?.findings ?? latest?.findings ?? []
+    for (const id of ids) {
+      const f = sourceFindings.find((item) => item.id === id)
+      if (!f || !isDismissibleFinding(f)) continue
+      const curKb =
+        typeof f?.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
+      nextMap[id] = curKb !== null ? { dismissedAt: ts, metricKb: curKb } : { dismissedAt: ts }
+    }
+    await saveDismissedFindings(nextMap)
+    if (rawLatest) {
+      const lang = rawLatest.language ?? (await resolveLang())
+      const snap = await applyAndPublishRaw(rawLatest, lang, nextMap)
+      return { ok: true, dismissedCount: snap.dismissedCount ?? 0, snapshot: snap }
+    }
+    const snap = await performScan()
+    return { ok: true, dismissedCount: snap.dismissedCount ?? 0, snapshot: snap }
+  })
+
+  orca.panels.handle('doctor.restoreDismissed', async () => {
+    await saveDismissedFindings({})
+    if (rawLatest) {
+      const lang = rawLatest.language ?? (await resolveLang())
+      const snap = await applyAndPublishRaw(rawLatest, lang, {})
+      return { ok: true, dismissedCount: 0, snapshot: snap }
+    }
+    const snap = await performScan()
+    return { ok: true, dismissedCount: snap.dismissedCount ?? 0, snapshot: snap }
+  })
+
   orca.panels.handle('doctor.consult', async (input): Promise<DoctorConsultResponse> => {
     const symptom = typeof input?.symptom === 'string' ? input.symptom.trim() : ''
     const force = input?.force === true
@@ -1251,6 +1474,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
               ? { ...latest, consultedFindings: toConsultedFindingsMap(records) }
               : latest
             if (nextSnap) latest = nextSnap
+            if (rawLatest) {
+              rawLatest = { ...rawLatest, consultedFindings: toConsultedFindingsMap(records) }
+            }
             return {
               ok: true,
               alreadyDispatched: true,
@@ -1350,6 +1576,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         chatId,
         subject,
       })
+      if (rawLatest) {
+        rawLatest = { ...rawLatest, consultedFindings: toConsultedFindingsMap(records) }
+      }
       if (latest) {
         latest = { ...latest, consultedFindings: toConsultedFindingsMap(records) }
         try {
@@ -1509,6 +1738,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       await orca.storage.set(STORAGE_BOT_PROPOSED_AT, ts)
     } catch {
       // ignore storage error
+    }
+    if (rawLatest) {
+      rawLatest = { ...rawLatest, proposeBotRequestedAt: ts }
     }
     if (latest) {
       latest = { ...latest, proposeBotRequestedAt: ts }

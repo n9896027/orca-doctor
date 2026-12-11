@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id)
 
 const CLEANNEST_REPO_URL = 'https://github.com/n9896027/CleanNest'
 const CLEANNEST_BREW_CMD = 'brew install --cask n9896027/tap/cleannest'
+const SKIN_STORAGE_KEY = 'orca.doctor.skin'
 
 function applyTheme(scheme) {
   const isLight = scheme === 'light' || document.documentElement.classList.contains('light')
@@ -14,15 +15,40 @@ if (api?.on) {
 }
 applyTheme(document.documentElement.classList.contains('light') ? 'light' : 'dark')
 
+function normalizeSkin(raw) {
+  return raw === 'carbon' ? 'carbon' : 'obsidian'
+}
+
+function readStoredSkin() {
+  try {
+    return normalizeSkin(globalThis.localStorage?.getItem(SKIN_STORAGE_KEY))
+  } catch {
+    return 'obsidian'
+  }
+}
+
+function writeStoredSkin(skin) {
+  try {
+    globalThis.localStorage?.setItem(SKIN_STORAGE_KEY, skin)
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 const initialRawLocale = String(api?.locale || navigator.language || 'en').toLowerCase()
 let currentLang = initialRawLocale.startsWith('zh') ? 'zh' : 'en'
+let currentSkin = readStoredSkin()
+document.documentElement.dataset.skin = currentSkin
+
 let snapshot = null
 let scanning = false
 let switchingLang = false
+let switchingSkin = false
 let consultingForm = false
 let proposingBot = false
 let testingAlert = false
 let showAllBots = false
+let activeDeckTab = 'ws'
 const fixingActions = new Set()
 const failedFixMessages = new Map()
 const consultingFindings = new Set()
@@ -31,16 +57,27 @@ const localConsultedFindings = new Map()
 let confirmReconsultFindingId = ''
 let openingConsultChatId = ''
 const openDimensions = new Set()
+let activeInspectorDim = ''
 let autoOpenedOnLoad = false
 let optimizingAction = ''
-let optimizerSettingsAutoOpened = false
 let fixingAll = false
+let dismissBusy = false
 const openMoreKeys = new Set()
-let laterTierOpen = false
+let laterTierUserPref = null
+let lastRenderedLaterOpen = false
+
+function applySkin(skin) {
+  currentSkin = normalizeSkin(skin)
+  document.documentElement.dataset.skin = currentSkin
+  writeStoredSkin(currentSkin)
+}
 
 const I18N = {
   zh: {
-    statusLabels: { healthy: '健康正常', warning: '存在预警', error: '存在故障', neutral: '体检中' },
+    statusLabels: { healthy: '正常', warning: '待处理', error: '故障', neutral: '扫描中' },
+    skinObsidian: '◆ 黑曜',
+    skinCarbon: '◆ 碳金',
+    skinTip: '切换主题材质（A1 黑曜薄膜 ⇄ A3 锻造碳金）',
     dimShort: {
       runtime_watchdog: '守护',
       home_chat_bloat: '聊天',
@@ -50,19 +87,38 @@ const I18N = {
       mcp_privilege_boundary: '权限',
       mac_vitals_and_orphans: '散热',
     },
-    rescanBtn: '立即体检',
-    rescanBusy: '体检中…',
+    rescanTitle: '立即体检',
+    rescanBusy: '…',
     langSwitchLabel: 'EN',
-    findingsTitle: '异常处置队列',
+    ledNominal: (p, tot) => `${p}/${tot} 正常`,
+    ledIgnored: (n) => `${n} 已忽略`,
+    restoreTitle: '恢复已忽略项',
+    dimStatusLabels: { ok: '正常', warning: '待处理', error: '故障' },
+    locateCardBtn: '定位卡片 ↓',
+    closeInspectorTitle: '收起维度详情',
+    heroLeverageKicker: 'AI 算力杠杆',
+    heroSmoothKicker: '客户端流畅度',
+    heroWorktime: (hSpan, aSpan) => `人 ${hSpan} → 机 ${aSpan}`,
+    heroWorktimePending: '人机工时采集中',
+    heroSmoothSub: (tabs, warn, tot) => (warn > 0 ? `${tabs} 标签 · ${warn}/${tot} 待调` : `${tabs} 标签 · 设置最优`),
+    heroFootLeft: (since, spawned) => `起算 ${since} · ${spawned} 启动`,
+    heroFootLeftFallback: (tabs, agents) => `标签 ${tabs} · Agent ${agents}`,
+    heroFootRight: (prs, dbMb, deltaStr) => `${prs} PR · 库 ${dbMb}M${deltaStr}`,
+    heroFootRightFallback: (dbMb, deltaStr) => `会话库 ${dbMb}M${deltaStr}`,
+    heroScaleTip: (since, hHours, aHours, ratio, spawned, prs) =>
+      `起算 ${since} · 自然时长 ${hHours}h / 智能体累计 ${aHours}h${ratio ? `（等效 ${ratio}× 并行）` : ''} · ${spawned} 次启动 · ${prs} PR`,
+    healBtnObsidian: (n) => `一键自愈 ${n} 项 ✦`,
+    healBtnCarbon: (n) => `一键自愈 ${n} 项 ◆`,
+    healSubBase: '合并队列与安全优化，一次收口',
+    healSub: (dismissed) => (dismissed > 0 ? `合并队列与安全优化 · ${dismissed} 项已忽略` : '合并队列与安全优化，一次收口'),
+    nominalLine: '运行态最优 · 在线清理项已精简',
+    dismissedBar: (n) => `已忽略 ${n} 项`,
+    restoreDismissedBtn: '恢复显示',
     findingsNone: '0 项异常',
-    findingsMeta: (e, w, f) => `故障 ${e} · 预警 ${w} · 可自愈 ${f}`,
-    allClear: '7 大维度运行平稳，当前无需介入处理',
     loadingFindings: '正在采集 7 维运行态基线…',
-    sevErr: '故障',
-    sevWarn: '预警',
-    fixing: '修复并复检中…',
-    retryFix: '重试修复',
-    fixDefault: '一键修复',
+    fixing: '处理中…',
+    retryFix: '重试',
+    fixDefault: '自动处理',
     consultFinding: '派单深度会诊',
     consultFindingBusy: '派单中…',
     retryConsult: '重试派单',
@@ -72,332 +128,320 @@ const I18N = {
     openingConsultChatBtn: '打开中…',
     reconsultBtn: '重新派单',
     reconsultConfirmMsg: (bot) => `此前已向 ${bot} 派单，确认再次新建一条深度会诊会话？`,
-    reconsultConfirmBtn: '确认新建会诊',
+    reconsultConfirmBtn: '确认新建',
     reconsultCancelBtn: '取消',
-    lastFixFailed: (m) => `上次修复失败：${m}`,
     lastConsultFailed: (m) => `上次派单失败：${m}`,
-    stepsTitle: '怎么处理',
     evidenceTitle: '查看证据',
     copySteps: '复制步骤',
     copyIssue: '复制 Issue 草稿',
     stepsCopied: '已复制处理步骤。',
-    issueCopied: '已复制 Issue 草稿（已匿名，不含群名、Bot 名和消息内容），可粘贴到 Orca 官方反馈渠道。',
+    issueCopied: '已复制匿名 Issue 草稿，可提交至 Orca 官方反馈渠道。',
     copyFallback: '剪贴板不可用，请手动复制：',
     groupCount: (n) => `${n} 项`,
-    quickFixBar: (txt) => `可一键处理：${txt}`,
-    quickFixBtn: '一键处理',
-    quickFixBusy: '处理中…',
-    trendChip: (h, d) => `会话库 ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
-    trendCollecting: (h) => `趋势采集中（${h}/6h）`,
-    verdictYou: (n) => `需要你处理 ${n} 件`,
-    verdictAuto: (n) => `Doctor 能代劳 ${n} 件，点一下就好`,
-    verdictLater: (n) => `没有急事，${n} 件可以稍后看`,
-    verdictAllClear: '一切正常，不用管',
-    verdictSubAuto: (n) => `Doctor 能代劳 ${n} 件`,
-    verdictSubLater: (n) => `${n} 件可以稍后`,
-    tierAuto: 'Doctor 能代劳',
-    tierLater: (n) => `可以稍后（${n}）`,
-    fixAllBtn: '全部处理',
-    fixAllBusy: '处理中…',
-    fixAllDone: (ok, total) => `已处理 ${ok}/${total} 件`,
-    howTo: '怎么做',
+    tierLater: (n) => `可稍后处理（${n}）`,
+    fixAllBusy: '自愈中…',
+    fixAllDone: (ok, total) => `已自愈 ${ok}/${total} 项`,
     more: '详情',
+    dismissBtn: '忽略',
+    dismissAllBtn: '全部忽略',
+    dismissErr: (e) => `忽略失败：${e}`,
+    autoSumStuck: (n) => `清理 ${n} 个卡死调度`,
+    autoSumRerun: (n) => `重跑 ${n} 个失败自动化`,
     rowLimit: (cur, lim) => `${cur} / 上限 ${lim}`,
     rowLater: '可稍后',
     moreRows: (n) => `还有 ${n} 项`,
-    countBadge: (e, w) => (e && w ? `${e} 严重 · ${w} 可稍后` : e ? `${e} 严重` : `${w} 项`),
-    findingsTotal: (n) => `共 ${n} 项`,
     openConsultErr: (e) => `打开会诊会话失败：${e}`,
-    meterCur: (v) => `当前 ${v} KB`,
-    meterLimit: (v, pct) => `阈值 ${v} KB (${pct}%)`,
-    sessionChip: (s) => `会话 #${s}`,
-    itemsChip: (n) => `${n} 条记录`,
-    matchedChip: (s) => `匹配：${s}`,
-    thermalTitle: '热力与算力波形',
-    legTemp: '温度 °C',
-    legCpu: 'CPU %',
-    avg5m: (v) => `5m 均 ${v}°C`,
-    avg5mEmpty: '5m 均 --',
-    cpuRange: (c, lo, hi) => `CPU ${c} · 极值 ${lo}–${hi}°C`,
-    cpuOnly: (c) => `CPU ${c}`,
-    nowLabel: '现在',
-    limit75: '75°C 警戒线',
-    noCleanNestCurve: '安装开源 CleanNest 后解锁 30m 实时硬件温度波形',
-    memoryTitle: '统一内存与核心守护',
-    memReclaimable: (v) => `可回收 ${v} GB`,
+    vitalsTitle: '统一内存 & 热力',
+    vitalsHead: (freeStr, tempStr) => [freeStr, tempStr].filter(Boolean).join(' · ') || '--',
+    memReclaimable: (v) => `余 ${v}G`,
     memPending: '内存待采样',
     memEmpty: '暂无内存分布桶数据',
-    memBasicLoad: (cpu, disk) => `系统负载 ${cpu ?? '--'}% · 磁盘余 ${disk ?? '--'} GB`,
-    cnPill: '⚡ CleanNest ↗',
-    cnPromoTitle: '⚡ 联动 CleanNest 解锁硬件与孤儿进程遥测',
-    cnPromoDesc: '安装开源 Apple 公证工具 CleanNest，即可显示 30 分钟核心温度曲线、统一内存分层光谱与孤儿 MCP 审计（零后台打扰）。',
-    cnCopyBrew: '复制 brew install 命令',
+    memShortLabels: {
+      localModelRuntime: '模型',
+      generalApps: '应用',
+      agentAndMCPStack: 'Agent',
+      kernelWiredAndCompressed: '内核',
+      containersAndVMs: '容器',
+      freeAndReclaimable: '可回收',
+    },
+    memBasicLoad: (cpu, disk) => `负载 ${cpu ?? '--'}% · 磁盘余 ${disk ?? '--'}G`,
+    noCleanNestCurve: '安装 CleanNest 后显示 30m 实时热力波形',
+    avg5m: (v) => `均 ${v}°C`,
+    avg5mEmpty: '均 --',
+    cpuRange: (c, lo, hi) => `CPU ${c} · ${lo}–${hi}°C`,
+    cpuOnly: (c) => `CPU ${c}`,
+    limit75: '75°C 警戒线',
+    cnPill: 'CleanNest ↗',
+    cnPromoTitle: '联动 CleanNest 解锁硬件热力与孤儿审计',
+    cnPromoDesc: '安装开源 Apple 公证工具 CleanNest 后显示 30 分钟核心温度与内存光谱。',
+    cnCopyBrew: '复制 brew 安装命令',
     cnBrewCopied: '已复制 CleanNest 安装命令：',
     cnOpenRepo: 'CleanNest GitHub ↗',
-    cnRepoCopied: '已复制 CleanNest GitHub 仓库地址：',
-    orcaOffline: '离线',
-    orphansLabel: (v) => `孤儿 ${v ?? '--'}`,
-    diskFreeLabel: (v) => (typeof v === 'number' ? `磁盘余 ${v} GB` : '磁盘 --'),
-    fleetWsTitle: '编队节点与工作区负载',
-    fleetWsSingle: (wt) => `单机本机 · ${wt} 活跃工作区`,
-    fleetWsMulti: (on, tot, wt) => `${on}/${tot} 节点在线 · ${wt} 活跃工作区`,
+    cnRepoCopied: '已复制 CleanNest 仓库地址：',
+    deckTabWs: (n) => `工作区 ${n}`,
+    deckTabBots: (n) => `Bot 水位 ${n}`,
+    deckTabCron: (n) => `定时 ${n}`,
     fleetLocalTag: '本机',
     fleetRemoteTag: '配对',
     fleetStates: { online: '在线', strained: '承压', offline: '离线' },
-    orcaAppLbl: 'Orca 客户端',
-    mainLbl: 'Main',
-    rendererLbl: '渲染',
-    helpersLbl: 'Helpers',
-    wsEmpty: '暂未探测到重度工作区内存记录',
-    loadingWs: '正在读取 Orca 进程与配对节点负载…',
+    orcaAppLbl: 'Orca 本体',
+    orcaProcTag: (m, r) => `${Math.round(m)}+${Math.round(r)}M`,
+    wsEmpty: '暂未探测到重度工作区负载',
+    loadingWs: '正在读取编队与工作区负载…',
     wsSessLbl: (n) => `${n} 会话`,
-    testAlertBtn: '发送测试通知',
-    testAlertBusy: '发送中…',
-    testAlertCallErr: (e) => `测试通知异常：${e}`,
-    pollLive: (s) => `${s}s 实时`,
-    pollBg: (s) => `${s}s 后台`,
-    botChatsTitle: 'Bot 主聊天水位',
-    botChatsMeta: (wt, bots) => `${wt} 活跃工作区 · ${bots} Bot`,
-    botChatsEmpty: '暂无 Bot 主聊天采样明细',
+    botChatsMeta: (wt, bots) => `${wt} 活跃区 · ${bots} Bot`,
+    botChatsEmpty: '暂无 Bot 主聊天明细',
     botFork: (n) => `${n} 分叉`,
-    botMetric: (kb, items) => `<strong>${kb} KB</strong> · ${items} 条`,
+    botMetric: (kb, items) => `${kb} KB · ${items} 条`,
     botLimitTip: (kb) => `膨胀阈值 ${kb} KB`,
     showAllBots: (n) => `查看全部 ${n} 个 Bot`,
     showTopBots: '收起至前 6 项',
-    autoTitle: '自动化错峰刻度',
     autoMeta: (e, c, ev, o) => `${e}启用 · ${c}定时 · ${ev}事件 · ${o}单次`,
-    autoEmpty: '暂无自动化调度采样数据',
-    extraCron: (n) => `另有 ${n} 条非标准表达式周期任务在后台运行`,
-    consultTitle: '未知错误会诊与急救',
-    botOnline: (name) => `● 专职接诊：${name}`,
-    botFallback: (name) => `暂派 ${name}（待建专职 Bot）`,
-    botNone: '未检测到 Bot（待建）',
-    symptomPlaceholder: '描述新异常（如：某 Bot 无响应、卡重连…）',
+    autoEmpty: '暂无自动化调度数据',
+    extraCron: (n) => `另有 ${n} 条后台周期任务`,
+    cronPeriods: [
+      { key: 'morning', name: '早', range: '06–12' },
+      { key: 'afternoon', name: '中', range: '12–18' },
+      { key: 'evening', name: '晚', range: '18–24' },
+      { key: 'night', name: '夜', range: '00–06' },
+    ],
+    cronCadenceName: '全天',
+    cronCadenceRange: '轮巡',
+    cronPeriodIdle: '空闲 · 无定点任务',
+    dayLabels: { wkdy: '工作日', wknd: '周末', d0: '周日', d1: '周一', d2: '周二', d3: '周三', d4: '周四', d5: '周五', d6: '周六' },
+    optSettingsWarnSummary: (w, tot) => `流畅度设置核查：${w}/${tot} 项建议调整`,
+    optSettingsOkSummary: (tot) => `流畅度设置核查：${tot}/${tot} 项已达推荐`,
+    optSettingsOtherOk: (n) => `✓ 其余 ${n} 项已达推荐状态`,
+    optSettingsAllOk: (n) => `✓ 全部 ${n} 项已达推荐状态`,
+    optSettingRec: '建议',
+    settingsManualHint: '在 Orca 设置（⌘,）调整后自动变绿',
+    copySettingsBtn: '复制清单',
+    settingsChecklistCopied: '已复制待调设置与路径：',
+    consultTitle: '深度会诊 & 急救',
+    botOnline: (name) => `● 接诊：${name}`,
+    botFallback: (name) => `暂派 ${name}`,
+    botNone: '待建 Bot',
+    symptomPlaceholder: '描述新异常（如：某 Bot 无响应…）',
     consultBtn: '派单会诊',
     consultBusy: '派单中…',
-    proposeDefault: '向现有 Bot 申请创建 orca-doctor',
-    proposeBusy: '正在发送申请…',
-    proposeSent: '已发送创建提案（去对应 Bot 主聊天确认）',
-    copyCliBtn: '复制外部终端急救命令',
-    dimsTitle: '7 维临床体检凭单',
-    dimsMeta: (p, t) => `${p} / ${t} 通过`,
+    proposeDefault: '创建 orca-doctor Bot',
+    proposeBusy: '发送中…',
+    proposeSent: '已发提案（去主聊天确认）',
+    testAlertBtn: '测试通知',
+    testAlertBusy: '发送中…',
+    testAlertCallErr: (e) => `测试通知异常：${e}`,
+    copyCliBtn: '复制终端急救命令',
+    dimsTitle: '7 维体检凭单',
+    dimsMeta: (p, t) => `${p}/${t}`,
     dimNoDetails: '无额外明细',
-    rescanOk: (p, t) => `已完成全量体检（${p}/${t} 通过）。`,
+    orcaOffline: '离线',
+    daemonsOnline: (n, orph) => (typeof orph === 'number' ? `${n} 守护在线 · 孤儿 ${orph}` : `${n} 守护在线`),
+    orphansLabel: (v) => `孤儿 ${v ?? '--'}`,
+    diskFreeLabel: (v) => (typeof v === 'number' ? `磁盘余 ${v}G` : '磁盘 --'),
+    pollLive: (s) => `${s}s 实时`,
+    pollBg: (s) => `${s}s 后台`,
+    rescanOk: (p, t) => `体检完成（${p}/${t} 通过）。`,
     rescanErr: (e) => `体检失败：${e}`,
+    panelReloadHint: '插件已在后台重启：请点 Orca 右上角「Doctor」关闭再重开面板。',
     fixOkDefault: '修复成功并已复检。',
-    fixErrDefault: '修复失败，请检查日志或重试。',
+    fixErrDefault: '修复失败，请重试。',
     fixCallErr: (e) => `修复调用异常：${e}`,
-    consultNeedSymptom: '请先输入一条需要排查的未知症状描述。',
+    consultNeedSymptom: '请先输入异常症状描述。',
     consultErrDefault: '派单失败。',
     consultCallErr: (e) => `派单请求异常：${e}`,
     proposeDoneDefault: '请求已处理。',
     proposeCallErr: (e) => `发送创建提案失败：${e}`,
-    cliCopied: '已复制外部终端急救命令（Orca 卡死时可直接粘贴到任意终端/T3 Code 运行）：',
-    cliFallback: '请复制以下外部终端急救命令：',
+    cliCopied: '已复制外部终端急救命令：',
+    cliFallback: '请复制外部终端急救命令：',
     snapshotErr: (e) => `读取体检数据失败：${e}`,
-    optTitle: '流畅度体检与一键优化',
-    optScoreText: (s) => `${s} / 100`,
-    optAllBtn: '⚡ 一键安全优化',
-    optAllBusy: '优化并复检中…',
-    optAllCleanBtn: '在线项已精简',
-    optStepRun: '执行',
-    optStepBusy: '执行中…',
-    optReversible: '可逆',
-    optMetricsTabs: (t, a, busiest, bc) =>
-      busiest ? `标签 ${t}（Agent ${a} · ${busiest} ${bc}）` : `标签 ${t}（Agent ${a}）`,
-    optMetricsProc: (m, r) => `Main ${Math.round(m)}M · 渲染 ${Math.round(r)}M`,
-    optMetricsDb: (db, wal, vault) => `Session DB ${(db + wal).toFixed(0)}M · Vault ${vault.toFixed(0)}M`,
-    optOnlineLean: '暂无可在线一键清理的冗余项（旧日志/闲置仓/滞留终端均为 0）。',
-    optSettingsWarnSummary: (w, tot) => `客户端流畅度设置核查：${w}/${tot} 项建议调整（改后自动变绿）`,
-    optSettingsOkSummary: (tot) => `客户端流畅度设置核查：${tot}/${tot} 项已达推荐状态`,
-    optSettingCur: '当前',
-    optSettingRec: '建议',
-    optOkDefault: '安全优化已完成并复检。',
-    optErrDefault: '安全优化未全部完成，请查看详情。',
+    optOkDefault: '安全优化完成并已复检。',
+    optErrDefault: '安全优化未全部完成。',
     optCallErr: (e) => `优化调用异常：${e}`,
-    settingsManualHint: '请在 Orca 设置（⌘,）中按下方路径手动调整，改后自动变绿',
-    copySettingsBtn: '复制待调设置清单',
-    settingsChecklistCopied: '已复制待调设置与 Orca 菜单路径清单：',
   },
   en: {
-    statusLabels: { healthy: 'Healthy', warning: 'Warning', error: 'Critical', neutral: 'Scanning' },
+    statusLabels: { healthy: 'Nominal', warning: 'Attention', error: 'Critical', neutral: 'Scanning' },
+    skinObsidian: '◆ Obsidian',
+    skinCarbon: '◆ Carbon',
+    skinTip: 'Toggle material skin (A1 Obsidian Halo ⇄ A3 Forged Carbon Gold)',
     dimShort: {
-      runtime_watchdog: 'Guard',
-      home_chat_bloat: 'Chats',
+      runtime_watchdog: 'Core',
+      home_chat_bloat: 'Chat',
       automation_health: 'Cron',
-      plugin_health: 'Plugs',
+      plugin_health: 'Plug',
       soul_and_group_hygiene: 'SOUL',
       mcp_privilege_boundary: 'MCP',
       mac_vitals_and_orphans: 'Mac',
     },
-    rescanBtn: 'Scan',
-    rescanBusy: 'Scanning…',
+    rescanTitle: 'Rescan now',
+    rescanBusy: '…',
     langSwitchLabel: '中',
-    findingsTitle: 'Action Queue',
+    ledNominal: (p, tot) => `${p}/${tot} nominal`,
+    ledIgnored: (n) => `${n} muted`,
+    restoreTitle: 'Restore muted items',
+    dimStatusLabels: { ok: 'OK', warning: 'Warn', error: 'Error' },
+    locateCardBtn: 'Locate ↓',
+    closeInspectorTitle: 'Close dimension details',
+    heroLeverageKicker: 'PARALLEL LEVERAGE',
+    heroSmoothKicker: 'SMOOTHNESS',
+    heroWorktime: (hSpan, aSpan) => `Human ${hSpan} → AI ${aSpan}`,
+    heroWorktimePending: 'Collecting worktime',
+    heroSmoothSub: (tabs, warn, tot) => (warn > 0 ? `${tabs} tabs · ${warn}/${tot} tune` : `${tabs} tabs · optimal`),
+    heroFootLeft: (since, spawned) => `Since ${since} · ${spawned} runs`,
+    heroFootLeftFallback: (tabs, agents) => `${tabs} tabs · ${agents} agent`,
+    heroFootRight: (prs, dbMb, deltaStr) => `${prs} PRs · DB ${dbMb}M${deltaStr}`,
+    heroFootRightFallback: (dbMb, deltaStr) => `Session DB ${dbMb}M${deltaStr}`,
+    heroScaleTip: (since, hHours, aHours, ratio, spawned, prs) =>
+      `Since ${since} · Wall ${hHours}h / Agent ${aHours}h${ratio ? ` (${ratio}× parallel)` : ''} · ${spawned} spawned · ${prs} PRs`,
+    healBtnObsidian: (n) => `Self-Heal ${n} ✦`,
+    healBtnCarbon: (n) => `Self-Heal ${n} ◆`,
+    healSubBase: 'Unified queue & safe cleanup',
+    healSub: (dismissed) => (dismissed > 0 ? `Unified queue & safe cleanup · ${dismissed} muted` : 'Unified queue & safe cleanup'),
+    nominalLine: 'Runtime optimal · online cleanups clear',
+    dismissedBar: (n) => `${n} muted`,
+    restoreDismissedBtn: 'Restore',
     findingsNone: '0 issues',
-    findingsMeta: (e, w, f) => `${e} err · ${w} warn · ${f} fixable`,
-    allClear: 'All 7 diagnostic dimensions passed. No manual intervention required.',
     loadingFindings: 'Collecting 7-dimension runtime baseline…',
-    sevErr: 'ERR',
-    sevWarn: 'WARN',
-    fixing: 'Fixing & Rescanning…',
-    retryFix: 'Retry Fix',
+    fixing: 'Working…',
+    retryFix: 'Retry',
     fixDefault: 'Auto-Fix',
     consultFinding: 'Diagnose via Bot',
     consultFindingBusy: 'Dispatching…',
     retryConsult: 'Retry Dispatch',
-    consultDispatched: (bot, hhmm) => `✓ Dispatched · ${bot} (${hhmm})`,
-    consultDispatchedNoTime: (bot) => `✓ Dispatched · ${bot}`,
+    consultDispatched: (bot, hhmm) => `✓ Sent · ${bot} (${hhmm})`,
+    consultDispatchedNoTime: (bot) => `✓ Sent · ${bot}`,
     openConsultChatBtn: 'Open chat ↗',
     openingConsultChatBtn: 'Opening…',
     reconsultBtn: 'Re-dispatch',
-    reconsultConfirmMsg: (bot) => `Already dispatched to ${bot}. Start another diagnostic thread?`,
-    reconsultConfirmBtn: 'Confirm New Thread',
+    reconsultConfirmMsg: (bot) => `Already dispatched to ${bot}. Open a new thread?`,
+    reconsultConfirmBtn: 'Confirm',
     reconsultCancelBtn: 'Cancel',
-    lastFixFailed: (m) => `Last fix failed: ${m}`,
-    lastConsultFailed: (m) => `Last dispatch failed: ${m}`,
-    stepsTitle: 'How to fix',
+    lastConsultFailed: (m) => `Dispatch failed: ${m}`,
     evidenceTitle: 'Evidence',
     copySteps: 'Copy steps',
     copyIssue: 'Copy issue draft',
     stepsCopied: 'Steps copied.',
-    issueCopied: 'Issue draft copied (anonymized: no group names, bot names, or message text). Paste it into an Orca feedback channel.',
+    issueCopied: 'Anonymized issue draft copied.',
     copyFallback: 'Clipboard unavailable; copy manually:',
     groupCount: (n) => `${n} items`,
-    quickFixBar: (txt) => `Ready to fix: ${txt}`,
-    quickFixBtn: 'Fix now',
-    quickFixBusy: 'Fixing…',
-    trendChip: (h, d) => `Session DB ${h}h ${d >= 0 ? '+' : ''}${Math.round(d)}M`,
-    trendCollecting: (h) => `Collecting trend (${h}/6h)`,
-    verdictYou: (n) => `${n} thing${n > 1 ? 's' : ''} need${n > 1 ? '' : 's'} you`,
-    verdictAuto: (n) => `Doctor can handle ${n} item${n > 1 ? 's' : ''} in one click`,
-    verdictLater: (n) => `Nothing urgent · ${n} can wait`,
-    verdictAllClear: 'All good, nothing to do',
-    verdictSubAuto: (n) => `Doctor can handle ${n}`,
-    verdictSubLater: (n) => `${n} can wait`,
-    tierAuto: 'Doctor can handle',
     tierLater: (n) => `Can wait (${n})`,
-    fixAllBtn: 'Fix all',
-    fixAllBusy: 'Fixing…',
-    fixAllDone: (ok, total) => `Handled ${ok}/${total}`,
-    howTo: 'How to fix',
+    fixAllBusy: 'Healing…',
+    fixAllDone: (ok, total) => `Healed ${ok}/${total}`,
     more: 'Details',
+    dismissBtn: 'Mute',
+    dismissAllBtn: 'Mute all',
+    dismissErr: (e) => `Failed to mute: ${e}`,
+    autoSumStuck: (n) => `Clear ${n} stuck run${n > 1 ? 's' : ''}`,
+    autoSumRerun: (n) => `Rerun ${n} failed job${n > 1 ? 's' : ''}`,
     rowLimit: (cur, lim) => `${cur} / limit ${lim}`,
-    rowLater: 'can wait',
+    rowLater: 'later',
     moreRows: (n) => `${n} more`,
-    countBadge: (e, w) => (e && w ? `${e} critical · ${w} can wait` : e ? `${e} critical` : `${w} items`),
-    findingsTotal: (n) => `${n} total`,
-    openConsultErr: (e) => `Failed to open diagnostic chat: ${e}`,
-    meterCur: (v) => `Current ${v} KB`,
-    meterLimit: (v, pct) => `Limit ${v} KB (${pct}%)`,
-    sessionChip: (s) => `Session #${s}`,
-    itemsChip: (n) => `${n} items`,
-    matchedChip: (s) => `Matched: ${s}`,
-    thermalTitle: 'Thermal & CPU Waveform',
-    legTemp: 'Temp °C',
-    legCpu: 'CPU %',
-    avg5m: (v) => `5m avg ${v}°C`,
-    avg5mEmpty: '5m avg --',
+    openConsultErr: (e) => `Failed to open chat: ${e}`,
+    vitalsTitle: 'MEMORY & THERMAL',
+    vitalsHead: (freeStr, tempStr) => [freeStr, tempStr].filter(Boolean).join(' · ') || '--',
+    memReclaimable: (v) => `Free ${v}G`,
+    memPending: 'Memory pending',
+    memEmpty: 'No memory bucket data',
+    memShortLabels: {
+      localModelRuntime: 'Model',
+      generalApps: 'Apps',
+      agentAndMCPStack: 'Agent',
+      kernelWiredAndCompressed: 'Kern',
+      containersAndVMs: 'VM',
+      freeAndReclaimable: 'Free',
+    },
+    memBasicLoad: (cpu, disk) => `CPU ${cpu ?? '--'}% · Disk ${disk ?? '--'}G`,
+    noCleanNestCurve: 'Install CleanNest for 30m Apple Silicon thermal curve',
+    avg5m: (v) => `Avg ${v}°C`,
+    avg5mEmpty: 'Avg --',
     cpuRange: (c, lo, hi) => `CPU ${c} · ${lo}–${hi}°C`,
     cpuOnly: (c) => `CPU ${c}`,
-    nowLabel: 'Now',
     limit75: '75°C threshold',
-    noCleanNestCurve: 'Install open-source CleanNest to unlock 30m Apple Silicon thermal waveform',
-    memoryTitle: 'Unified Memory & Guards',
-    memReclaimable: (v) => `Free ${v} GB`,
-    memPending: 'Memory pending',
-    memEmpty: 'No memory bucket telemetry available',
-    memBasicLoad: (cpu, disk) => `CPU load ${cpu ?? '--'}% · Disk free ${disk ?? '--'} GB`,
-    cnPill: '⚡ CleanNest ↗',
-    cnPromoTitle: '⚡ Unlock Hardware Thermal & Orphan MCP Telemetry with CleanNest',
-    cnPromoDesc: 'Install open-source notarized CleanNest for macOS to enable live 30m temperature curves, unified memory spectrum, and orphan MCP auditing.',
+    cnPill: 'CleanNest ↗',
+    cnPromoTitle: 'Unlock Hardware Thermal & Orphan MCP with CleanNest',
+    cnPromoDesc: 'Install open-source notarized CleanNest for live 30m temperature curves and unified memory.',
     cnCopyBrew: 'Copy brew install',
     cnBrewCopied: 'Copied CleanNest install command:',
     cnOpenRepo: 'CleanNest GitHub ↗',
     cnRepoCopied: 'Copied CleanNest GitHub URL:',
-    orcaOffline: 'offline',
-    orphansLabel: (v) => `Orphans ${v ?? '--'}`,
-    diskFreeLabel: (v) => (typeof v === 'number' ? `Disk ${v} GB` : 'Disk --'),
-    fleetWsTitle: 'Fleet & Active Workspaces',
-    fleetWsSingle: (wt) => `Local host · ${wt} active`,
-    fleetWsMulti: (on, tot, wt) => `${on}/${tot} online · ${wt} active`,
+    deckTabWs: (n) => `Workspaces ${n}`,
+    deckTabBots: (n) => `Bots ${n}`,
+    deckTabCron: (n) => `Cron ${n}`,
     fleetLocalTag: 'Local',
     fleetRemoteTag: 'Paired',
     fleetStates: { online: 'Online', strained: 'Strained', offline: 'Offline' },
     orcaAppLbl: 'Orca App',
-    mainLbl: 'Main',
-    rendererLbl: 'Renderer',
-    helpersLbl: 'Helpers',
+    orcaProcTag: (m, r) => `${Math.round(m)}+${Math.round(r)}M`,
     wsEmpty: 'No heavy workspace load detected',
-    loadingWs: 'Reading Orca & workspace telemetry…',
+    loadingWs: 'Reading fleet & workspace telemetry…',
     wsSessLbl: (n) => `${n} sess`,
+    botChatsMeta: (wt, bots) => `${wt} active · ${bots} bots`,
+    botChatsEmpty: 'No bot session details',
+    botFork: (n) => `${n} forks`,
+    botMetric: (kb, items) => `${kb} KB · ${items}`,
+    botLimitTip: (kb) => `Limit ${kb} KB`,
+    showAllBots: (n) => `Show all ${n} bots`,
+    showTopBots: 'Show top 6',
+    autoMeta: (e, c, ev, o) => `${e} on · ${c} cron · ${ev} evt · ${o} 1x`,
+    autoEmpty: 'No automation telemetry',
+    extraCron: (n) => `+${n} background schedule(s)`,
+    cronPeriods: [
+      { key: 'morning', name: 'Morn', range: '06–12' },
+      { key: 'afternoon', name: 'Noon', range: '12–18' },
+      { key: 'evening', name: 'Eve', range: '18–24' },
+      { key: 'night', name: 'Night', range: '00–06' },
+    ],
+    cronCadenceName: '24h',
+    cronCadenceRange: 'loop',
+    cronPeriodIdle: 'Quiet · no fixed jobs',
+    dayLabels: { wkdy: 'Wkdy', wknd: 'Wknd', d0: 'Sun', d1: 'Mon', d2: 'Tue', d3: 'Wed', d4: 'Thu', d5: 'Fri', d6: 'Sat' },
+    optSettingsWarnSummary: (w, tot) => `Client Settings: ${w}/${tot} recommended to tune`,
+    optSettingsOkSummary: (tot) => `Client Settings: ${tot}/${tot} optimal`,
+    optSettingsOtherOk: (n) => `✓ ${n} other setting${n > 1 ? 's' : ''} optimal`,
+    optSettingsAllOk: (n) => `✓ All ${n} settings optimal`,
+    optSettingRec: 'Target',
+    settingsManualHint: 'Adjust in Orca Settings (⌘,) and lights turn green automatically',
+    copySettingsBtn: 'Copy checklist',
+    settingsChecklistCopied: 'Copied recommended settings & menu paths:',
+    consultTitle: 'Diagnosis & Rescue',
+    botOnline: (name) => `● Bot: ${name}`,
+    botFallback: (name) => `Fallback: ${name}`,
+    botNone: 'No bots yet',
+    symptomPlaceholder: 'Describe issue (e.g., stalled bot)…',
+    consultBtn: 'Diagnose',
+    consultBusy: 'Sending…',
+    proposeDefault: 'Create orca-doctor Bot',
+    proposeBusy: 'Sending…',
+    proposeSent: 'Proposal sent (confirm in Home Chat)',
     testAlertBtn: 'Test Alert',
     testAlertBusy: 'Sending…',
     testAlertCallErr: (e) => `Test alert failed: ${e}`,
+    copyCliBtn: 'Copy External Rescue CLI',
+    dimsTitle: '7-Dimension Report',
+    dimsMeta: (p, t) => `${p}/${t}`,
+    dimNoDetails: 'No extra details',
+    orcaOffline: 'offline',
+    daemonsOnline: (n, orph) => (typeof orph === 'number' ? `${n} daemons online · Orphans ${orph}` : `${n} daemons online`),
+    orphansLabel: (v) => `Orphans ${v ?? '--'}`,
+    diskFreeLabel: (v) => (typeof v === 'number' ? `Disk ${v}G` : 'Disk --'),
     pollLive: (s) => `${s}s live`,
     pollBg: (s) => `${s}s bg`,
-    botChatsTitle: 'Bot Context Gauges',
-    botChatsMeta: (wt, bots) => `${wt} active · ${bots} bots`,
-    botChatsEmpty: 'No bot Home Chat samples found',
-    botFork: (n) => `${n} fork`,
-    botMetric: (kb, items) => `<strong>${kb} KB</strong> · ${items}`,
-    botLimitTip: (kb) => `Bloat limit ${kb} KB`,
-    showAllBots: (n) => `Show all ${n} bots`,
-    showTopBots: 'Show top 6',
-    autoTitle: '60m Cron Distribution',
-    autoMeta: (e, c, ev, o) => `${e} on · ${c} cron · ${ev} evt · ${o} 1x`,
-    autoEmpty: 'No automation schedule telemetry',
-    extraCron: (n) => `+${n} non-standard interval job(s) running in background`,
-    consultTitle: 'Diagnosis & External Rescue',
-    botOnline: (name) => `● Dedicated: ${name}`,
-    botFallback: (name) => `Fallback: ${name}`,
-    botNone: 'No bots found yet',
-    symptomPlaceholder: 'Describe issue (e.g., stuck bot, stalled worker)…',
-    consultBtn: 'Diagnose',
-    consultBusy: 'Sending…',
-    proposeDefault: 'Propose Dedicated orca-doctor Bot',
-    proposeBusy: 'Sending proposal…',
-    proposeSent: 'Proposal sent (confirm card in Bot Home Chat)',
-    copyCliBtn: 'Copy External Rescue CLI',
-    dimsTitle: '7-Dimension Clinical Report',
-    dimsMeta: (p, t) => `${p} / ${t} passed`,
-    dimNoDetails: 'No extra details',
-    rescanOk: (p, t) => `Full audit complete (${p}/${t} passed).`,
+    rescanOk: (p, t) => `Audit complete (${p}/${t} passed).`,
     rescanErr: (e) => `Audit failed: ${e}`,
+    panelReloadHint: 'Plugin updated or restarted: click "Doctor" in Orca’s top-right toolbar to close & reopen.',
     fixOkDefault: 'Fix applied and re-verified.',
-    fixErrDefault: 'Fix failed. Check logs or retry.',
-    fixCallErr: (e) => `Fix invocation failed: ${e}`,
+    fixErrDefault: 'Fix failed.',
+    fixCallErr: (e) => `Fix call failed: ${e}`,
     consultNeedSymptom: 'Enter a symptom description first.',
     consultErrDefault: 'Dispatch failed.',
     consultCallErr: (e) => `Dispatch error: ${e}`,
     proposeDoneDefault: 'Proposal handled.',
-    proposeCallErr: (e) => `Failed to send proposal: ${e}`,
-    cliCopied: 'Copied external rescue command (run outside Orca if it freezes):',
-    cliFallback: 'Copy this external rescue CLI command:',
-    snapshotErr: (e) => `Failed to load audit snapshot: ${e}`,
-    optTitle: 'Performance Optimizer',
-    optScoreText: (s) => `${s} / 100`,
-    optAllBtn: '⚡ 1-Click Optimize',
-    optAllBusy: 'Optimizing…',
-    optAllCleanBtn: 'All Clean',
-    optStepRun: 'Run',
-    optStepBusy: 'Running…',
-    optReversible: 'Reversible',
-    optMetricsTabs: (t, a, busiest, bc) =>
-      busiest ? `Tabs ${t} (${a} agent · ${busiest} ${bc})` : `Tabs ${t} (${a} agent)`,
-    optMetricsProc: (m, r) => `Main ${Math.round(m)}M · Rend ${Math.round(r)}M`,
-    optMetricsDb: (db, wal, vault) => `Session DB ${(db + wal).toFixed(0)}M · Vault ${vault.toFixed(0)}M`,
-    optOnlineLean: 'No safe online cleanups pending (rotated logs, stale repos & reclaimable workers are clear).',
-    optSettingsWarnSummary: (w, tot) => `Client Performance Settings: ${w}/${tot} recommended to tune (auto-updates)`,
-    optSettingsOkSummary: (tot) => `Client Performance Settings: ${tot}/${tot} optimal`,
-    optSettingCur: 'Now',
-    optSettingRec: 'Target',
-    optOkDefault: 'Safe optimization complete and re-verified.',
-    optErrDefault: 'Optimization did not finish cleanly.',
+    proposeCallErr: (e) => `Proposal failed: ${e}`,
+    cliCopied: 'Copied external rescue command:',
+    cliFallback: 'Copy external rescue CLI:',
+    snapshotErr: (e) => `Failed to load snapshot: ${e}`,
+    optOkDefault: 'Safe optimization complete.',
+    optErrDefault: 'Optimization incomplete.',
     optCallErr: (e) => `Optimize call failed: ${e}`,
-    settingsManualHint: 'Adjust manually in Orca Settings (⌘,) using the paths below; lights turn green automatically',
-    copySettingsBtn: 'Copy settings checklist',
-    settingsChecklistCopied: 'Copied recommended settings & menu paths:',
   },
 }
 
@@ -424,15 +468,17 @@ function escapeHtml(text) {
 
 function showBanner(tone, message, codeText = '') {
   const el = $('feedbackBanner')
+  if (!el) return
   if (!message) {
     el.hidden = true
+    el.className = 'banner'
     el.innerHTML = ''
     return
   }
   el.hidden = false
   el.dataset.tone = tone
-  el.innerHTML =
-    escapeHtml(message) + (codeText ? `<code>${escapeHtml(codeText)}</code>` : '')
+  el.className = `banner is-${tone}`
+  el.innerHTML = escapeHtml(message) + (codeText ? `<code class="banner-code">${escapeHtml(codeText)}</code>` : '')
 }
 
 function statusGlyph(status) {
@@ -441,33 +487,57 @@ function statusGlyph(status) {
   return '✓'
 }
 
+function fmtKb(kb) {
+  const n = Number(kb) || 0
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} MB` : `${Math.round(n)} KB`
+}
+
+function fmtWorktimeSpan(ms, lang) {
+  const n = Math.max(0, Number(ms) || 0)
+  const days = n / 86_400_000
+  if (days >= 0.1) return `${days.toFixed(1)}${lang === 'en' ? 'd' : '天'}`
+  const hours = n / 3_600_000
+  if (hours >= 1) return `${hours.toFixed(1)}${lang === 'en' ? 'h' : '小时'}`
+  return `${Math.max(1, Math.round(n / 60_000))}${lang === 'en' ? 'm' : '分'}`
+}
+
+function formatMbCompact(mb) {
+  const n = Number(mb) || 0
+  if (n >= 1024) return `${(n / 1024).toFixed(2)} GB`
+  return `${Math.round(n)} MB`
+}
+
 function applyStaticLabels() {
   const dict = t()
   document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en'
-  $('langBtn').textContent = dict.langSwitchLabel
-  $('rescanBtn').textContent = scanning ? dict.rescanBusy : dict.rescanBtn
-  $('findingsTitle').textContent = dict.findingsTitle
-  if ($('optimizerTitle')) $('optimizerTitle').textContent = dict.optTitle
-  $('thermalTitle').textContent = dict.thermalTitle
-  $('legTempLbl').textContent = dict.legTemp
-  $('legCpuLbl').textContent = dict.legCpu
-  $('memoryTitle').textContent = dict.memoryTitle
-  if ($('fleetWsTitle')) $('fleetWsTitle').textContent = dict.fleetWsTitle
-  if ($('loadingWsNote')) $('loadingWsNote').textContent = dict.loadingWs
-  $('botChatsTitle').textContent = dict.botChatsTitle
-  $('autoRulerTitle').textContent = dict.autoTitle
-  $('consultTitle').textContent = dict.consultTitle
-  $('symptomInput').placeholder = dict.symptomPlaceholder
-  $('consultBtn').textContent = consultingForm ? dict.consultBusy : dict.consultBtn
-  if ($('testAlertBtn')) $('testAlertBtn').textContent = testingAlert ? dict.testAlertBusy : dict.testAlertBtn
-  $('copyCliBtn').textContent = dict.copyCliBtn
-  $('dimsTitle').textContent = dict.dimsTitle
-  if ($('loadingFindingsNote')) {
-    $('loadingFindingsNote').textContent = dict.loadingFindings
+  const langBtn = $('langBtn')
+  if (langBtn) langBtn.textContent = dict.langSwitchLabel
+  const skinBtn = $('skinBtn')
+  if (skinBtn) {
+    skinBtn.textContent = currentSkin === 'carbon' ? dict.skinCarbon : dict.skinObsidian
+    skinBtn.title = dict.skinTip
   }
+  const rescanBtn = $('rescanBtn')
+  if (rescanBtn) {
+    rescanBtn.textContent = scanning ? dict.rescanBusy : '↻'
+    if (!snapshot) rescanBtn.title = dict.rescanTitle
+  }
+  if ($('heroLeverageKicker')) $('heroLeverageKicker').textContent = dict.heroLeverageKicker
+  if ($('optimizerTitle')) $('optimizerTitle').textContent = dict.heroSmoothKicker
+  if ($('memoryTitle')) $('memoryTitle').textContent = dict.vitalsTitle
+  if ($('loadingWsNote')) $('loadingWsNote').textContent = dict.loadingWs
+  if ($('consultTitle')) $('consultTitle').textContent = dict.consultTitle
+  if ($('symptomInput')) $('symptomInput').placeholder = dict.symptomPlaceholder
+  if ($('consultBtn')) $('consultBtn').textContent = consultingForm ? dict.consultBusy : dict.consultBtn
+  if ($('testAlertBtn')) $('testAlertBtn').textContent = testingAlert ? dict.testAlertBusy : dict.testAlertBtn
+  if ($('copyCliBtn')) $('copyCliBtn').textContent = dict.copyCliBtn
+  if ($('dimsTitle')) $('dimsTitle').textContent = dict.dimsTitle
+  if ($('loadingFindingsNote')) $('loadingFindingsNote').textContent = dict.loadingFindings
   if (!snapshot) {
-    $('statusBadge').textContent = dict.statusLabels.neutral
-    $('findingsMeta').textContent = dict.findingsNone
+    if ($('statusBadge')) $('statusBadge').textContent = dict.statusLabels.neutral
+    if ($('tabBtnWs')) $('tabBtnWs').textContent = dict.deckTabWs(0)
+    if ($('tabBtnBots')) $('tabBtnBots').textContent = dict.deckTabBots(0)
+    if ($('tabBtnCron')) $('tabBtnCron').textContent = dict.deckTabCron(0)
   }
 }
 
@@ -475,102 +545,181 @@ function renderHeaderAndMatrix(snap) {
   const dict = t()
   const dot = $('pulseDot')
   const badge = $('statusBadge')
-  dot.dataset.state = snap.status
-  badge.dataset.state = snap.status
-  badge.textContent = dict.statusLabels[snap.status] || snap.status
+  if (dot) dot.dataset.state = snap.status
+  if (badge) {
+    badge.dataset.state = snap.status
+    badge.textContent = dict.statusLabels[snap.status] || snap.status
+  }
 
-  const timeOnly = String(snap.generatedAtText || '').split(' ').pop() || '--:--:--'
-  $('scanStamp').textContent = timeOnly
+  const rescanBtn = $('rescanBtn')
+  if (rescanBtn && !scanning) {
+    const timeOnly = String(snap.generatedAtText || '').split(' ').pop() || '--:--:--'
+    rescanBtn.title = `${dict.rescanTitle} · ${timeOnly}`
+  }
 
   const strip = $('matrixStrip')
   const dims = snap.dimensions || []
-  strip.innerHTML = dims
-    .map((d) => {
-      const label = dict.dimShort[d.id] || d.title.slice(0, 4)
-      return `
-        <button
-          type="button"
-          class="matrix-cell is-${escapeHtml(d.status)}"
-          data-jump-dim="${escapeHtml(d.id)}"
-          title="${escapeHtml(d.title)}: ${escapeHtml(d.summary)}"
-        >
-          <span class="matrix-icon" aria-hidden="true">${statusGlyph(d.status)}</span>
-          <span class="matrix-lbl">${escapeHtml(label)}</span>
-        </button>
-      `
-    })
-    .join('')
+  if (activeInspectorDim && !dims.some((d) => d.id === activeInspectorDim)) {
+    activeInspectorDim = ''
+  }
+  const dimCounts = new Map()
+  for (const f of snap.findings || []) {
+    if (f?.dimension) dimCounts.set(f.dimension, (dimCounts.get(f.dimension) || 0) + 1)
+  }
+  if (strip) {
+    strip.innerHTML = dims
+      .map((d) => {
+        const count = dimCounts.get(d.id) || 0
+        const shortLbl = dict.dimShort[d.id] || d.title
+        const titleTxt = count > 0 ? `${shortLbl} (${count}): ${d.summary}` : `${shortLbl}: ${d.summary}`
+        const isActive = activeInspectorDim === d.id
+        return `<button type="button" class="matrix-cell is-${escapeHtml(d.status)}${isActive ? ' is-active' : ''}" data-jump-dim="${escapeHtml(d.id)}" aria-expanded="${isActive ? 'true' : 'false'}" title="${escapeHtml(titleTxt)}" aria-label="${escapeHtml(titleTxt)}"><i class="matrix-dot" aria-hidden="true"></i><span class="matrix-lbl">${escapeHtml(shortLbl)}</span></button>`
+      })
+      .join('')
+  }
+
+  renderDimInspector(snap)
 }
 
-function parseEvidenceForDisplay(finding, botChats, groupChats) {
+function renderDimInspector(snap) {
   const dict = t()
-  const raw = String(finding.evidence || '').trim()
-  const chips = []
-  let prose = ''
-
-  if (/^(?:session|items|bytes|matched)=/i.test(raw)) {
-    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
-    for (const part of parts) {
-      const mSession = /^session=([A-Za-z0-9_-]+)$/i.exec(part)
-      const mItems = /^items=(\d+)$/i.exec(part)
-      const mBytes = /^bytes=(\d+)(?:\s*\((.+)\))?$/i.exec(part)
-      const mMatched = /^matched=(.+)$/i.exec(part)
-      if (mSession) {
-        chips.push(dict.sessionChip(mSession[1]))
-      } else if (mItems) {
-        chips.push(dict.itemsChip(mItems[1]))
-      } else if (mBytes) {
-        if (mBytes[2]) chips.push(mBytes[2])
-      } else if (mMatched) {
-        chips.push(dict.matchedChip(mMatched[1].trim()))
-      } else if (part.length <= 28 && !/\s/.test(part)) {
-        chips.push(part)
-      } else {
-        prose = prose ? `${prose} · ${part}` : part
-      }
-    }
-  } else {
-    prose = raw
+  const insp = $('dimInspector')
+  if (!insp) return
+  if (!activeInspectorDim) {
+    insp.hidden = true
+    insp.innerHTML = ''
+    return
+  }
+  const dim = (snap.dimensions || []).find((d) => d.id === activeInspectorDim)
+  if (!dim) {
+    insp.hidden = true
+    insp.innerHTML = ''
+    return
   }
 
-  let meter = null
-  const isHomeBloat = finding.id?.startsWith('chat-bloat-')
-  const isGroupBloat = finding.id?.startsWith('group-chat-bloat-')
-  if (finding.dimension === 'home_chat_bloat' && (isHomeBloat || isGroupBloat)) {
-    const mTitleKb = /\(([0-9.]+)\s*KB\)/i.exec(finding.title || '')
-    const mThreshKb = /(?:阈值|建议\s*<|limit|target\s*<)\s*([0-9.]+)\s*KB/i.exec(raw) || /([0-9.]+)\s*KB/i.exec(raw)
-    let curKb = mTitleKb ? Number(mTitleKb[1]) : null
-    let limitKb = mThreshKb ? Number(mThreshKb[1]) : null
-    if ((curKb == null || limitKb == null) && isHomeBloat && Array.isArray(botChats)) {
-      const matched = botChats.find((b) => (finding.title || '').startsWith(b.name))
-      if (matched) {
-        curKb = matched.kb
-        limitKb = finding.severity === 'error' ? matched.errKb : matched.warnKb
-      }
-    }
-    if ((curKb == null || limitKb == null) && isGroupBloat && Array.isArray(groupChats)) {
-      const matched = groupChats.find(
-        (g) => (finding.title || '').includes(g.groupName) && (finding.title || '').includes(g.botName),
+  const stLbl = dict.dimStatusLabels?.[dim.status] || dim.status
+  const dimFindings = (snap.findings || []).filter((f) => f?.dimension === dim.id)
+  let rowsHtmlList = ''
+  if (dimFindings.length) {
+    rowsHtmlList = dimFindings
+      .slice(0, 3)
+      .map((f) => {
+        const busyFix = Boolean(f.fixAction && fixingActions.has(f.fixAction))
+        const actionBtn =
+          f.fixable && f.fixAction
+            ? `<button type="button" class="btn btn-primary btn-compact" data-fix="${escapeHtml(f.fixAction)}" ${busyFix || fixingAll ? 'disabled' : ''}>${escapeHtml(busyFix ? dict.fixing : f.fixLabel || dict.fixDefault)}</button>`
+            : `<button type="button" class="btn btn-ghost btn-compact" data-locate-dim="${escapeHtml(dim.id)}">${escapeHtml(dict.locateCardBtn)}</button>`
+        return `<li class="dim-insp-row"><span class="dim-insp-row-txt" title="${escapeHtml(f.title)}">${escapeHtml(f.summary || f.title)}</span>${actionBtn}</li>`
+      })
+      .join('')
+  } else if (Array.isArray(dim.details) && dim.details.length) {
+    rowsHtmlList = dim.details
+      .slice(0, 3)
+      .map((line) => `<li class="dim-insp-row"><span class="dim-insp-row-txt" title="${escapeHtml(line)}">${escapeHtml(line)}</span></li>`)
+      .join('')
+  }
+
+  insp.hidden = false
+  insp.innerHTML = `
+    <div class="dim-insp-head">
+      <div class="dim-insp-title-group">
+        <i class="matrix-dot" aria-hidden="true"></i>
+        <span class="dim-insp-title">${escapeHtml(dim.title)}</span>
+        <span class="dim-insp-pill is-${escapeHtml(dim.status)}">${escapeHtml(stLbl)}</span>
+      </div>
+      <button type="button" class="dim-insp-close" data-close-inspector="1" title="${escapeHtml(dict.closeInspectorTitle)}" aria-label="${escapeHtml(dict.closeInspectorTitle)}">×</button>
+    </div>
+    <div class="dim-insp-summary">${escapeHtml(dim.summary)}</div>
+    ${rowsHtmlList ? `<ul class="dim-insp-list">${rowsHtmlList}</ul>` : ''}`
+}
+
+function renderHeroPod(snap) {
+  const dict = t()
+  const opt = snap.telemetry?.optimizer
+  const us = snap.telemetry?.usageStats
+  const trend = snap.telemetry?.trend
+  const m = opt?.metrics || {}
+
+  const levEl = $('heroLeverageVal')
+  const workSubEl = $('heroWorktimeSub')
+  if (levEl && workSubEl) {
+    if (us && (Number(us.agentTimeMs) > 0 || Number(us.totalAgentsSpawned) > 0)) {
+      const ratio = typeof us.parallelRatio === 'number' && us.parallelRatio > 0 ? us.parallelRatio.toFixed(1) : ''
+      levEl.innerHTML = ratio ? `${escapeHtml(ratio)}<small>×</small>` : '--'
+      workSubEl.textContent = dict.heroWorktime(
+        fmtWorktimeSpan(us.humanTimeMs, currentLang),
+        fmtWorktimeSpan(us.agentTimeMs, currentLang),
       )
-      if (matched) {
-        curKb = matched.kb
-        limitKb = finding.severity === 'error' ? matched.errKb : matched.warnKb
-      }
-    }
-    if (curKb && limitKb && limitKb > 0) {
-      const pct = Math.round((curKb / limitKb) * 100)
-      const scaleMax = Math.max(limitKb * 1.45, curKb * 1.05)
-      meter = {
-        curKb,
-        limitKb,
-        pct,
-        fillPct: Math.min(100, Math.round((curKb / scaleMax) * 100)),
-        tickPct: Math.min(98, Math.round((limitKb / scaleMax) * 100)),
-      }
+    } else {
+      levEl.textContent = '--'
+      workSubEl.textContent = dict.heroWorktimePending
     }
   }
 
-  return { chips, prose, meter }
+  const scoreEl = $('optimizerScorePill')
+  if (scoreEl) {
+    const score = opt?.score ?? '--'
+    scoreEl.innerHTML = `${escapeHtml(String(score))}<small>/100</small>`
+    scoreEl.dataset.level = opt?.level || 'moderate'
+  }
+
+  const checks = Array.isArray(opt?.settingChecks) ? opt.settingChecks : []
+  const warnCnt = checks.filter((c) => c.status === 'warn').length
+  const smoothSubEl = $('heroSmoothSub')
+  if (smoothSubEl) {
+    smoothSubEl.textContent = dict.heroSmoothSub(m.totalTabs ?? 0, warnCnt, checks.length || 6)
+    smoothSubEl.classList.toggle('has-warn', warnCnt > 0)
+  }
+
+  const scaleWrap = $('heroScaleWrap')
+  if (scaleWrap) {
+    const humanMs = Math.max(0, Number(us?.humanTimeMs) || 0)
+    const agentMs = Math.max(0, Number(us?.agentTimeMs) || 0)
+    const share = agentMs > 0 ? Math.max(0.05, Math.min(0.95, humanMs / agentMs)) : 0.17
+    const hHours = (humanMs / 3_600_000).toFixed(1)
+    const aHours = (agentMs / 3_600_000).toFixed(1)
+    const ratioStr = typeof us?.parallelRatio === 'number' && us.parallelRatio > 0 ? us.parallelRatio.toFixed(1) : ''
+    const spawnedStr = Number(us?.totalAgentsSpawned || 0).toLocaleString()
+    const prsStr = Number(us?.totalPRsCreated || 0).toLocaleString()
+    const tipAttr = us
+      ? ` title="${escapeHtml(dict.heroScaleTip(us.sinceText || '--', hHours, aHours, ratioStr, spawnedStr, prsStr))}"`
+      : ''
+
+    if (currentSkin === 'carbon') {
+      const humanTicks = agentMs > 0 ? Math.max(1, Math.min(20, Math.round(share * 24))) : 4
+      const ticks = Array.from({ length: 24 }, (_, idx) => {
+        const cls = idx < humanTicks ? 'is-human' : 'is-ai'
+        return `<i class="gold-tick ${cls}"></i>`
+      }).join('')
+      scaleWrap.innerHTML = `<div class="gold-ruler"${tipAttr}>${ticks}</div>`
+    } else {
+      const knobPct = Math.round(share * 100)
+      scaleWrap.innerHTML = `<div class="pearl-track"${tipAttr}><div class="pearl-knob" style="left:${knobPct}%"></div></div>`
+    }
+  }
+
+  const footL = $('heroFootLeft')
+  const footR = $('heroFootRight')
+  const dbMb = Math.round((Number(m.sessionDbMb) || 0) + (Number(m.sessionWalMb) || 0))
+  const deltaStr =
+    trend && trend.ready
+      ? ` (${trend.sessionDeltaMb >= 0 ? '+' : ''}${Math.round(trend.sessionDeltaMb)}M)`
+      : ''
+  if (footL) {
+    if (us) {
+      const sinceShort = String(us.sinceText || '').slice(5, 10) || '--'
+      footL.textContent = dict.heroFootLeft(sinceShort, Number(us.totalAgentsSpawned || 0).toLocaleString())
+    } else {
+      footL.textContent = dict.heroFootLeftFallback(m.totalTabs ?? 0, m.agentTabs ?? 0)
+    }
+  }
+  if (footR) {
+    if (us) {
+      footR.textContent = dict.heroFootRight(Number(us.totalPRsCreated || 0).toLocaleString(), dbMb, deltaStr)
+    } else {
+      footR.textContent = dict.heroFootRightFallback(dbMb, deltaStr)
+    }
+  }
 }
 
 function formatClockHHMM(tsMs) {
@@ -585,6 +734,14 @@ function getConsultedRecord(snap, findingId) {
   const fromSnap = snap?.consultedFindings?.[findingId]
   if (fromSnap && typeof fromSnap === 'object') return fromSnap
   return localConsultedFindings.get(findingId) || null
+}
+
+function isBatchAutoFixable(f) {
+  return Boolean(f && f.fixable && f.fixAction && !String(f.fixAction).startsWith('rerun_automation:'))
+}
+
+function isDismissibleFinding(f) {
+  return Boolean(f && f.id && (!f.fixable || String(f.fixAction || '').startsWith('rerun_automation:')))
 }
 
 function groupFindings(findings) {
@@ -606,6 +763,7 @@ function groupFindings(findings) {
     g.severity = g.errorCount > 0 ? 'error' : 'warning'
     g.lead = g.items[0]
     g.fixable = g.items.every((f) => f.fixable && f.fixAction)
+    g.autoBatchable = g.items.every(isBatchAutoFixable)
   }
   return groups
 }
@@ -626,19 +784,13 @@ function mergeGroupSteps(items) {
   return out
 }
 
-function fmtKb(kb) {
-  const n = Number(kb) || 0
-  return n >= 1024 ? `${(n / 1024).toFixed(1)} MB` : `${Math.round(n)} KB`
-}
-
-/** Sort every finding into: Doctor can do it / needs you / can wait. */
 function triageFindings(snap) {
   const groups = groupFindings(snap.findings)
   const autoItems = []
   const you = []
   const later = []
   for (const g of groups) {
-    if (g.fixable) {
+    if (g.autoBatchable) {
       for (const f of g.items) autoItems.push({ kind: 'fix', label: f.summary || f.title, action: f.fixAction })
     } else if (g.severity === 'error') {
       you.push(g)
@@ -652,6 +804,29 @@ function triageFindings(snap) {
   return { autoItems, you, later }
 }
 
+function summarizeAutoItems(autoItems, dict) {
+  let stuckCount = 0
+  let rerunCount = 0
+  const ordered = []
+  for (const item of autoItems) {
+    const act = String(item.action || '')
+    if (act.startsWith('cancel_stuck_automation_run:')) {
+      if (stuckCount === 0) ordered.push({ kind: 'stuck' })
+      stuckCount += 1
+    } else if (act.startsWith('rerun_automation:')) {
+      if (rerunCount === 0) ordered.push({ kind: 'rerun' })
+      rerunCount += 1
+    } else {
+      ordered.push({ kind: 'single', label: item.label })
+    }
+  }
+  return ordered.map((entry) => {
+    if (entry.kind === 'stuck') return dict.autoSumStuck(stuckCount)
+    if (entry.kind === 'rerun') return dict.autoSumRerun(rerunCount)
+    return entry.label
+  })
+}
+
 function fixButtonHtml(f) {
   const dict = t()
   const actionKey = f.fixAction || ''
@@ -659,7 +834,7 @@ function fixButtonHtml(f) {
   const isFixing = fixingActions.has(actionKey)
   const failMsg = failedFixMessages.get(actionKey)
   const label = isFixing ? dict.fixing : failMsg ? dict.retryFix : f.fixLabel || dict.fixDefault
-  return `<button type="button" class="btn btn-primary btn-compact" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(label)}</button>`
+  return `<button type="button" class="btn btn-primary" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(label)}</button>`
 }
 
 function consultActionsHtml(f, snap) {
@@ -671,83 +846,61 @@ function consultActionsHtml(f, snap) {
   let actionHtml = ''
   let confirmHtml = ''
   if (isConsultingThis) {
-    actionHtml = `<button type="button" class="btn btn-ghost btn-compact" data-consult-finding="${escapeHtml(f.id)}" disabled>${escapeHtml(dict.consultFindingBusy)}</button>`
+    actionHtml = `<button type="button" class="btn btn-ghost" data-consult-finding="${escapeHtml(f.id)}" disabled>${escapeHtml(dict.consultFindingBusy)}</button>`
   } else if (consulted) {
     const hhmm = formatClockHHMM(consulted.dispatchedAt)
     const botName = consulted.targetBot || 'bot'
     const badgeText = hhmm ? dict.consultDispatched(botName, hhmm) : dict.consultDispatchedNoTime(botName)
     const isOpeningThis = Boolean(consulted.chatId) && openingConsultChatId === consulted.chatId
     const openBtnHtml = consulted.chatId
-      ? `<button type="button" class="btn btn-secondary btn-compact" data-open-consult-bot="${escapeHtml(botName)}" data-open-consult-chat="${escapeHtml(consulted.chatId)}" ${isOpeningThis ? 'disabled' : ''}>${escapeHtml(isOpeningThis ? dict.openingConsultChatBtn : dict.openConsultChatBtn)}</button>`
+      ? `<button type="button" class="btn" data-open-consult-bot="${escapeHtml(botName)}" data-open-consult-chat="${escapeHtml(consulted.chatId)}" ${isOpeningThis ? 'disabled' : ''}>${escapeHtml(isOpeningThis ? dict.openingConsultChatBtn : dict.openConsultChatBtn)}</button>`
       : ''
     const reconsultArmHtml = isConfirmingReconsult
       ? ''
-      : `<button type="button" class="btn btn-ghost btn-compact" data-reconsult-arm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultBtn)}</button>`
-    actionHtml = `
-      <span class="consult-dispatched-badge" title="${escapeHtml(consulted.subject || badgeText)}">${escapeHtml(badgeText)}</span>
-      ${openBtnHtml}${reconsultArmHtml}`
+      : `<button type="button" class="btn btn-ghost" data-reconsult-arm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultBtn)}</button>`
+    actionHtml = `<span class="consult-dispatched-badge" title="${escapeHtml(consulted.subject || badgeText)}">${escapeHtml(badgeText)}</span>${openBtnHtml}${reconsultArmHtml}`
     if (isConfirmingReconsult) {
       confirmHtml = `
         <div class="finding-reconsult-confirm">
-          <p class="opt-tune-note">${escapeHtml(dict.reconsultConfirmMsg(botName))}</p>
+          <p>${escapeHtml(dict.reconsultConfirmMsg(botName))}</p>
           <div class="opt-tune-actions">
-            <button type="button" class="btn btn-warn-confirm btn-compact" data-reconsult-confirm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultConfirmBtn)}</button>
-            <button type="button" class="btn btn-ghost btn-compact" data-reconsult-cancel="1">${escapeHtml(dict.reconsultCancelBtn)}</button>
+            <button type="button" class="btn btn-warn-confirm" data-reconsult-confirm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultConfirmBtn)}</button>
+            <button type="button" class="btn btn-ghost" data-reconsult-cancel="1">${escapeHtml(dict.reconsultCancelBtn)}</button>
           </div>
         </div>`
     }
   } else {
     const consultLabel = consultFailMsg ? dict.retryConsult : dict.consultFinding
-    actionHtml = `<button type="button" class="btn btn-ghost btn-compact" data-consult-finding="${escapeHtml(f.id)}">${escapeHtml(consultLabel)}</button>`
+    actionHtml = `<button type="button" class="btn btn-ghost" data-consult-finding="${escapeHtml(f.id)}">${escapeHtml(consultLabel)}</button>`
   }
   return { actionHtml, confirmHtml, consultFailMsg }
 }
 
-function renderVerdict(tri, total) {
-  const dict = t()
-  const nYou = tri.you.length
-  const nAuto = tri.autoItems.length
-  const nLater = tri.later.length
-  let tone = 'ok'
-  let headline = dict.verdictAllClear
-  const subs = []
-  if (nYou) {
-    tone = 'err'
-    headline = dict.verdictYou(nYou)
-    if (nAuto) subs.push(dict.verdictSubAuto(nAuto))
-    if (nLater) subs.push(dict.verdictSubLater(nLater))
-  } else if (nAuto) {
-    tone = 'auto'
-    headline = dict.verdictAuto(nAuto)
-    if (nLater) subs.push(dict.verdictSubLater(nLater))
-  } else if (nLater) {
-    tone = 'calm'
-    headline = dict.verdictLater(nLater)
-  }
-  if (!total && !nAuto) tone = 'ok'
-  return `
-    <div class="verdict is-${tone}">
-      <span class="verdict-dot" aria-hidden="true"></span>
-      <span class="verdict-text"><strong>${escapeHtml(headline)}</strong>${subs.length ? `<span class="verdict-sub">${escapeHtml(subs.join(' · '))}</span>` : ''}</span>
-    </div>`
-}
-
-function renderAutoTier(tri) {
+function renderAutoTier(tri, dismissedCount) {
   const dict = t()
   if (!tri.autoItems.length) return ''
-  const shown = tri.autoItems.slice(0, 3).map((a) => a.label)
-  const extra = tri.autoItems.length - shown.length
+  const lines = summarizeAutoItems(tri.autoItems, dict)
+  const headline = lines.slice(0, 2).join(' + ') + (lines.length > 2 ? ` (+${lines.length - 2})` : '')
   const busy = fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
+  const btnText = busy
+    ? dict.fixAllBusy
+    : currentSkin === 'carbon'
+      ? dict.healBtnCarbon(tri.autoItems.length)
+      : dict.healBtnObsidian(tri.autoItems.length)
+  const subHtml =
+    dismissedCount > 0
+      ? `${escapeHtml(dict.healSubBase || dict.healSub(0))} · <button type="button" class="hud-restore-link" data-restore-dismissed="1" title="${escapeHtml(dict.restoreTitle)}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.ledIgnored(dismissedCount))} ↺</button>`
+      : escapeHtml(dict.healSub(0))
   return `
-    <section class="tier tier-auto">
-      <div class="tier-row">
-        <div class="tier-main">
-          <span class="tier-label">${escapeHtml(dict.tierAuto)}</span>
-          <span class="tier-line">${escapeHtml(shown.join(' · '))}${extra > 0 ? escapeHtml(` · ${dict.moreRows(extra)}`) : ''}</span>
+    <div class="heal-strip-shell">
+      <div class="heal-strip">
+        <div class="heal-copy">
+          <div class="heal-title" title="${escapeHtml(lines.join(' · '))}">${escapeHtml(headline)}</div>
+          <div class="heal-sub">${subHtml}</div>
         </div>
-        <button type="button" class="btn btn-primary btn-compact" data-fix-all="1" ${busy ? 'disabled' : ''}>${escapeHtml(busy ? dict.fixAllBusy : dict.fixAllBtn)}</button>
+        <button type="button" class="btn-heal" data-fix-all="1" ${busy ? 'disabled' : ''}>${escapeHtml(btnText)}</button>
       </div>
-    </section>`
+    </div>`
 }
 
 function rowsHtml(g, maxRows) {
@@ -760,17 +913,16 @@ function rowsHtml(g, maxRows) {
         .map((f) => {
           const isErr = f.severity === 'error'
           const m = f.metric
-          const size = m && Number(m.currentKb) > 0 ? dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)) : ''
-          const laterTag = !isErr && g.errorCount > 0 ? `<span class="tri-later-tag">${escapeHtml(dict.rowLater)}</span>` : ''
+          const size = m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0 ? dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)) : ''
           return `
             <li class="tri-row">
               <i class="tri-dot ${isErr ? 'is-err' : 'is-warn'}" aria-hidden="true"></i>
-              <span class="tri-row-text">${escapeHtml(f.summary || f.title)}${laterTag}</span>
+              <span class="tri-row-text">${escapeHtml(f.summary || f.title)}</span>
               ${size ? `<span class="tri-row-size">${escapeHtml(size)}</span>` : ''}
             </li>`
         })
         .join('')}
-      ${rest > 0 ? `<li class="tri-row tri-row-more">${escapeHtml(dict.moreRows(rest))}</li>` : ''}
+      ${rest > 0 ? `<li class="tri-row"><span class="tri-row-text">${escapeHtml(dict.moreRows(rest))}</span></li>` : ''}
     </ul>`
 }
 
@@ -783,8 +935,8 @@ function detailsHtml(g, snap, label, openByDefault) {
     ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consult.consultFailMsg))}</span>`
     : ''
   const buttons = [
-    steps.length ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
-    issueDraft ? `<button type="button" class="btn btn-secondary btn-compact" data-copy-issue="${escapeHtml(g.key)}">${escapeHtml(dict.copyIssue)}</button>` : '',
+    steps.length > 1 ? `<button type="button" class="btn" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
+    issueDraft ? `<button type="button" class="btn" data-copy-issue="${escapeHtml(g.key)}">${escapeHtml(dict.copyIssue)}</button>` : '',
     consult.actionHtml,
   ]
     .filter(Boolean)
@@ -806,66 +958,1024 @@ function detailsHtml(g, snap, label, openByDefault) {
 function groupTitleOf(g) {
   const dict = t()
   if (g.items.length > 1) return `${g.lead.groupTitle || g.lead.title} · ${dict.groupCount(g.items.length)}`
-  return g.lead.groupTitle && String(g.lead.groupKey || '').startsWith('group-chat-bloat') ? g.lead.groupTitle : g.lead.title
+  return g.lead.title
 }
 
-function countBadge(g) {
+function dismissBtnHtml(g) {
   const dict = t()
-  const w = g.items.length - g.errorCount
-  return dict.countBadge(g.errorCount, w)
+  const ids = g.items.filter(isDismissibleFinding).map((f) => f.id)
+  if (!ids.length) return ''
+  return `<button type="button" class="btn btn-ghost" data-dismiss-ids="${escapeHtml(ids.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissBtn)}</button>`
 }
 
 function renderYouCard(g, snap) {
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
+  const m = g.items.length === 1 ? g.lead.metric : null
+  const metricLine =
+    m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0
+      ? `<span class="tri-single-metric">${escapeHtml(dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)))}</span>`
+      : ''
   return `
-    <article class="tri-card is-you">
+    <article class="tri-card is-you" data-dim="${escapeHtml(g.lead.dimension || '')}">
       <div class="tri-card-top">
         <h3 class="tri-title">${escapeHtml(groupTitleOf(g))}</h3>
-        <span class="tri-badge">${escapeHtml(countBadge(g))}</span>
+        ${dismissBtnHtml(g)}
       </div>
-      ${g.lead.hint ? `<p class="tri-hint">${escapeHtml(g.lead.hint)}</p>` : ''}
-      ${rowsHtml(g, 4)}
-      ${detailsHtml(g, snap, dict.howTo, isOpen)}
+      ${g.lead.hint || metricLine ? `<p class="tri-hint">${escapeHtml(g.lead.hint || '')}${metricLine}</p>` : ''}
+      ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
+      ${detailsHtml(g, snap, dict.more, isOpen)}
     </article>`
 }
 
 function renderLaterTier(tri, snap) {
   const dict = t()
   if (!tri.later.length) return ''
+  const laterItemCount = tri.later.reduce((sum, g) => sum + g.items.length, 0)
+  const defaultOpen = !tri.you.length && !tri.autoItems.length
+  const tierOpen = laterTierUserPref !== null ? laterTierUserPref : defaultOpen
+  lastRenderedLaterOpen = tierOpen
+  const allDismissIds = tri.later.flatMap((g) => g.items.filter(isDismissibleFinding).map((f) => f.id))
+  const dismissAllHtml =
+    allDismissIds.length > 1
+      ? `<button type="button" class="btn-link tier-dismiss-all" data-dismiss-ids="${escapeHtml(allDismissIds.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissAllBtn)}</button>`
+      : ''
   const items = tri.later
     .map((g) => {
       const isOpen = openMoreKeys.has(g.key)
       const oneLine = g.lead.hint || g.lead.summary || ''
+      const fixHtml = g.items.length === 1 && g.lead.fixable && g.lead.fixAction ? fixButtonHtml(g.lead) : ''
       return `
-        <div class="tri-later-item">
+        <div class="tri-later-item" data-dim="${escapeHtml(g.lead.dimension || '')}">
           <div class="tri-later-head">
             <span class="tri-later-title">${escapeHtml(groupTitleOf(g))}</span>
+            <span class="tri-later-actions">${fixHtml}${dismissBtnHtml(g)}</span>
           </div>
           ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
+          ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
           ${detailsHtml(g, snap, dict.more, isOpen)}
         </div>`
     })
     .join('')
   return `
-    <details class="tier tier-later" ${laterTierOpen ? 'open' : ''}>
-      <summary>${escapeHtml(dict.tierLater(tri.later.length))}</summary>
+    <details class="tier-later" ${tierOpen ? 'open' : ''}>
+      <summary class="tier-later-summary"><span>${escapeHtml(dict.tierLater(laterItemCount))}</span>${dismissAllHtml}</summary>
       <div class="tier-later-body">${items}</div>
     </details>`
 }
 
+function renderDismissedFooter(count) {
+  const dict = t()
+  if (!count) return ''
+  return `
+    <div class="dismissed-bar">
+      <span>${escapeHtml(dict.dismissedBar(count))}</span>
+      <button type="button" class="btn-link" data-restore-dismissed="1" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.restoreDismissedBtn)}</button>
+    </div>`
+}
+
 function renderFindings(snap) {
   const dict = t()
-  const meta = $('findingsMeta')
   const listEl = $('findingsBody')
-  const total = snap.findings.length
+  if (!listEl) return
+  const dismissedCount = Number(snap.dismissedCount) || 0
   const tri = triageFindings(snap)
-  meta.textContent = total ? dict.findingsTotal(total) : dict.findingsNone
 
-  const youHtml = tri.you.length
-    ? `<section class="tier tier-you">${tri.you.map((g) => renderYouCard(g, snap)).join('')}</section>`
+  if (!tri.autoItems.length && !tri.you.length && !tri.later.length) {
+    const restoreBtn =
+      dismissedCount > 0
+        ? `<button type="button" class="btn-link" data-restore-dismissed="1" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(`${dict.dismissedBar(dismissedCount)} · ${dict.restoreDismissedBtn}`)}</button>`
+        : ''
+    listEl.innerHTML = `
+      <div class="nominal-ribbon">
+        <span><strong>✦</strong> ${escapeHtml(dict.nominalLine)}</span>
+        ${restoreBtn}
+      </div>`
+    return
+  }
+
+  const youHtml = tri.you.length ? `<div class="tier-you">${tri.you.map((g) => renderYouCard(g, snap)).join('')}</div>` : ''
+  const showSeparateFooter = !tri.autoItems.length && dismissedCount > 0
+  listEl.innerHTML =
+    renderAutoTier(tri, dismissedCount) +
+    youHtml +
+    renderLaterTier(tri, snap) +
+    (showSeparateFooter ? renderDismissedFooter(dismissedCount) : '')
+}
+
+function renderVitalsBand(snap) {
+  const dict = t()
+  const mac = snap.vitals?.mac || {}
+  const hist = snap.telemetry?.macHistory || []
+  const headEl = $('vitalsHeadline')
+  const memWrap = $('memoryBarWrap')
+  const chartWrap = $('thermalChartWrap')
+  const sumLine = $('thermalSummaryTxt')
+  const cpuEl = $('cpuHeadline')
+  const cnBadge = $('cnBadgeBtn')
+  const cnPromo = $('cnPromoBox')
+
+  const tNow = mac.tempNowC
+  const tAvg = mac.temp5mAvgC
+  const freeStr = typeof mac.freeReclaimableGb === 'number' ? dict.memReclaimable(mac.freeReclaimableGb) : ''
+  const tempStr = typeof tNow === 'number' ? `${tNow.toFixed(1)}°C` : ''
+  if (headEl) headEl.textContent = dict.vitalsHead(freeStr, tempStr)
+
+  const cnInstalled = mac.cleannestInstalled !== false
+  if (cnBadge) {
+    cnBadge.textContent = dict.cnPill
+    cnBadge.hidden = !cnInstalled
+  }
+  if (cnPromo) {
+    if (!cnInstalled) {
+      cnPromo.hidden = false
+      cnPromo.innerHTML = `
+        <div class="cn-promo-title">${escapeHtml(dict.cnPromoTitle)}</div>
+        <div class="cn-promo-desc">${escapeHtml(dict.cnPromoDesc)}</div>
+        <div class="cn-promo-actions">
+          <button type="button" class="btn btn-primary" data-cn-action="brew">${escapeHtml(dict.cnCopyBrew)}</button>
+          <button type="button" class="btn" data-cn-action="repo">${escapeHtml(dict.cnOpenRepo)}</button>
+        </div>`
+    } else {
+      cnPromo.hidden = true
+      cnPromo.innerHTML = ''
+    }
+  }
+
+  let buckets = snap.telemetry?.memoryBuckets || []
+  if (!buckets.length && (typeof mac.localModelGb === 'number' || typeof mac.freeReclaimableGb === 'number')) {
+    const model = mac.localModelGb || 0
+    const free = mac.freeReclaimableGb || 0
+    const total = Math.max(1, model + free)
+    buckets = [
+      ...(model > 0 ? [{ kind: 'localModelRuntime', label: dict.memShortLabels.localModelRuntime, gb: model, share: model / total }] : []),
+      ...(free > 0 ? [{ kind: 'freeAndReclaimable', label: dict.memShortLabels.freeAndReclaimable, gb: free, share: free / total }] : []),
+    ]
+  }
+
+  if (memWrap) {
+    if (!buckets.length) {
+      memWrap.innerHTML = `<p class="empty-inline">${escapeHtml(dict.memEmpty)}</p>`
+    } else {
+      const capItems = []
+      for (const b of buckets) {
+        const shortName = dict.memShortLabels[b.kind] || b.label
+        capItems.push(`${shortName} ${Number(b.gb || 0).toFixed(1)}G`)
+      }
+      const capHtml = `<div class="mem-cap-row mono">${capItems.map((c) => `<span class="mem-cap-item">${escapeHtml(c)}</span>`).join('')}</div>`
+
+      if (currentSkin === 'carbon') {
+        const totalTicks = 36
+        const tickColors = []
+        for (const b of buckets) {
+          const count = Math.max(1, Math.round((Number(b.share) || 0) * totalTicks))
+          let bg = '#23211d'
+          let h = 4
+          if (b.kind === 'kernelWiredAndCompressed') { bg = '#5c5850'; h = 5 }
+          else if (b.kind === 'localModelRuntime') { bg = 'linear-gradient(180deg,#ece4d6,#b5ab98)'; h = 10 }
+          else if (b.kind === 'agentAndMCPStack') { bg = 'linear-gradient(180deg,#fcebc0,#d9a74f 60%,#95671c)'; h = 9 }
+          else if (b.kind === 'generalApps') { bg = 'linear-gradient(180deg,#8d8578,#5b554c)'; h = 7 }
+          else if (b.kind === 'containersAndVMs') { bg = '#736b5e'; h = 6 }
+          for (let i = 0; i < count && tickColors.length < totalTicks; i += 1) {
+            tickColors.push({ bg, h, tip: `${b.label} ${Number(b.gb || 0).toFixed(1)} GB (${Math.round((b.share || 0) * 100)}%)` })
+          }
+        }
+        while (tickColors.length < totalTicks) {
+          tickColors.push({ bg: '#23211d', h: 4, tip: '' })
+        }
+        const ticksHtml = tickColors
+          .map((tk) => `<i class="gold-mem-tick" style="height:${tk.h}px;background:${tk.bg}" title="${escapeHtml(tk.tip)}"></i>`)
+          .join('')
+        memWrap.innerHTML = `<div class="gold-mem-ticks" role="img" aria-label="${escapeHtml(dict.vitalsTitle)}">${ticksHtml}</div>${capHtml}`
+      } else {
+        const segsHtml = buckets
+          .map((b) => {
+            const pct = Math.max(1, Number(((Number(b.share) || 0) * 100).toFixed(2)))
+            const color = MEM_COLORS[b.kind] || 'var(--muted)'
+            return `<span class="mem-seg" style="flex:${pct} 0 3px;background:${color}" title="${escapeHtml(b.label)} ${Number(b.gb || 0).toFixed(1)} GB (${Math.round((b.share || 0) * 100)}%)"></span>`
+          })
+          .join('')
+        memWrap.innerHTML = `<div class="mem-spectrum" role="img" aria-label="${escapeHtml(dict.vitalsTitle)}">${segsHtml}</div>${capHtml}`
+      }
+    }
+  }
+
+  const hot = (mac.thermalState && mac.thermalState !== 'nominal' && mac.thermalState !== 'unknown') || (typeof tAvg === 'number' && tAvg >= 75)
+  const severe = typeof tAvg === 'number' && tAvg >= 88
+  const cpuVal = typeof mac.cpuPercent === 'number' ? `${mac.cpuPercent.toFixed(1)}%` : '--%'
+  const avgTxt = typeof tAvg === 'number' ? dict.avg5m(tAvg.toFixed(1)) : dict.avg5mEmpty
+  const fanTxt = typeof mac.fanRpm === 'number' ? ` · ${mac.fanRpm} RPM` : ''
+
+  if (sumLine) {
+    if (hist.length >= 2) {
+      const temps = hist.map((p) => p.tempC).filter((n) => typeof n === 'number')
+      if (temps.length) {
+        const minT = Math.min(...temps).toFixed(1)
+        const maxT = Math.max(...temps).toFixed(1)
+        sumLine.textContent = `${avgTxt} · ${minT}–${maxT}°C`
+      } else {
+        sumLine.textContent = `${avgTxt}${fanTxt}`
+      }
+    } else {
+      sumLine.textContent = `${avgTxt}${fanTxt}`
+    }
+  }
+  if (cpuEl) cpuEl.textContent = dict.cpuOnly(cpuVal) + (hist.length >= 2 ? fanTxt : '')
+
+  if (!chartWrap) return
+  if (hist.length < 2) {
+    if (typeof tNow !== 'number') {
+      const cpuNum = typeof mac.cpuPercent === 'number' ? Math.min(100, Math.max(4, Math.round(mac.cpuPercent))) : null
+      chartWrap.innerHTML =
+        cpuNum !== null
+          ? `<div class="thermo-fallback"><div class="thermo-track"><div class="thermo-fill" style="width:${cpuNum}%"></div></div></div>`
+          : `<p class="empty-inline">${escapeHtml(dict.noCleanNestCurve)}</p>`
+      return
+    }
+    const fillPct = Math.min(100, Math.max(4, Math.round(((tNow - 25) / 75) * 100)))
+    chartWrap.innerHTML = `<div class="thermo-fallback"><div class="thermo-track"><div class="thermo-fill" style="width:${fillPct}%"></div></div></div>`
+    return
+  }
+
+  const W = 340
+  const H = 52
+  const padL = 2
+  const padR = 2
+  const padT = 6
+  const padB = 4
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+  const temps = hist.map((p) => p.tempC)
+  const yMin = Math.floor(Math.min(35, Math.min(...temps) - 4) / 5) * 5
+  const yMax = Math.ceil(Math.max(80, Math.max(...temps) + 5) / 5) * 5
+  const spanY = Math.max(10, yMax - yMin)
+  const xOf = (idx) => padL + (idx / (hist.length - 1)) * plotW
+  const yTempOf = (v) => padT + (1 - (v - yMin) / spanY) * plotH
+  const yCpuOf = (c) => padT + (1 - Math.min(100, Math.max(0, c)) / 100) * plotH
+
+  const tempPts = hist.map((p, i) => [Number(xOf(i).toFixed(1)), Number(yTempOf(p.tempC).toFixed(1))])
+  const tempPath = tempPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ')
+  const areaBottom = padT + plotH
+  const tempArea = `${tempPath} L${tempPts[tempPts.length - 1][0]},${areaBottom} L${tempPts[0][0]},${areaBottom} Z`
+
+  const cpuPts = hist.map((p, i) => (typeof p.cpuPct === 'number' ? [Number(xOf(i).toFixed(1)), Number(yCpuOf(p.cpuPct).toFixed(1))] : null)).filter(Boolean)
+  const cpuPath = cpuPts.length >= 2 ? cpuPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ') : ''
+  const yThresh = Number(yTempOf(75).toFixed(1))
+  const lastPt = tempPts[tempPts.length - 1]
+  const strokeColor = severe ? 'var(--err)' : hot ? 'var(--warn)' : 'var(--accent)'
+  const cpuColor = currentSkin === 'carbon' ? '#9e9585' : 'var(--accent-2)'
+  const gradId = `tempAreaGrad-${currentSkin}`
+
+  chartWrap.innerHTML = `
+    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeHtml(dict.vitalsTitle)}">
+      <defs>
+        <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.24" />
+          <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.01" />
+        </linearGradient>
+      </defs>
+      <line x1="${padL}" y1="${yThresh}" x2="${padL + plotW}" y2="${yThresh}" stroke="var(--warn)" stroke-width="0.9" stroke-dasharray="2 2" opacity="0.45" />
+      ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="${cpuColor}" stroke-width="1" stroke-dasharray="2.5 2.5" opacity="0.72" />` : ''}
+      <path d="${tempArea}" fill="url(#${gradId})" />
+      <path d="${tempPath}" fill="none" stroke="${strokeColor}" stroke-width="1.6" stroke-linecap="round" />
+      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="4.5" fill="${strokeColor}" opacity="0.22" />
+      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="2.3" fill="${strokeColor}" />
+    </svg>`
+}
+
+function switchDeckTab(tab) {
+  activeDeckTab = tab === 'bots' || tab === 'cron' ? tab : 'ws'
+  const btns = { ws: $('tabBtnWs'), bots: $('tabBtnBots'), cron: $('tabBtnCron') }
+  const panes = { ws: $('deckPaneWs'), bots: $('deckPaneBots'), cron: $('deckPaneCron') }
+  for (const key of ['ws', 'bots', 'cron']) {
+    const active = key === activeDeckTab
+    if (btns[key]) {
+      btns[key].classList.toggle('is-active', active)
+      btns[key].setAttribute('aria-selected', active ? 'true' : 'false')
+    }
+    if (panes[key]) panes[key].hidden = !active
+  }
+}
+
+function renderFleetAndWorkspaces(snap) {
+  const dict = t()
+  const nodesEl = $('fleetNodesWrap')
+  const listEl = $('workspacesList')
+  if (!nodesEl || !listEl) return
+
+  const nodes = snap.telemetry?.fleetNodes || []
+  const appProc = snap.telemetry?.orcaProcess || null
+  const workspaces = snap.telemetry?.busiestWorkspaces || []
+
+  if (nodes.length > 1) {
+    nodesEl.hidden = false
+    nodesEl.innerHTML = nodes
+      .map((n) => {
+        const cls = n.status === 'offline' ? 'is-offline' : n.status === 'strained' ? 'is-strained' : 'is-online'
+        const stTone = n.status === 'offline' ? 'is-err' : n.status === 'strained' ? 'is-warn' : 'is-ok'
+        const metricsHtml =
+          n.status === 'offline'
+            ? `<div class="fleet-last">${escapeHtml(n.lastReadingText || n.note || '--')}</div>`
+            : `<div class="fleet-node-metrics">CPU ${n.cpuPercent ?? '--'}% · RAM ${n.memoryUsagePercent ?? '--'}% · ${n.activeWorktrees || 0} WT</div>`
+        return `
+          <div class="fleet-node-card ${cls}" title="${escapeHtml(n.name)}">
+            <div class="fleet-node-head">
+              <span class="fleet-node-name"><i class="guard-dot ${stTone}" style="display:inline-block;margin-right:4px"></i>${escapeHtml(n.name)}</span>
+              <span class="count-meta">${escapeHtml(dict.fleetStates[n.status] || n.status)}</span>
+            </div>
+            ${metricsHtml}
+          </div>`
+      })
+      .join('')
+  } else {
+    nodesEl.hidden = true
+    nodesEl.innerHTML = ''
+  }
+
+  const rows = workspaces.slice(0, 4).map((w) => {
+    const isHot = w.memoryMb >= 2048 || w.cpuPct >= 80
+    const dotBg = isHot ? 'var(--warn)' : 'var(--accent)'
+    const agentTag = w.topAgent ? `<span class="live-tag">${escapeHtml(w.topAgent)}</span>` : ''
+    const cpuTag = w.cpuPct >= 1 ? `${Number(w.cpuPct).toFixed(0)}% · ` : ''
+    return `
+      <div class="live-row">
+        <span class="live-l"><i class="s-dot" style="background:${dotBg};width:5px;height:5px;border-radius:50%;flex:none"></i><span class="live-name">${escapeHtml(w.worktreeName)}</span>${agentTag}</span>
+        <span class="live-r mono">${formatMbCompact(w.memoryMb)} · ${cpuTag}${escapeHtml(dict.wsSessLbl(w.sessionCount || 0))}</span>
+      </div>`
+  })
+
+  if (appProc && appProc.totalMb > 0) {
+    const rendHot = appProc.rendererMb >= 2200
+    rows.push(`
+      <div class="live-row">
+        <span class="live-l"><i class="s-dot" style="background:${rendHot ? 'var(--warn)' : 'var(--info)'};width:5px;height:5px;border-radius:50%;flex:none"></i><span class="live-name">${escapeHtml(dict.orcaAppLbl)}</span><span class="live-tag mono">${escapeHtml(dict.orcaProcTag(appProc.mainMb, appProc.rendererMb))}</span></span>
+        <span class="live-r mono">${formatMbCompact(appProc.totalMb)}</span>
+      </div>`)
+  }
+
+  listEl.innerHTML = rows.length ? rows.join('') : `<p class="empty-inline">${escapeHtml(dict.wsEmpty)}</p>`
+}
+
+function renderBotChatsChart(snap) {
+  const dict = t()
+  const wk = snap.vitals?.workers || {}
+  const bots = snap.telemetry?.botChats || []
+  const metaEl = $('botChatsMeta')
+  const listEl = $('botChatsList')
+  const footEl = $('botChatsFoot')
+  const toggleBtn = $('toggleAllBotsBtn')
+  if (!metaEl || !listEl || !footEl || !toggleBtn) return
+
+  metaEl.textContent = dict.botChatsMeta(wk.activeWorktreeCount ?? 0, wk.botCount ?? 0)
+  if (!bots.length) {
+    footEl.hidden = true
+    listEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.botChatsEmpty)}</p>`
+    return
+  }
+
+  const maxKb = Math.max(...bots.map((b) => Number(b.kb) || 0))
+  const scaleMax = Math.max(960, maxKb * 1.08)
+  const visible = showAllBots ? bots : bots.slice(0, 6)
+
+  listEl.innerHTML = visible
+    .map((b) => {
+      const fillPct = Math.min(100, Math.max(1.5, Number((((b.kb || 0) / scaleMax) * 100).toFixed(1))))
+      const tickPct = Math.min(98, Number((((b.errKb || 900) / scaleMax) * 100).toFixed(1)))
+      const forkTag = b.forkCount > 0 ? `<span class="bot-fork-tag">${escapeHtml(dict.botFork(b.forkCount))}</span>` : ''
+      return `
+        <div class="bot-row is-${escapeHtml(b.status)}">
+          <div class="bot-row-top">
+            <span class="bot-ident">
+              <span class="bot-name">${escapeHtml(b.name)}</span>
+              <span class="bot-agent-tag">${escapeHtml(b.agent)}</span>
+              ${forkTag}
+            </span>
+            <span class="bot-metric">${escapeHtml(dict.botMetric(Number(b.kb || 0).toFixed(1), b.items))}</span>
+          </div>
+          <div class="bot-track">
+            <div class="bot-fill" style="width:${fillPct}%"></div>
+            <div class="bot-thresh-tick" style="left:${tickPct}%" title="${escapeHtml(dict.botLimitTip(b.errKb))}"></div>
+          </div>
+        </div>`
+    })
+    .join('')
+
+  if (bots.length > 6) {
+    footEl.hidden = false
+    toggleBtn.textContent = showAllBots ? dict.showTopBots : dict.showAllBots(bots.length)
+  } else {
+    footEl.hidden = true
+  }
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0')
+}
+
+function formatCronMoment(job) {
+  const mins = (job.minutes || []).map((m) => `:${pad2(m)}`).join('/')
+  if (job.hourly) {
+    return job.hourSpec === '*' ? mins : `${job.hourSpec}h ${mins}`
+  }
+  const h = /^\d+$/.test(String(job.hourSpec || '')) ? pad2(Number(job.hourSpec)) : job.hourSpec
+  return `${h}:${pad2(job.minutes?.[0] ?? 0)}`
+}
+
+function parseJobHours(hourSpec) {
+  const raw = String(hourSpec || '').trim()
+  if (!raw || raw.includes('*') || raw.includes('/')) return null
+  const out = new Set()
+  for (const tok of raw.split(',')) {
+    const part = tok.trim()
+    if (!part) continue
+    if (/^\d+$/.test(part)) {
+      const h = Number(part)
+      if (h >= 0 && h <= 23) out.add(h)
+      else return null
+    } else if (/^\d+-\d+$/.test(part)) {
+      const [aStr, bStr] = part.split('-')
+      const a = Number(aStr)
+      const b = Number(bStr)
+      if (a >= 0 && b <= 23 && a <= b) {
+        for (let h = a; h <= b; h += 1) out.add(h)
+      } else {
+        return null
+      }
+    } else {
+      return null
+    }
+  }
+  return out.size ? Array.from(out).sort((a, b) => a - b) : null
+}
+
+function parseJobDayBadge(rrule, dict) {
+  const raw = String(rrule || '').trim()
+  if (!raw) return ''
+  const dl = dict.dayLabels || {}
+  if (/FREQ=/i.test(raw)) {
+    const m = /BYDAY=([^;]+)/i.exec(raw)
+    if (!m) return ''
+    const days = m[1]
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+    if (!days.length || days.length === 7) return ''
+    const keySet = days.slice().sort().join(',')
+    if (keySet === 'FR,MO,TH,TU,WE') return dl.wkdy || 'Wkdy'
+    if (keySet === 'SA,SU') return dl.wknd || 'Wknd'
+    const mapIcal = { SU: dl.d0, MO: dl.d1, TU: dl.d2, WE: dl.d3, TH: dl.d4, FR: dl.d5, SA: dl.d6 }
+    if (days.length === 1 && mapIcal[days[0]]) return mapIcal[days[0]]
+    return days.map((d) => mapIcal[d] || d).slice(0, 2).join('/')
+  }
+  const parts = raw.split(/\s+/)
+  if (parts.length !== 5) return ''
+  const dow = parts[4].trim().toUpperCase()
+  if (!dow || dow === '*') return ''
+  if (dow === '1-5' || dow === 'MON-FRI') return dl.wkdy || 'Wkdy'
+  if (dow === '0,6' || dow === '6,0' || dow === '6-7' || dow === 'SAT,SUN') return dl.wknd || 'Wknd'
+  const mapNum = { 0: dl.d0, 7: dl.d0, 1: dl.d1, 2: dl.d2, 3: dl.d3, 4: dl.d4, 5: dl.d5, 6: dl.d6, SUN: dl.d0, MON: dl.d1, TUE: dl.d2, WED: dl.d3, THU: dl.d4, FRI: dl.d5, SAT: dl.d6 }
+  return mapNum[dow] || dow
+}
+
+function renderAutomationRuler(snap) {
+  const dict = t()
+  const auto = snap.telemetry?.automations
+  const metaEl = $('autoMeta')
+  const wrapEl = $('autoRulerWrap')
+  if (!metaEl || !wrapEl) return
+
+  if (!auto) {
+    metaEl.textContent = '--'
+    wrapEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.autoEmpty)}</p>`
+    return
+  }
+
+  metaEl.textContent = dict.autoMeta(auto.enabledCount, auto.cronCount, auto.eventCount, auto.onceCount)
+  const W = 340
+  const H = 46
+  const padL = 10
+  const padR = 10
+  const rulerW = W - padL - padR
+  const baseY = 24
+  const xOfMin = (m) => Number((padL + (m / 59) * rulerW).toFixed(1))
+
+  let nowMin = null
+  const mTime = /\b(\d{2}):(\d{2}):\d{2}\b/.exec(snap.generatedAtText || '')
+  if (mTime) nowMin = Number(mTime[2])
+
+  const collideSet = new Set(auto.collidingMinutes || [])
+  const minuteStacks = new Map()
+  const pins = []
+  for (const job of auto.cronJobs || []) {
+    for (const m of job.minutes || []) {
+      const idx = minuteStacks.get(m) || 0
+      minuteStacks.set(m, idx + 1)
+      pins.push({ job, m, stack: idx })
+    }
+  }
+
+  const ticksHtml = [0, 15, 30, 45, 59]
+    .map((m) => {
+      const x = xOfMin(m)
+      return `<line x1="${x}" y1="${baseY}" x2="${x}" y2="${baseY + 5}" stroke="var(--line)" stroke-width="1" /><text class="svg-axis-lbl" x="${x}" y="${H - 3}" text-anchor="middle">:${pad2(m)}</text>`
+    })
+    .join('')
+
+  const nowHtml =
+    nowMin !== null
+      ? (() => {
+          const nx = xOfMin(nowMin)
+          return `<polygon points="${nx - 3},3 ${nx + 3},3 ${nx},7" fill="var(--accent)" /><line x1="${nx}" y1="7" x2="${nx}" y2="${baseY}" stroke="var(--accent)" stroke-width="1" opacity="0.45" />`
+        })()
+      : ''
+
+  const pinsHtml = pins
+    .map(({ job, m, stack }) => {
+      const x = xOfMin(m)
+      const cy = Math.max(6, baseY - 7 - stack * 6.5)
+      const isCollide = collideSet.has(m)
+      const color = isCollide ? 'var(--err)' : job.agent === 'pi' ? 'var(--ok)' : 'var(--info)'
+      return `<g><title>${escapeHtml(job.name)} (${escapeHtml(job.rrule)})</title><line x1="${x}" y1="${cy}" x2="${x}" y2="${baseY}" stroke="${color}" stroke-width="1" opacity="0.55" /><circle cx="${x}" cy="${cy}" r="2.8" fill="${color}" /></g>`
+    })
+    .join('')
+
+  const periodsMeta = dict.cronPeriods || [
+    { key: 'morning', name: '早', range: '06–12' },
+    { key: 'afternoon', name: '中', range: '12–18' },
+    { key: 'evening', name: '晚', range: '18–24' },
+    { key: 'night', name: '夜', range: '00–06' },
+  ]
+  const buckets = { morning: [], afternoon: [], evening: [], night: [] }
+  const cadenceJobs = []
+
+  for (const job of auto.cronJobs || []) {
+    const isCollide = (job.minutes || []).some((m) => collideSet.has(m))
+    const hours = job.hourly ? null : parseJobHours(job.hourSpec)
+    if (!hours || hours.length > 4) {
+      cadenceJobs.push({ job, isCollide, min0: job.minutes?.[0] ?? 0 })
+      continue
+    }
+    const dayBadge = parseJobDayBadge(job.rrule, dict)
+    const min0 = job.minutes?.[0] ?? 0
+    for (const h of hours) {
+      const key = h >= 6 && h < 12 ? 'morning' : h >= 12 && h < 18 ? 'afternoon' : h >= 18 ? 'evening' : 'night'
+      buckets[key].push({
+        job,
+        h,
+        m: min0,
+        sortKey: h * 60 + min0,
+        timeStr: `${pad2(h)}:${pad2(min0)}`,
+        dayBadge,
+        isCollide,
+      })
+    }
+  }
+
+  for (const k of Object.keys(buckets)) {
+    buckets[k].sort((a, b) => a.sortKey - b.sortKey || String(a.job.name).localeCompare(String(b.job.name)))
+  }
+  cadenceJobs.sort((a, b) => a.min0 - b.min0 || String(a.job.name).localeCompare(String(b.job.name)))
+
+  const counts = periodsMeta.map((p) => buckets[p.key].length)
+  const maxCnt = Math.max(0, ...counts)
+  const scheduleHtml = (auto.cronJobs || []).length
+    ? (() => {
+        const heatHtml = periodsMeta
+          .map((p, i) => {
+            const cnt = counts[i]
+            const pct = maxCnt > 0 ? Math.round((cnt / maxCnt) * 100) : 0
+            const cls = `${cnt === 0 ? ' is-empty' : ''}${cnt > 0 && cnt === maxCnt ? ' is-peak' : ''}`
+            return `<div class="period-heat-cell${cls}" title="${escapeHtml(p.name)} (${escapeHtml(p.range)}): ${cnt}"><span>${escapeHtml(p.name)}</span><span class="period-heat-cnt">${cnt}</span>${cnt > 0 ? `<i class="period-heat-fill" style="width:${pct}%"></i>` : ''}</div>`
+          })
+          .join('')
+
+        const bandsHtml = periodsMeta
+          .map((p) => {
+            const list = buckets[p.key]
+            const isPeak = list.length > 0 && list.length === maxCnt
+            const bandCls = `${list.length === 0 ? ' is-empty' : ''}${isPeak ? ' is-peak' : ''}`
+            const rowsHtml = list.length
+              ? list
+                  .map(
+                    (e) =>
+                      `<div class="period-job-row" title="${escapeHtml(e.job.name)} · ${escapeHtml(e.job.rrule)}"><i class="cron-dot${e.isCollide ? ' is-collide' : ''}" aria-hidden="true"></i><span class="period-job-time">${escapeHtml(e.timeStr)}</span><span class="period-job-name">${escapeHtml(e.job.name)}</span>${e.dayBadge ? `<span class="period-job-day">${escapeHtml(e.dayBadge)}</span>` : ''}</div>`,
+                  )
+                  .join('')
+              : `<span class="period-empty-txt">${escapeHtml(dict.cronPeriodIdle)}</span>`
+            return `<div class="period-band${bandCls}"><div class="period-tag"><span class="period-tag-name">${escapeHtml(p.name)}</span><span class="period-tag-range">${escapeHtml(p.range)}</span></div><div class="period-rows">${rowsHtml}</div></div>`
+          })
+          .join('')
+
+        const cadenceHtml = cadenceJobs.length
+          ? `<div class="period-band"><div class="period-tag"><span class="period-tag-name">${escapeHtml(dict.cronCadenceName)}</span><span class="period-tag-range">${escapeHtml(dict.cronCadenceRange)}</span></div><div class="cadence-chips">${cadenceJobs
+              .map(
+                ({ job, isCollide }) =>
+                  `<span class="cadence-item" title="${escapeHtml(job.name)} · ${escapeHtml(job.rrule)}"><i class="cron-dot${isCollide ? ' is-collide' : ''}" aria-hidden="true"></i><span class="mono">${escapeHtml(formatCronMoment(job))}</span><span class="cadence-name">${escapeHtml(job.name)}</span></span>`,
+              )
+              .join('')}</div></div>`
+          : ''
+
+        return `<div class="period-heat-bar">${heatHtml}</div><div class="period-bands">${bandsHtml}${cadenceHtml}</div>`
+      })()
     : ''
-  listEl.innerHTML = renderVerdict(tri, total) + renderAutoTier(tri) + youHtml + renderLaterTier(tri, snap)
+
+  const extraCron = auto.cronCount - (auto.cronJobs || []).length
+  const noteHtml = extraCron > 0 ? `<p class="cron-note">${escapeHtml(dict.extraCron(extraCron))}</p>` : ''
+
+  wrapEl.innerHTML = `
+    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeHtml(dict.deckTabCron(auto.cronCount))}">
+      <line x1="${padL}" y1="${baseY}" x2="${padL + rulerW}" y2="${baseY}" stroke="var(--line)" stroke-width="1.2" />
+      ${ticksHtml}
+      ${nowHtml}
+      ${pinsHtml}
+    </svg>
+    ${scheduleHtml}
+    ${noteHtml}`
+}
+
+function renderDeckTabs(snap) {
+  const dict = t()
+  const workspaces = snap.telemetry?.busiestWorkspaces || []
+  const bots = snap.telemetry?.botChats || []
+  const auto = snap.telemetry?.automations
+
+  const wsBtn = $('tabBtnWs')
+  const botsBtn = $('tabBtnBots')
+  const cronBtn = $('tabBtnCron')
+  if (wsBtn) wsBtn.textContent = dict.deckTabWs(workspaces.length)
+  if (botsBtn) {
+    botsBtn.textContent = dict.deckTabBots(bots.length)
+    botsBtn.classList.toggle('has-alert', bots.some((b) => b.status === 'warning' || b.status === 'error'))
+  }
+  if (cronBtn) {
+    cronBtn.textContent = dict.deckTabCron(auto?.cronCount ?? 0)
+    cronBtn.classList.toggle('has-alert', Boolean(auto?.collidingMinutes?.length))
+  }
+
+  renderFleetAndWorkspaces(snap)
+  renderBotChatsChart(snap)
+  renderAutomationRuler(snap)
+  switchDeckTab(activeDeckTab)
+}
+
+function renderOptimizerSettings(snap) {
+  const dict = t()
+  const opt = snap.telemetry?.optimizer
+  const checks = Array.isArray(opt?.settingChecks) ? opt.settingChecks : []
+  const warnChecks = checks.filter((c) => c.status === 'warn')
+  const warnCnt = warnChecks.length
+  const okCnt = checks.length - warnCnt
+
+  const summaryTextEl = $('optimizerSettingsSummaryText')
+  if (summaryTextEl) {
+    summaryTextEl.textContent =
+      warnCnt > 0 ? dict.optSettingsWarnSummary(warnCnt, checks.length) : dict.optSettingsOkSummary(checks.length)
+  }
+
+  const toolbarEl = $('optimizerSettingsToolbar')
+  if (toolbarEl) {
+    if (warnCnt === 0) {
+      toolbarEl.hidden = true
+      toolbarEl.innerHTML = ''
+    } else {
+      toolbarEl.hidden = false
+      toolbarEl.innerHTML = `
+        <div class="opt-tune-row">
+          <span class="opt-tune-done" style="color:var(--text-2)">${escapeHtml(dict.settingsManualHint)}</span>
+          <button type="button" class="btn" data-copy-settings="1">${escapeHtml(dict.copySettingsBtn)}</button>
+        </div>`
+    }
+  }
+
+  const settingsListEl = $('optimizerSettingsList')
+  if (settingsListEl) {
+    const warnHtml = warnChecks
+      .map(
+        (c) => `
+          <div class="opt-setting-row is-warn">
+            <span class="opt-setting-glyph" aria-hidden="true">!</span>
+            <div class="opt-setting-body">
+              <div class="opt-setting-top">
+                <span>${escapeHtml(c.title)}</span>
+                <span class="opt-setting-cur">${escapeHtml(c.current)}</span>
+              </div>
+              <div class="opt-setting-rec">${escapeHtml(dict.optSettingRec)}: ${escapeHtml(c.recommended)}</div>
+              <div class="opt-setting-path">${escapeHtml(c.path)}</div>
+            </div>
+          </div>`,
+      )
+      .join('')
+    const okNoteHtml =
+      okCnt > 0
+        ? `<p class="opt-settings-ok-note">${escapeHtml(warnCnt > 0 ? dict.optSettingsOtherOk(okCnt) : dict.optSettingsAllOk(okCnt))}</p>`
+        : ''
+    settingsListEl.innerHTML = warnHtml + okNoteHtml
+  }
+}
+
+function renderConsultSection(snap) {
+  const dict = t()
+  const wk = snap.vitals?.workers || {}
+  const botMeta = $('botStateMeta')
+  const proposeBtn = $('proposeBotBtn')
+  if (!botMeta || !proposeBtn) return
+
+  if (wk.doctorBotExists && wk.doctorBotName) {
+    botMeta.className = 'bot-route-pill is-online'
+    botMeta.textContent = dict.botOnline(wk.doctorBotName)
+    proposeBtn.hidden = true
+  } else if (wk.fallbackBotName) {
+    botMeta.className = 'bot-route-pill'
+    botMeta.textContent = dict.botFallback(wk.fallbackBotName)
+    proposeBtn.hidden = false
+    proposeBtn.disabled = proposingBot
+    proposeBtn.textContent = proposingBot ? dict.proposeBusy : snap.proposeBotRequestedAt ? dict.proposeSent : dict.proposeDefault
+  } else {
+    botMeta.className = 'bot-route-pill'
+    botMeta.textContent = dict.botNone
+    proposeBtn.hidden = true
+  }
+}
+
+function renderDimensions(snap) {
+  const dict = t()
+  if ($('dimsMeta')) $('dimsMeta').textContent = dict.dimsMeta(snap.summary.passedDimensions, snap.summary.totalDimensions)
+  if (!autoOpenedOnLoad) {
+    for (const d of snap.dimensions || []) {
+      if (d.status !== 'ok') openDimensions.add(d.id)
+    }
+    autoOpenedOnLoad = true
+  }
+
+  const list = $('dimsList')
+  if (!list) return
+  list.innerHTML = (snap.dimensions || [])
+    .map((d) => {
+      const isOpen = openDimensions.has(d.id)
+      const detailsHtmlList = (d.details || []).map((line) => `<li>${escapeHtml(line)}</li>`).join('')
+      return `
+        <details class="dim-item" id="dim-${escapeHtml(d.id)}" data-dim="${escapeHtml(d.id)}" data-status="${escapeHtml(d.status)}" ${isOpen ? 'open' : ''}>
+          <summary class="dim-summary">
+            <span class="dim-glyph is-${escapeHtml(d.status)}" aria-hidden="true">${statusGlyph(d.status)}</span>
+            <span class="dim-title-wrap">
+              <span class="dim-title">${escapeHtml(d.title)}</span>
+              <span class="dim-sub">${escapeHtml(d.summary)}</span>
+            </span>
+          </summary>
+          <ul class="dim-details">${detailsHtmlList || `<li>${escapeHtml(dict.dimNoDetails)}</li>`}</ul>
+        </details>`
+    })
+    .join('')
+}
+
+function shortDaemonName(label) {
+  const parts = String(label || '').split('.')
+  return parts.length >= 3 ? parts.slice(2).join('.') : label
+}
+
+function renderGuardsFooter(snap) {
+  const dict = t()
+  const el = $('runtimeGuardsBar')
+  if (!el) return
+  const rt = snap.vitals?.runtime || {}
+  const mac = snap.vitals?.mac || {}
+  const daemons = Array.isArray(rt.daemons) ? rt.daemons : []
+  const rtOk = Boolean(rt.appRunning && rt.runtimeReachable && rt.graphReady)
+  const badDaemons = daemons.filter((d) => !d.ok)
+  const orphans = mac.orphanMcpCount
+  const hasOrphans = typeof orphans === 'number' && orphans > 0
+  const diskStr = dict.diskFreeLabel(mac.diskFreeGb)
+
+  if (rtOk && badDaemons.length === 0 && !hasOrphans) {
+    const tipParts = [
+      `Orca ${rt.pid ? `PID ${rt.pid}` : 'OK'}`,
+      ...daemons.map((d) => `${shortDaemonName(d.label)}: ok`),
+    ]
+    el.innerHTML = `
+      <span title="${escapeHtml(tipParts.join(' · '))}"><i class="guard-dot" style="display:inline-block;margin-right:5px"></i>${escapeHtml(dict.daemonsOnline(daemons.length, mac.cleannestInstalled !== false ? orphans : null))}</span>
+      <span>${escapeHtml(diskStr)}</span>`
+    return
+  }
+
+  const pills = [
+    `<span class="guard-pill"><i class="guard-dot ${rtOk ? '' : 'is-err'}"></i>Orca ${rt.pid ? `PID ${rt.pid}` : dict.orcaOffline}</span>`,
+    ...badDaemons.map((d) => `<span class="guard-pill"><i class="guard-dot is-warn"></i>${escapeHtml(shortDaemonName(d.label))}</span>`),
+    ...(hasOrphans ? [`<span class="guard-pill"><i class="guard-dot is-warn"></i>${escapeHtml(dict.orphansLabel(orphans))}</span>`] : []),
+    `<span class="guard-pill">${escapeHtml(diskStr)}</span>`,
+  ]
+  el.innerHTML = pills.join('')
+}
+
+function renderAll(snap) {
+  snapshot = snap
+  if (snap && typeof snap.consultedFindings === 'object' && snap.consultedFindings !== null) {
+    for (const [fid, rec] of localConsultedFindings.entries()) {
+      if (snap.consultedFindings[fid]) {
+        localConsultedFindings.set(fid, snap.consultedFindings[fid])
+      } else if (typeof snap.generatedAt === 'number' && rec.dispatchedAt <= snap.generatedAt) {
+        localConsultedFindings.delete(fid)
+      }
+    }
+  }
+  if (confirmReconsultFindingId && !snap?.findings?.some((f) => f.id === confirmReconsultFindingId)) {
+    confirmReconsultFindingId = ''
+  }
+  if (snap.language === 'zh' || snap.language === 'en') {
+    currentLang = snap.language
+  }
+  if (!switchingSkin && (snap.skin === 'obsidian' || snap.skin === 'carbon')) {
+    applySkin(snap.skin)
+  }
+  applyStaticLabels()
+  const verEl = $('versionPill')
+  if (verEl) {
+    const dict = t()
+    const ver = snap.pluginVersion || '1.4.4'
+    const isFast = snap.pollMode === 'fast'
+    const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
+    const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
+    verEl.textContent = `v${ver}`
+    verEl.classList.toggle('is-slow', !isFast)
+    verEl.title = `Doctor for Orca v${ver} · ${rateTxt}`
+  }
+
+  renderHeaderAndMatrix(snap)
+  renderHeroPod(snap)
+  renderFindings(snap)
+  renderVitalsBand(snap)
+  renderDeckTabs(snap)
+  renderOptimizerSettings(snap)
+  renderConsultSection(snap)
+  renderDimensions(snap)
+  renderGuardsFooter(snap)
+}
+
+async function copyTextWithFeedback(text, copiedMsg, fallbackMsg) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      showBanner('ok', copiedMsg, text)
+      return
+    }
+  } catch {
+    // clipboard restricted
+  }
+  showBanner('ok', fallbackMsg, text)
+}
+
+async function openCleanNestRepo() {
+  const dict = t()
+  try {
+    if (api?.shell?.openExternal) {
+      await api.shell.openExternal(CLEANNEST_REPO_URL)
+      return
+    }
+  } catch {
+    // fallback copy
+  }
+  await copyTextWithFeedback(CLEANNEST_REPO_URL, dict.cnRepoCopied, dict.cnRepoCopied)
+}
+
+async function doToggleSkin() {
+  if (switchingSkin) return
+  const next = currentSkin === 'carbon' ? 'obsidian' : 'carbon'
+  applySkin(next)
+  applyStaticLabels()
+  if (snapshot) {
+    renderAll({ ...snapshot, skin: next })
+  }
+  if (!api?.plugin) return
+  switchingSkin = true
+  const btn = $('skinBtn')
+  if (btn) btn.disabled = true
+  try {
+    await api.plugin.request('doctor.setSkin', { skin: next })
+  } catch {
+    // local preference already applied visually
+  } finally {
+    switchingSkin = false
+    if (btn) btn.disabled = false
+  }
+}
+
+async function doToggleLanguage() {
+  if (switchingLang || !api?.plugin) return
+  const next = currentLang === 'zh' ? 'en' : 'zh'
+  currentLang = next
+  applyStaticLabels()
+  if (snapshot) renderAll({ ...snapshot, language: next })
+  switchingLang = true
+  if ($('langBtn')) $('langBtn').disabled = true
+  try {
+    const updated = await api.plugin.request('doctor.setLanguage', { language: next })
+    renderAll(updated)
+  } catch (err) {
+    showBanner('err', String(err?.message || err))
+  } finally {
+    switchingLang = false
+    if ($('langBtn')) $('langBtn').disabled = false
+  }
+}
+
+async function doRescan() {
+  if (scanning || !api?.plugin) return
+  const dict = t()
+  scanning = true
+  const btn = $('rescanBtn')
+  if (btn) {
+    btn.disabled = true
+    btn.textContent = dict.rescanBusy
+  }
+  let timer = null
+  try {
+    const rescanPromise = api.plugin.request('doctor.rescan')
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), 28000)
+    })
+    const next = await Promise.race([rescanPromise, timeoutPromise])
+    renderAll(next)
+    showBanner('ok', t().rescanOk(next.summary.passedDimensions, next.summary.totalDimensions))
+  } catch (err) {
+    const msg = String(err?.message || err || '')
+    const staleChannel = /channel|disposed|closed|disconnected|not running|timeout/i.test(msg)
+    showBanner('err', staleChannel ? t().panelReloadHint : t().rescanErr(msg))
+  } finally {
+    if (timer) clearTimeout(timer)
+    scanning = false
+    if (btn) {
+      btn.disabled = false
+      btn.textContent = '↻'
+    }
+  }
+}
+
+async function doDismissFindings(ids) {
+  if (dismissBusy || !api?.plugin || !ids?.length) return
+  dismissBusy = true
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.dismissFinding', { ids })
+    if (res?.snapshot) renderAll(res.snapshot)
+  } catch (err) {
+    showBanner('err', t().dismissErr(err?.message || err))
+  } finally {
+    dismissBusy = false
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
+async function doRestoreDismissed() {
+  if (dismissBusy || !api?.plugin) return
+  dismissBusy = true
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.restoreDismissed')
+    if (res?.snapshot) renderAll(res.snapshot)
+  } catch (err) {
+    showBanner('err', t().dismissErr(err?.message || err))
+  } finally {
+    dismissBusy = false
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
+async function doFix(action) {
+  if (!action || fixingActions.has(action) || !api?.plugin) return
+  fixingActions.add(action)
+  failedFixMessages.delete(action)
+  if (snapshot) {
+    renderHeaderAndMatrix(snapshot)
+    renderFindings(snapshot)
+  }
+  try {
+    const res = await api.plugin.request('doctor.fix', { action })
+    if (res?.snapshot) renderAll(res.snapshot)
+    const dict = t()
+    if (res?.ok) {
+      showBanner('ok', res.message || dict.fixOkDefault)
+    } else {
+      failedFixMessages.set(action, res?.message || dict.fixErrDefault)
+      if (snapshot) {
+        renderHeaderAndMatrix(snapshot)
+        renderFindings(snapshot)
+      }
+      showBanner('err', res?.message || dict.fixErrDefault)
+    }
+  } catch (err) {
+    const msg = err?.message || String(err)
+    failedFixMessages.set(action, msg)
+    if (snapshot) {
+      renderHeaderAndMatrix(snapshot)
+      renderFindings(snapshot)
+    }
+    showBanner('err', t().fixCallErr(msg))
+  } finally {
+    fixingActions.delete(action)
+    if (snapshot) {
+      renderHeaderAndMatrix(snapshot)
+      renderFindings(snapshot)
+    }
+  }
 }
 
 async function doFixAll() {
@@ -874,6 +1984,7 @@ async function doFixAll() {
   const tri = triageFindings(snapshot)
   if (!tri.autoItems.length) return
   fixingAll = true
+  renderHeaderAndMatrix(snapshot)
   renderFindings(snapshot)
   let ok = 0
   let lastSnap = null
@@ -902,6 +2013,7 @@ async function doFixAll() {
     }
   } finally {
     fixingAll = false
+    laterTierUserPref = null
     if (lastSnap) renderAll(lastSnap)
     else if (snapshot) renderFindings(snapshot)
   }
@@ -918,888 +2030,9 @@ async function copyQuiet(text, okMsg) {
       return
     }
   } catch {
-    // clipboard restricted inside the panel frame
+    // restricted
   }
   showBanner('ok', dict.copyFallback, text)
-}
-
-function renderThermalChart(snap) {
-  const dict = t()
-  const mac = snap.vitals.mac || {}
-  const hist = snap.telemetry?.macHistory || []
-  const headEl = $('thermalHeadline')
-  const cpuEl = $('cpuHeadline')
-  const wrapEl = $('thermalChartWrap')
-
-  const tNow = mac.tempNowC
-  const tAvg = mac.temp5mAvgC
-  const hot =
-    (mac.thermalState && mac.thermalState !== 'nominal' && mac.thermalState !== 'unknown') ||
-    (typeof tAvg === 'number' && tAvg >= 75)
-  const severe = typeof tAvg === 'number' && tAvg >= 88
-  const toneClass = severe ? 'is-err' : hot ? 'is-warn' : 'is-ok'
-
-  const nowStr = typeof tNow === 'number' ? `${tNow.toFixed(1)}°C` : typeof mac.cpuPercent === 'number' ? `CPU ${mac.cpuPercent.toFixed(1)}%` : '--°C'
-  const avgStr = typeof tAvg === 'number' ? dict.avg5m(tAvg.toFixed(1)) : mac.cleannestInstalled ? dict.avg5mEmpty : (mac.diskFreeGb != null ? dict.diskFreeLabel(mac.diskFreeGb) : '')
-  const fanStr = typeof mac.fanRpm === 'number' ? `${mac.fanRpm} RPM` : ''
-  headEl.innerHTML = `
-    <span class="kpi-num ${toneClass}">${escapeHtml(nowStr)}</span>
-    ${avgStr ? `<span class="kpi-pill">${escapeHtml(avgStr)}</span>` : ''}
-    ${fanStr ? `<span class="kpi-pill">${escapeHtml(fanStr)}</span>` : ''}
-  `
-
-  const cpuVal = typeof mac.cpuPercent === 'number' ? `${mac.cpuPercent.toFixed(1)}%` : '--%'
-  if (hist.length >= 2) {
-    const temps = hist.map((p) => p.tempC).filter((n) => typeof n === 'number')
-    const minT = Math.min(...temps).toFixed(1)
-    const maxT = Math.max(...temps).toFixed(1)
-    cpuEl.textContent = dict.cpuRange(cpuVal, minT, maxT)
-  } else {
-    cpuEl.textContent = dict.cpuOnly(cpuVal)
-  }
-
-  if (hist.length < 2) {
-    if (typeof tNow !== 'number') {
-      const cpuNum = typeof mac.cpuPercent === 'number' ? Math.min(100, Math.max(4, Math.round(mac.cpuPercent))) : null
-      wrapEl.innerHTML =
-        cpuNum !== null
-          ? `
-            <div class="thermo-fallback">
-              <div class="thermo-track">
-                <div class="thermo-fill" style="width:${cpuNum}%;background:var(--info)"></div>
-              </div>
-              <div class="finding-meter-labels">
-                <span>${escapeHtml(dict.memBasicLoad(mac.cpuPercent?.toFixed(1), mac.diskFreeGb))}</span>
-                <span>100%</span>
-              </div>
-            </div>
-          `
-          : `<p class="empty-inline">${escapeHtml(dict.noCleanNestCurve)}</p>`
-      return
-    }
-    const fillPct = Math.min(100, Math.max(4, Math.round(((tNow - 25) / 75) * 100)))
-    wrapEl.innerHTML = `
-      <div class="thermo-fallback">
-        <div class="thermo-track">
-          <div class="thermo-fill ${toneClass === 'is-ok' ? '' : toneClass}" style="width:${fillPct}%"></div>
-        </div>
-        <div class="finding-meter-labels">
-          <span>25°C</span>
-          <span>${escapeHtml(dict.limit75)}</span>
-          <span>100°C</span>
-        </div>
-      </div>
-    `
-    return
-  }
-
-  const W = 360
-  const H = 92
-  const padL = 6
-  const padR = 34
-  const padT = 10
-  const padB = 18
-  const plotW = W - padL - padR
-  const plotH = H - padT - padB
-
-  const temps = hist.map((p) => p.tempC)
-  const rawMin = Math.min(...temps)
-  const rawMax = Math.max(...temps)
-  const yMin = Math.floor(Math.min(35, rawMin - 4) / 5) * 5
-  const yMax = Math.ceil(Math.max(80, rawMax + 5) / 5) * 5
-  const spanY = Math.max(10, yMax - yMin)
-
-  const xOf = (idx) => padL + (idx / (hist.length - 1)) * plotW
-  const yTempOf = (tVal) => padT + (1 - (tVal - yMin) / spanY) * plotH
-  const yCpuOf = (c) => padT + (1 - Math.min(100, Math.max(0, c)) / 100) * plotH
-
-  const tempPts = hist.map((p, i) => [Number(xOf(i).toFixed(1)), Number(yTempOf(p.tempC).toFixed(1))])
-  const tempLinePath = tempPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ')
-  const areaBottom = padT + plotH
-  const tempAreaPath = `${tempLinePath} L${tempPts[tempPts.length - 1][0]},${areaBottom} L${tempPts[0][0]},${areaBottom} Z`
-
-  const cpuPts = hist
-    .map((p, i) => (typeof p.cpuPct === 'number' ? [Number(xOf(i).toFixed(1)), Number(yCpuOf(p.cpuPct).toFixed(1))] : null))
-    .filter(Boolean)
-  const cpuLinePath =
-    cpuPts.length >= 2
-      ? cpuPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt[0]},${pt[1]}`).join(' ')
-      : ''
-
-  const yThresh = Number(yTempOf(75).toFixed(1))
-  const midVal = Math.round((yMin + yMax) / 2)
-  const yMid = Number(yTempOf(midVal).toFixed(1))
-
-  const spanMin = Math.max(1, Math.round((hist[hist.length - 1].ts - hist[0].ts) / 60))
-  const midMin = Math.max(1, Math.round(spanMin / 2))
-  const lastPt = tempPts[tempPts.length - 1]
-  const strokeColor = severe ? 'var(--err)' : hot ? 'var(--warn)' : 'var(--ok)'
-
-  wrapEl.innerHTML = `
-    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(dict.thermalTitle)}">
-      <defs>
-        <linearGradient id="tempAreaGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.24" />
-          <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.01" />
-        </linearGradient>
-      </defs>
-      <line class="svg-grid" x1="${padL}" y1="${padT}" x2="${padL + plotW}" y2="${padT}" />
-      <line class="svg-grid" x1="${padL}" y1="${yMid}" x2="${padL + plotW}" y2="${yMid}" />
-      <line class="svg-grid" x1="${padL}" y1="${areaBottom}" x2="${padL + plotW}" y2="${areaBottom}" />
-      <line class="svg-thresh" x1="${padL}" y1="${yThresh}" x2="${padL + plotW}" y2="${yThresh}" />
-      <text class="svg-axis-lbl" x="${padL + plotW + 4}" y="${padT + 4}">${yMax}°</text>
-      <text class="svg-thresh-lbl" x="${padL + plotW + 4}" y="${yThresh + 3}">75°</text>
-      <text class="svg-axis-lbl" x="${padL + plotW + 4}" y="${areaBottom + 3}">${yMin}°</text>
-      ${cpuLinePath ? `<path class="svg-cpu-line" d="${cpuLinePath}" />` : ''}
-      <path d="${tempAreaPath}" fill="url(#tempAreaGrad)" />
-      <path class="svg-temp-line ${toneClass}" d="${tempLinePath}" />
-      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="5" fill="${strokeColor}" opacity="0.22" />
-      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="2.7" fill="${strokeColor}" />
-      <text class="svg-axis-lbl" x="${padL}" y="${H - 3}">-${spanMin}m</text>
-      <text class="svg-axis-lbl" x="${padL + plotW / 2}" y="${H - 3}" text-anchor="middle">-${midMin}m</text>
-      <text class="svg-axis-lbl" x="${padL + plotW}" y="${H - 3}" text-anchor="end">${escapeHtml(dict.nowLabel)}</text>
-    </svg>
-  `
-}
-
-function shortDaemonName(label) {
-  const parts = String(label || '').split('.')
-  if (parts.length >= 3) return parts.slice(2).join('.')
-  return label
-}
-
-function renderMemoryAndGuards(snap) {
-  const dict = t()
-  const mac = snap.vitals.mac || {}
-  const rt = snap.vitals.runtime || {}
-  const metaEl = $('memPressureMeta')
-  const wrapEl = $('memoryBarWrap')
-  const guardsEl = $('runtimeGuardsBar')
-  const cnBadge = $('cnBadgeBtn')
-  const cnPromo = $('cnPromoBox')
-
-  const press = mac.memoryPressure || 'unknown'
-  const freeStr = typeof mac.freeReclaimableGb === 'number' ? dict.memReclaimable(mac.freeReclaimableGb) : dict.memPending
-  metaEl.textContent = `${freeStr} · ${press}`
-
-  const cnInstalled = mac.cleannestInstalled !== false
-  cnBadge.textContent = dict.cnPill
-  cnBadge.hidden = !cnInstalled
-
-  if (!cnInstalled) {
-    cnPromo.hidden = false
-    cnPromo.innerHTML = `
-      <div class="cn-promo-title">${escapeHtml(dict.cnPromoTitle)}</div>
-      <div class="cn-promo-desc">${escapeHtml(dict.cnPromoDesc)}</div>
-      <div class="cn-promo-actions">
-        <button type="button" class="btn btn-primary" data-cn-action="brew">${escapeHtml(dict.cnCopyBrew)}</button>
-        <button type="button" class="btn btn-secondary" data-cn-action="repo">${escapeHtml(dict.cnOpenRepo)}</button>
-      </div>
-    `
-  } else {
-    cnPromo.hidden = true
-    cnPromo.innerHTML = ''
-  }
-
-  let buckets = snap.telemetry?.memoryBuckets || []
-  if (!buckets.length && (typeof mac.localModelGb === 'number' || typeof mac.freeReclaimableGb === 'number')) {
-    const model = mac.localModelGb || 0
-    const free = mac.freeReclaimableGb || 0
-    const total = Math.max(1, model + free)
-    buckets = [
-      ...(model > 0
-        ? [{ kind: 'localModelRuntime', label: currentLang === 'zh' ? '本地模型运行时' : 'Local Model Runtime', gb: model, share: model / total }]
-        : []),
-      ...(free > 0
-        ? [{ kind: 'freeAndReclaimable', label: currentLang === 'zh' ? '空闲与可回收缓存' : 'Free & Reclaimable', gb: free, share: free / total }]
-        : []),
-    ]
-  }
-
-  if (!buckets.length) {
-    wrapEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.memEmpty)}</p>`
-  } else {
-    const segsHtml = buckets
-      .map((b) => {
-        const pct = Math.max(0.5, Number((b.share * 100).toFixed(2)))
-        const color = MEM_COLORS[b.kind] || 'var(--muted)'
-        return `<span class="mem-seg" style="flex:${pct} 0 3px;background:${color}" title="${escapeHtml(b.label)} ${Number(b.gb || 0).toFixed(1)} GB (${Math.round(b.share * 100)}%)"></span>`
-      })
-      .join('')
-
-    const legendHtml = buckets
-      .map((b) => {
-        const color = MEM_COLORS[b.kind] || 'var(--muted)'
-        const pctText = Math.round((b.share || 0) * 100)
-        const gbText = Number(b.gb || 0).toFixed(1)
-        return `
-          <div class="mem-leg-row">
-            <span class="mem-leg-left">
-              <i class="mem-dot" style="background:${color}"></i>
-              <span class="mem-leg-name">${escapeHtml(b.label)}</span>
-            </span>
-            <span class="mem-leg-val">${gbText} GB · ${pctText}%</span>
-          </div>
-        `
-      })
-      .join('')
-
-    wrapEl.innerHTML = `
-      <div class="mem-spectrum" role="img" aria-label="${escapeHtml(dict.memoryTitle)}">${segsHtml}</div>
-      <div class="mem-legend">${legendHtml}</div>
-    `
-  }
-
-  const rtOk = rt.appRunning && rt.runtimeReachable && rt.graphReady
-  const orph = mac.orphanMcpCount
-  const orphTone = typeof orph === 'number' && orph > 0 ? 'is-warn' : 'is-ok'
-  const diskStr = dict.diskFreeLabel(mac.diskFreeGb)
-
-  const daemonPills = (rt.daemons || [])
-    .slice(0, 4)
-    .map((d) => {
-      const name = shortDaemonName(d.label)
-      return `<span class="guard-pill" title="${escapeHtml(d.label)}"><i class="guard-dot ${d.ok ? 'is-ok' : 'is-warn'}"></i>${escapeHtml(name)}</span>`
-    })
-    .join('')
-
-  const orphanPill = cnInstalled
-    ? `<span class="guard-pill"><i class="guard-dot ${orphTone}"></i>${escapeHtml(dict.orphansLabel(orph))}</span>`
-    : ''
-
-  guardsEl.innerHTML = `
-    <span class="guard-pill"><i class="guard-dot ${rtOk ? 'is-ok' : 'is-err'}"></i>Orca ${rt.pid ? `PID ${rt.pid}` : dict.orcaOffline}</span>
-    ${daemonPills}
-    ${orphanPill}
-    <span class="guard-pill">${escapeHtml(diskStr)}</span>
-  `
-}
-
-function renderBotChatsChart(snap) {
-  const dict = t()
-  const wk = snap.vitals.workers || {}
-  const bots = snap.telemetry?.botChats || []
-  const metaEl = $('botChatsMeta')
-  const listEl = $('botChatsList')
-  const footEl = $('botChatsFoot')
-  const toggleBtn = $('toggleAllBotsBtn')
-
-  metaEl.textContent = dict.botChatsMeta(wk.activeWorktreeCount, wk.botCount)
-
-  if (!bots.length) {
-    footEl.hidden = true
-    listEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.botChatsEmpty)}</p>`
-    return
-  }
-
-  const maxKb = Math.max(...bots.map((b) => Number(b.kb) || 0))
-  const scaleMax = Math.max(960, maxKb * 1.08)
-  const visible = showAllBots ? bots : bots.slice(0, 6)
-
-  listEl.innerHTML = visible
-    .map((b) => {
-      const fillPct = Math.min(100, Math.max(1.5, Number((((b.kb || 0) / scaleMax) * 100).toFixed(1))))
-      const tickPct = Math.min(98, Number((((b.errKb || 900) / scaleMax) * 100).toFixed(1)))
-      const forkTag = b.forkCount > 0 ? `<span class="bot-fork-tag">${escapeHtml(dict.botFork(b.forkCount))}</span>` : ''
-      return `
-        <div class="bot-row is-${escapeHtml(b.status)}">
-          <div class="bot-row-top">
-            <span class="bot-ident">
-              <span class="bot-name">${escapeHtml(b.name)}</span>
-              <span class="bot-agent-tag">${escapeHtml(b.agent)}</span>
-              ${forkTag}
-            </span>
-            <span class="bot-metric">${dict.botMetric(Number(b.kb || 0).toFixed(1), b.items)}</span>
-          </div>
-          <div class="bot-track">
-            <div class="bot-fill" style="width:${fillPct}%"></div>
-            <div class="bot-thresh-tick" style="left:${tickPct}%" title="${escapeHtml(dict.botLimitTip(b.errKb))}"></div>
-          </div>
-        </div>
-      `
-    })
-    .join('')
-
-  if (bots.length > 6) {
-    footEl.hidden = false
-    toggleBtn.textContent = showAllBots ? dict.showTopBots : dict.showAllBots(bots.length)
-  } else {
-    footEl.hidden = true
-  }
-}
-
-function pad2(n) {
-  return String(n).padStart(2, '0')
-}
-
-function formatCronMoment(job) {
-  const mins = (job.minutes || []).map((m) => `:${pad2(m)}`).join('/')
-  if (job.hourly) {
-    return job.hourSpec === '*' ? mins : `${job.hourSpec}h ${mins}`
-  }
-  const h = /^\d+$/.test(String(job.hourSpec || '')) ? pad2(Number(job.hourSpec)) : job.hourSpec
-  return `${h}:${pad2(job.minutes?.[0] ?? 0)}`
-}
-
-function renderAutomationRuler(snap) {
-  const dict = t()
-  const auto = snap.telemetry?.automations
-  const metaEl = $('autoMeta')
-  const wrapEl = $('autoRulerWrap')
-
-  if (!auto) {
-    metaEl.textContent = '--'
-    wrapEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.autoEmpty)}</p>`
-    return
-  }
-
-  metaEl.textContent = dict.autoMeta(auto.enabledCount, auto.cronCount, auto.eventCount, auto.onceCount)
-
-  const W = 360
-  const H = 48
-  const padL = 12
-  const padR = 12
-  const rulerW = W - padL - padR
-  const baseY = 26
-  const xOfMin = (m) => Number((padL + (m / 59) * rulerW).toFixed(1))
-
-  let nowMin = null
-  const mTime = /\b(\d{2}):(\d{2}):\d{2}\b/.exec(snap.generatedAtText || '')
-  if (mTime) nowMin = Number(mTime[2])
-
-  const collideSet = new Set(auto.collidingMinutes || [])
-  const minuteStacks = new Map()
-  const pins = []
-  for (const job of auto.cronJobs || []) {
-    for (const m of job.minutes || []) {
-      const idx = minuteStacks.get(m) || 0
-      minuteStacks.set(m, idx + 1)
-      pins.push({ job, m, stack: idx })
-    }
-  }
-
-  const ticksHtml = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 59]
-    .map((m) => {
-      const x = xOfMin(m)
-      const major = m === 0 || m === 15 || m === 30 || m === 45 || m === 59
-      const h = major ? 6 : 3
-      const lbl = major ? `<text class="svg-axis-lbl" x="${x}" y="${H - 3}" text-anchor="middle">:${pad2(m)}</text>` : ''
-      return `<line x1="${x}" y1="${baseY}" x2="${x}" y2="${baseY + h}" stroke="var(--line)" stroke-width="1" />${lbl}`
-    })
-    .join('')
-
-  const nowHtml =
-    nowMin !== null
-      ? (() => {
-          const nx = xOfMin(nowMin)
-          return `<polygon points="${nx - 3},3 ${nx + 3},3 ${nx},8" fill="var(--accent)" /><line x1="${nx}" y1="8" x2="${nx}" y2="${baseY}" stroke="var(--accent)" stroke-width="1" opacity="0.5" />`
-        })()
-      : ''
-
-  const pinsHtml = pins
-    .map(({ job, m, stack }) => {
-      const x = xOfMin(m)
-      const cy = Math.max(6, baseY - 8 - stack * 7)
-      const isCollide = collideSet.has(m)
-      const isPi = job.agent === 'pi'
-      const color = isCollide ? 'var(--err)' : isPi ? 'var(--ok)' : 'var(--info)'
-      const ring = isCollide ? `<circle cx="${x}" cy="${cy}" r="6" fill="none" stroke="var(--err)" stroke-width="1.2" />` : ''
-      const stem = stack === 0 ? `<line x1="${x}" y1="${cy}" x2="${x}" y2="${baseY}" stroke="${color}" stroke-width="1.2" opacity="0.65" />` : ''
-      const shape = job.hourly
-        ? `<circle cx="${x}" cy="${cy}" r="3.2" fill="${color}" />`
-        : `<circle cx="${x}" cy="${cy}" r="2.8" fill="var(--surface)" stroke="${color}" stroke-width="1.6" />`
-      return `<g><title>${escapeHtml(job.name)} (${escapeHtml(job.rrule)})</title>${stem}${ring}${shape}</g>`
-    })
-    .join('')
-
-  const chipsHtml = (auto.cronJobs || [])
-    .map((job) => {
-      const isCollide = (job.minutes || []).some((m) => collideSet.has(m))
-      const dotCls = isCollide ? 'is-collide' : !job.hourly ? 'is-daily' : job.agent === 'pi' ? 'is-pi' : ''
-      return `
-        <div class="cron-chip ${isCollide ? 'is-collide' : ''}" title="${escapeHtml(job.name)} · ${escapeHtml(job.rrule)}">
-          <i class="cron-dot ${dotCls}" aria-hidden="true"></i>
-          <span class="cron-time">${escapeHtml(formatCronMoment(job))}</span>
-          <span class="cron-name">${escapeHtml(job.name)}</span>
-        </div>
-      `
-    })
-    .join('')
-
-  const extraCron = auto.cronCount - (auto.cronJobs || []).length
-  const noteHtml =
-    extraCron > 0 ? `<p class="cron-note">${escapeHtml(dict.extraCron(extraCron))}</p>` : ''
-
-  wrapEl.innerHTML = `
-    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(dict.autoTitle)}">
-      <line x1="${padL}" y1="${baseY}" x2="${padL + rulerW}" y2="${baseY}" stroke="var(--line)" stroke-width="1.4" />
-      ${ticksHtml}
-      ${nowHtml}
-      ${pinsHtml}
-    </svg>
-    <div class="cron-chips">${chipsHtml}</div>
-    ${noteHtml}
-  `
-}
-
-function renderConsultSection(snap) {
-  const dict = t()
-  const wk = snap.vitals.workers || {}
-  const botMeta = $('botStateMeta')
-  const proposeBtn = $('proposeBotBtn')
-
-  if (wk.doctorBotExists && wk.doctorBotName) {
-    botMeta.className = 'bot-route-pill is-online'
-    botMeta.textContent = dict.botOnline(wk.doctorBotName)
-    proposeBtn.hidden = true
-  } else if (wk.fallbackBotName) {
-    botMeta.className = 'bot-route-pill'
-    botMeta.textContent = dict.botFallback(wk.fallbackBotName)
-    proposeBtn.hidden = false
-    proposeBtn.disabled = proposingBot
-    if (proposingBot) {
-      proposeBtn.textContent = dict.proposeBusy
-    } else if (snap.proposeBotRequestedAt) {
-      proposeBtn.textContent = dict.proposeSent
-    } else {
-      proposeBtn.textContent = dict.proposeDefault
-    }
-  } else {
-    botMeta.className = 'bot-route-pill'
-    botMeta.textContent = dict.botNone
-    proposeBtn.hidden = true
-  }
-}
-
-function renderDimensions(snap) {
-  const dict = t()
-  $('dimsMeta').textContent = dict.dimsMeta(snap.summary.passedDimensions, snap.summary.totalDimensions)
-  if (!autoOpenedOnLoad) {
-    for (const d of snap.dimensions) {
-      if (d.status !== 'ok') openDimensions.add(d.id)
-    }
-    autoOpenedOnLoad = true
-  }
-
-  const list = $('dimsList')
-  const prevScroll = list.scrollTop
-  list.innerHTML = snap.dimensions
-    .map((d) => {
-      const isOpen = openDimensions.has(d.id)
-      const detailsHtml = (d.details || []).map((line) => `<li>${escapeHtml(line)}</li>`).join('')
-      return `
-        <details class="dim-item" id="dim-${escapeHtml(d.id)}" data-dim="${escapeHtml(d.id)}" data-status="${escapeHtml(d.status)}" ${isOpen ? 'open' : ''}>
-          <summary class="dim-summary">
-            <span class="dim-glyph is-${escapeHtml(d.status)}" aria-hidden="true">${statusGlyph(d.status)}</span>
-            <span class="dim-title-wrap">
-              <span class="dim-title">${escapeHtml(d.title)}</span>
-              <span class="dim-sub">${escapeHtml(d.summary)}</span>
-            </span>
-            <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-          </summary>
-          <ul class="dim-details">${detailsHtml || `<li>${escapeHtml(dict.dimNoDetails)}</li>`}</ul>
-        </details>
-      `
-    })
-    .join('')
-  list.scrollTop = prevScroll
-}
-
-function formatMbCompact(mb) {
-  const n = Number(mb) || 0
-  if (n >= 1024) return `${(n / 1024).toFixed(2)} GB`
-  return `${Math.round(n)} MB`
-}
-
-function renderFleetAndWorkspaces(snap) {
-  const dict = t()
-  const metaEl = $('fleetWsMeta')
-  const nodesEl = $('fleetNodesWrap')
-  const appEl = $('orcaAppBarWrap')
-  const listEl = $('workspacesList')
-  if (!metaEl || !nodesEl || !appEl || !listEl) return
-
-  const nodes = snap.telemetry?.fleetNodes || []
-  const appProc = snap.telemetry?.orcaProcess || null
-  const workspaces = snap.telemetry?.busiestWorkspaces || []
-  const onlineCount = nodes.filter((n) => n.status === 'online' || n.status === 'strained').length
-  const totalActiveWt = nodes.reduce((acc, n) => acc + (Number(n.activeWorktrees) || 0), 0)
-
-  if (nodes.length > 1) {
-    metaEl.textContent = dict.fleetWsMulti(onlineCount, nodes.length, totalActiveWt)
-    nodesEl.hidden = false
-    nodesEl.innerHTML = nodes
-      .map((n) => {
-        const cls = n.status === 'offline' ? 'is-offline' : n.status === 'strained' ? 'is-strained' : 'is-online'
-        const stTone = n.status === 'offline' ? 'is-err' : n.status === 'strained' ? 'is-warn' : 'is-ok'
-        const roleTxt = n.isLocal ? dict.fleetLocalTag : dict.fleetRemoteTag
-        const stTxt = dict.fleetStates[n.status] || n.status
-        const metricsHtml =
-          n.status === 'offline'
-            ? `<div class="fleet-last">${escapeHtml(n.lastReadingText || n.note || '--')}</div>`
-            : `<div class="fleet-node-metrics">CPU ${n.cpuPercent ?? '--'}% · RAM ${n.memoryUsagePercent ?? '--'}% · ${n.activeWorktrees || 0} WT</div>`
-        return `
-          <div class="fleet-node-card ${cls}" title="${escapeHtml(n.name)}">
-            <div class="fleet-node-head">
-              <span class="fleet-node-id">
-                <i class="guard-dot ${stTone}" aria-hidden="true"></i>
-                <span class="fleet-node-name">${escapeHtml(n.name)}</span>
-                <span class="fleet-role-tag">${escapeHtml(roleTxt)}</span>
-              </span>
-              <span class="fleet-state-txt ${stTone}">${escapeHtml(stTxt)}</span>
-            </div>
-            ${metricsHtml}
-          </div>
-        `
-      })
-      .join('')
-  } else {
-    nodesEl.hidden = true
-    nodesEl.innerHTML = ''
-    const localActive = nodes[0]?.activeWorktrees ?? workspaces.length
-    metaEl.textContent = dict.fleetWsSingle(localActive)
-  }
-
-  if (appProc && appProc.totalMb > 0) {
-    appEl.hidden = false
-    const rendWarn = appProc.rendererMb >= 2200
-    appEl.innerHTML = `
-      <span class="app-proc-pill is-total">${escapeHtml(dict.orcaAppLbl)} ${formatMbCompact(appProc.totalMb)}</span>
-      <span class="app-proc-pill">${escapeHtml(dict.mainLbl)} ${Math.round(appProc.mainMb)}M</span>
-      <span class="app-proc-pill ${rendWarn ? 'is-warn' : ''}">${escapeHtml(dict.rendererLbl)} ${Math.round(appProc.rendererMb)}M</span>
-      <span class="app-proc-pill">${escapeHtml(dict.helpersLbl)} ${Math.round(appProc.otherMb)}M</span>
-    `
-  } else {
-    appEl.hidden = true
-    appEl.innerHTML = ''
-  }
-
-  if (!workspaces.length) {
-    listEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.wsEmpty)}</p>`
-    return
-  }
-
-  const maxMem = Math.max(512, ...workspaces.map((w) => Number(w.memoryMb) || 0))
-  listEl.innerHTML = workspaces
-    .slice(0, 5)
-    .map((w) => {
-      const pct = Math.min(100, Math.max(2, Number((((w.memoryMb || 0) / maxMem) * 100).toFixed(1))))
-      const isHot = w.memoryMb >= 2048 || w.cpuPct >= 80
-      const agentTag = w.topAgent ? `<span class="bot-agent-tag">${escapeHtml(w.topAgent)}</span>` : ''
-      const cpuTag = w.cpuPct >= 1 ? `${Number(w.cpuPct).toFixed(0)}% CPU · ` : ''
-      return `
-        <div class="bot-row">
-          <div class="bot-row-top">
-            <span class="bot-ident">
-              <span class="bot-name">${escapeHtml(w.worktreeName)}</span>
-              ${agentTag}
-            </span>
-            <span class="bot-metric"><strong>${formatMbCompact(w.memoryMb)}</strong> · ${cpuTag}${escapeHtml(dict.wsSessLbl(w.sessionCount || 0))}</span>
-          </div>
-          <div class="bot-track">
-            <div class="ws-fill ${isHot ? 'is-warn' : ''}" style="width:${pct}%"></div>
-          </div>
-        </div>
-      `
-    })
-    .join('')
-}
-
-function renderOptimizer(snap) {
-  const dict = t()
-  const sec = $('optimizerSection')
-  if (!sec) return
-  const opt = snap.telemetry?.optimizer
-  if (!opt) {
-    sec.hidden = true
-    return
-  }
-  sec.hidden = false
-
-  const scorePill = $('optimizerScorePill')
-  if (scorePill) {
-    scorePill.textContent = dict.optScoreText(opt.score ?? '--')
-    scorePill.dataset.level = opt.level || 'moderate'
-  }
-
-  const summaryEl = $('optimizerSummary')
-  if (summaryEl) {
-    summaryEl.textContent = opt.summary || ''
-  }
-
-  const actions = Array.isArray(opt.autoActions) ? opt.autoActions : []
-  const busy = Boolean(optimizingAction)
-  const allBtn = $('optimizeAllBtn')
-  if (allBtn) {
-    if (busy) {
-      allBtn.disabled = true
-      allBtn.textContent = dict.optAllBusy
-    } else if (!actions.length) {
-      allBtn.disabled = true
-      allBtn.textContent = dict.optAllCleanBtn
-    } else {
-      allBtn.disabled = false
-      allBtn.textContent = dict.optAllBtn
-    }
-  }
-
-  const m = opt.metrics || {}
-  const metricsEl = $('optimizerMetricsStrip')
-  if (metricsEl) {
-    const chips = [
-      dict.optMetricsTabs(m.totalTabs ?? 0, m.agentTabs ?? 0, m.busiestTabWorkspace, m.busiestTabCount ?? 0),
-      dict.optMetricsProc(m.mainMb ?? 0, m.rendererMb ?? 0),
-      dict.optMetricsDb(m.sessionDbMb ?? 0, m.sessionWalMb ?? 0, m.aiVaultDbMb ?? 0),
-    ]
-    const trend = snap.telemetry?.trend
-    if (trend) {
-      chips.push(
-        trend.ready
-          ? dict.trendChip(trend.windowHours, trend.sessionDeltaMb)
-          : dict.trendCollecting(Math.floor(trend.hoursCollected || 0)),
-      )
-    }
-    metricsEl.innerHTML = chips.map((c) => `<span class="ev-chip">${escapeHtml(c)}</span>`).join('')
-  }
-
-  const actList = $('optimizerActionsList')
-  if (actList) {
-    if (!actions.length) {
-      actList.innerHTML = `<div class="opt-lean-bar"><span class="all-clear-dot" aria-hidden="true"></span><span>${escapeHtml(dict.optOnlineLean)}</span></div>`
-    } else {
-      actList.innerHTML = actions
-        .map((a) => {
-          const isThisBusy = optimizingAction === a.action || optimizingAction === 'optimize_all:safe'
-          const revTag = a.reversible ? `<span class="opt-rev-tag">${escapeHtml(dict.optReversible)}</span>` : ''
-          const btnTxt = isThisBusy ? dict.optStepBusy : dict.optStepRun
-          return `
-            <div class="opt-action-row">
-              <div class="opt-action-info">
-                <div class="opt-action-title-row">
-                  <span class="opt-action-title">${escapeHtml(a.title)}</span>
-                  ${revTag}
-                </div>
-                <p class="opt-action-detail">${escapeHtml(a.detail)}</p>
-              </div>
-              <button type="button" class="btn btn-secondary opt-step-btn" data-opt-action="${escapeHtml(a.action)}" ${busy ? 'disabled' : ''}>${escapeHtml(btnTxt)}</button>
-            </div>
-          `
-        })
-        .join('')
-    }
-  }
-
-  const checks = Array.isArray(opt.settingChecks) ? opt.settingChecks : []
-  const warnCnt = checks.filter((c) => c.status === 'warn').length
-  const detailsEl = $('optimizerSettingsDetails')
-  const summaryTextEl = $('optimizerSettingsSummaryText')
-  const settingsListEl = $('optimizerSettingsList')
-  if (summaryTextEl) {
-    summaryTextEl.textContent =
-      warnCnt > 0 ? dict.optSettingsWarnSummary(warnCnt, checks.length) : dict.optSettingsOkSummary(checks.length)
-  }
-  if (detailsEl && !optimizerSettingsAutoOpened) {
-    detailsEl.open = warnCnt > 0
-    optimizerSettingsAutoOpened = true
-  }
-
-  const toolbarEl = $('optimizerSettingsToolbar')
-  if (toolbarEl) {
-    if (warnCnt === 0) {
-      toolbarEl.hidden = true
-      toolbarEl.innerHTML = ''
-    } else {
-      toolbarEl.hidden = false
-      toolbarEl.innerHTML = `
-        <div class="opt-tune-row">
-          <span class="opt-tune-done" style="color:var(--text-2);font-weight:400">${escapeHtml(dict.settingsManualHint)}</span>
-          <button type="button" class="btn btn-secondary btn-compact" data-copy-settings="1">${escapeHtml(dict.copySettingsBtn)}</button>
-        </div>`
-    }
-  }
-
-  if (settingsListEl) {
-    settingsListEl.innerHTML = checks
-      .map((c) => {
-        const isWarn = c.status === 'warn'
-        const dotCls = isWarn ? 'is-warn' : 'is-ok'
-        const glyph = isWarn ? '!' : '✓'
-        const recHtml = isWarn
-          ? `<div class="opt-setting-rec">${escapeHtml(dict.optSettingRec)}: ${escapeHtml(c.recommended)}</div>`
-          : ''
-        return `
-          <div class="opt-setting-row ${dotCls}">
-            <span class="opt-setting-glyph ${dotCls}" aria-hidden="true">${glyph}</span>
-            <div class="opt-setting-body">
-              <div class="opt-setting-top">
-                <span class="opt-setting-title">${escapeHtml(c.title)}</span>
-                <span class="opt-setting-cur">${escapeHtml(c.current)}</span>
-              </div>
-              ${recHtml}
-              <div class="opt-setting-path">${escapeHtml(c.path)}</div>
-            </div>
-          </div>
-        `
-      })
-      .join('')
-  }
-}
-
-function renderAll(snap) {
-  snapshot = snap
-  if (snap && typeof snap.consultedFindings === 'object' && snap.consultedFindings !== null) {
-    for (const [fid, rec] of localConsultedFindings.entries()) {
-      if (snap.consultedFindings[fid]) {
-        localConsultedFindings.set(fid, snap.consultedFindings[fid])
-      } else if (typeof snap.generatedAt === 'number' && rec.dispatchedAt <= snap.generatedAt) {
-        localConsultedFindings.delete(fid)
-      }
-    }
-  }
-  if (confirmReconsultFindingId && !snap?.findings?.some((f) => f.id === confirmReconsultFindingId)) {
-    confirmReconsultFindingId = ''
-  }
-  if (snap.language === 'zh' || snap.language === 'en') {
-    currentLang = snap.language
-  }
-  applyStaticLabels()
-  const verEl = $('versionPill')
-  if (verEl) {
-    const dict = t()
-    const ver = snap.pluginVersion || '1.4.3'
-    const isFast = snap.pollMode === 'fast'
-    const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
-    const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
-    verEl.textContent = `${interval}s`
-    verEl.classList.toggle('is-slow', !isFast)
-    verEl.title = `Doctor for Orca v${ver} · ${rateTxt}`
-  }
-  renderHeaderAndMatrix(snap)
-  renderFindings(snap)
-  renderOptimizer(snap)
-  renderThermalChart(snap)
-  renderMemoryAndGuards(snap)
-  renderFleetAndWorkspaces(snap)
-  renderBotChatsChart(snap)
-  renderAutomationRuler(snap)
-  renderConsultSection(snap)
-  renderDimensions(snap)
-}
-
-async function copyTextWithFeedback(text, copiedMsg, fallbackMsg) {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      showBanner('ok', copiedMsg, text)
-      return
-    }
-  } catch {
-    // clipboard restricted
-  }
-  showBanner('ok', fallbackMsg, text)
-}
-
-async function openCleanNestRepo() {
-  const dict = t()
-  try {
-    if (api?.shell?.openExternal) {
-      await api.shell.openExternal(CLEANNEST_REPO_URL)
-      return
-    }
-  } catch {
-    // fall back to clipboard copy if Orca window is hidden
-  }
-  await copyTextWithFeedback(CLEANNEST_REPO_URL, dict.cnRepoCopied, dict.cnRepoCopied)
-}
-
-async function doToggleLanguage() {
-  if (switchingLang || !api?.plugin) return
-  const next = currentLang === 'zh' ? 'en' : 'zh'
-  currentLang = next
-  applyStaticLabels()
-  if (snapshot) renderAll({ ...snapshot, language: next })
-  switchingLang = true
-  $('langBtn').disabled = true
-  try {
-    const updated = await api.plugin.request('doctor.setLanguage', { language: next })
-    renderAll(updated)
-  } catch (err) {
-    showBanner('err', String(err?.message || err))
-  } finally {
-    switchingLang = false
-    $('langBtn').disabled = false
-  }
-}
-
-async function doRescan() {
-  if (scanning || !api?.plugin) return
-  const dict = t()
-  scanning = true
-  const btn = $('rescanBtn')
-  btn.disabled = true
-  btn.textContent = dict.rescanBusy
-  try {
-    const next = await api.plugin.request('doctor.rescan')
-    renderAll(next)
-    showBanner('ok', t().rescanOk(next.summary.passedDimensions, next.summary.totalDimensions))
-  } catch (err) {
-    showBanner('err', t().rescanErr(err?.message || err))
-  } finally {
-    scanning = false
-    btn.disabled = false
-    btn.textContent = t().rescanBtn
-  }
-}
-
-async function doFix(action) {
-  if (!action || fixingActions.has(action) || !api?.plugin) return
-  fixingActions.add(action)
-  failedFixMessages.delete(action)
-  if (snapshot) renderFindings(snapshot)
-
-  try {
-    const res = await api.plugin.request('doctor.fix', { action })
-    if (res?.snapshot) renderAll(res.snapshot)
-    const dict = t()
-    if (res?.ok) {
-      showBanner('ok', res.message || dict.fixOkDefault)
-    } else {
-      failedFixMessages.set(action, res?.message || dict.fixErrDefault)
-      if (snapshot) renderFindings(snapshot)
-      showBanner('err', res?.message || dict.fixErrDefault)
-    }
-  } catch (err) {
-    const msg = err?.message || String(err)
-    failedFixMessages.set(action, msg)
-    if (snapshot) renderFindings(snapshot)
-    showBanner('err', t().fixCallErr(msg))
-  } finally {
-    fixingActions.delete(action)
-    if (snapshot) renderFindings(snapshot)
-  }
-}
-
-async function doOptimize(action = 'optimize_all:safe') {
-  if (!action || optimizingAction || !api?.plugin) return
-  optimizingAction = action
-  if (snapshot) {
-    renderOptimizer(snapshot)
-    renderFindings(snapshot)
-  }
-  try {
-    const res = await api.plugin.request('doctor.optimize', { action })
-    if (res?.snapshot) renderAll(res.snapshot)
-    const dict = t()
-    showBanner(res?.ok ? 'ok' : 'err', res?.message || (res?.ok ? dict.optOkDefault : dict.optErrDefault))
-  } catch (err) {
-    showBanner('err', t().optCallErr(err?.message || String(err)))
-  } finally {
-    optimizingAction = ''
-    if (snapshot) {
-      renderOptimizer(snapshot)
-      renderFindings(snapshot)
-    }
-  }
 }
 
 async function doConsult(symptom, findingId, options = {}) {
@@ -1833,21 +2066,15 @@ async function doConsult(symptom, findingId, options = {}) {
           subject: clean.slice(0, 60),
         }
         localConsultedFindings.set(fid, nextRec)
-        if (res.snapshot) {
-          renderAll(res.snapshot)
-        } else if (snapshot) {
-          snapshot = {
-            ...snapshot,
-            consultedFindings: { ...(snapshot.consultedFindings || {}), [fid]: nextRec },
-          }
+        if (res.snapshot) renderAll(res.snapshot)
+        else if (snapshot) {
+          snapshot = { ...snapshot, consultedFindings: { ...(snapshot.consultedFindings || {}), [fid]: nextRec } }
           renderFindings(snapshot)
         }
         showBanner('ok', res.message)
       } else {
         const msg = res?.message || t().consultErrDefault
-        if (!res?.alreadyDispatched) {
-          failedConsultMessages.set(fid, msg)
-        }
+        if (!res?.alreadyDispatched) failedConsultMessages.set(fid, msg)
         showBanner('err', msg)
       }
     } catch (err) {
@@ -1864,12 +2091,14 @@ async function doConsult(symptom, findingId, options = {}) {
   if (consultingForm) return
   consultingForm = true
   const btn = $('consultBtn')
-  btn.disabled = true
-  btn.textContent = dict.consultBusy
+  if (btn) {
+    btn.disabled = true
+    btn.textContent = dict.consultBusy
+  }
   try {
     const res = await api.plugin.request('doctor.consult', { symptom: clean, force })
     if (res?.ok) {
-      $('symptomInput').value = ''
+      if ($('symptomInput')) $('symptomInput').value = ''
       showBanner('ok', res.message)
     } else {
       showBanner('err', res?.message || t().consultErrDefault)
@@ -1878,8 +2107,10 @@ async function doConsult(symptom, findingId, options = {}) {
     showBanner('err', t().consultCallErr(err?.message || err))
   } finally {
     consultingForm = false
-    btn.disabled = false
-    btn.textContent = t().consultBtn
+    if (btn) {
+      btn.disabled = false
+      btn.textContent = t().consultBtn
+    }
   }
 }
 
@@ -1904,9 +2135,7 @@ async function doProposeBot() {
   if (snapshot) renderConsultSection(snapshot)
   try {
     const res = await api.plugin.request('doctor.proposeBot')
-    if (snapshot && res?.requestedAt) {
-      snapshot.proposeBotRequestedAt = res.requestedAt
-    }
+    if (snapshot && res?.requestedAt) snapshot.proposeBotRequestedAt = res.requestedAt
     showBanner(res?.ok ? 'ok' : 'err', res?.message || t().proposeDoneDefault)
   } catch (err) {
     showBanner('err', t().proposeCallErr(err?.message || err))
@@ -1945,80 +2174,137 @@ async function doTestAlert() {
   }
 }
 
-$('langBtn').addEventListener('click', () => void doToggleLanguage())
-$('rescanBtn').addEventListener('click', () => void doRescan())
-if ($('optimizeAllBtn')) {
-  $('optimizeAllBtn').addEventListener('click', () => void doOptimize('optimize_all:safe'))
-}
-if ($('optimizerActionsList')) {
-  $('optimizerActionsList').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-opt-action]')
-    if (btn && btn.dataset.optAction) {
-      void doOptimize(btn.dataset.optAction)
+$('skinBtn')?.addEventListener('click', () => void doToggleSkin())
+$('langBtn')?.addEventListener('click', () => void doToggleLanguage())
+$('rescanBtn')?.addEventListener('click', () => void doRescan())
+
+$('heroSmoothSub')?.addEventListener('click', () => {
+  const det = $('optimizerSettingsDetails')
+  if (det instanceof HTMLDetailsElement) {
+    det.open = true
+    det.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  }
+})
+
+$('hudStatusMeta')?.addEventListener('click', (e) => {
+  const restoreBtn = e.target.closest('[data-restore-dismissed]')
+  if (restoreBtn) void doRestoreDismissed()
+})
+
+$('deckTabBar')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-deck-tab]')
+  if (btn && btn.dataset.deckTab) switchDeckTab(btn.dataset.deckTab)
+})
+
+$('optimizerSettingsToolbar')?.addEventListener('click', (e) => {
+  const copyBtn = e.target.closest('[data-copy-settings]')
+  if (copyBtn && snapshot) {
+    const checks = (snapshot.telemetry?.optimizer?.settingChecks || []).filter((c) => c.status === 'warn')
+    if (checks.length) {
+      const lines = checks.map((c, idx) => `${idx + 1}. ${c.title} — ${c.recommended} (${c.path})`)
+      void copyTextWithFeedback(lines.join('\n'), t().settingsChecklistCopied, t().copyFallback)
     }
-  })
-}
-if ($('optimizerSettingsDetails')) {
-  $('optimizerSettingsDetails').addEventListener('toggle', () => {
-    optimizerSettingsAutoOpened = true
-  })
-}
-if ($('optimizerSettingsToolbar')) {
-  $('optimizerSettingsToolbar').addEventListener('click', (e) => {
-    const copyBtn = e.target.closest('[data-copy-settings]')
-    if (copyBtn && snapshot) {
-      const checks = (snapshot.telemetry?.optimizer?.settingChecks || []).filter((c) => c.status === 'warn')
-      if (checks.length) {
-        const lines = checks.map((c, idx) => `${idx + 1}. ${c.title} — ${c.recommended} (${c.path})`)
-        const dict = t()
-        void copyTextWithFeedback(lines.join('\n'), dict.settingsChecklistCopied, dict.copyFallback)
-      }
-    }
-  })
-}
-$('proposeBotBtn').addEventListener('click', () => void doProposeBot())
-if ($('testAlertBtn')) $('testAlertBtn').addEventListener('click', () => void doTestAlert())
-$('copyCliBtn').addEventListener('click', () => void copyEmergencyCmd())
-$('cnBadgeBtn').addEventListener('click', () => void openCleanNestRepo())
-$('cnPromoBox').addEventListener('click', (e) => {
+  }
+})
+
+$('proposeBotBtn')?.addEventListener('click', () => void doProposeBot())
+$('testAlertBtn')?.addEventListener('click', () => void doTestAlert())
+$('copyCliBtn')?.addEventListener('click', () => void copyEmergencyCmd())
+$('cnBadgeBtn')?.addEventListener('click', () => void openCleanNestRepo())
+$('cnPromoBox')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-cn-action]')
   if (!btn) return
   const act = btn.dataset.cnAction
   const dict = t()
-  if (act === 'brew') {
-    void copyTextWithFeedback(CLEANNEST_BREW_CMD, dict.cnBrewCopied, dict.cnBrewCopied)
-  } else if (act === 'repo') {
-    void openCleanNestRepo()
-  }
+  if (act === 'brew') void copyTextWithFeedback(CLEANNEST_BREW_CMD, dict.cnBrewCopied, dict.cnBrewCopied)
+  else if (act === 'repo') void openCleanNestRepo()
 })
 
-$('consultForm').addEventListener('submit', (e) => {
+$('consultForm')?.addEventListener('submit', (e) => {
   e.preventDefault()
-  void doConsult($('symptomInput').value)
+  void doConsult($('symptomInput')?.value || '')
 })
 
-$('toggleAllBotsBtn').addEventListener('click', () => {
+$('toggleAllBotsBtn')?.addEventListener('click', () => {
   showAllBots = !showAllBots
   if (snapshot) renderBotChatsChart(snapshot)
 })
 
-$('matrixStrip').addEventListener('click', (e) => {
+$('matrixStrip')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-jump-dim]')
-  if (!btn) return
+  if (!btn || !snapshot) return
   const dimId = btn.dataset.jumpDim
   if (!dimId) return
-  openDimensions.add(dimId)
-  const target = document.getElementById(`dim-${dimId}`)
-  if (target instanceof HTMLDetailsElement) {
-    target.open = true
-    target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  activeInspectorDim = activeInspectorDim === dimId ? '' : dimId
+  renderHeaderAndMatrix(snapshot)
+})
+
+$('dimInspector')?.addEventListener('click', (e) => {
+  const closeBtn = e.target.closest('[data-close-inspector]')
+  if (closeBtn) {
+    activeInspectorDim = ''
+    if (snapshot) renderHeaderAndMatrix(snapshot)
+    return
+  }
+  const fixBtn = e.target.closest('[data-fix]')
+  if (fixBtn) {
+    void doFix(fixBtn.dataset.fix)
+    return
+  }
+  const locateBtn = e.target.closest('[data-locate-dim]')
+  if (locateBtn) {
+    const dimId = locateBtn.dataset.locateDim
+    const card = [...($('findingsBody')?.querySelectorAll('[data-dim]') || [])].find((el) => el.dataset.dim === dimId)
+    activeInspectorDim = ''
+    if (snapshot) renderHeaderAndMatrix(snapshot)
+    if (card) {
+      const laterDetails = card.closest('.tier-later')
+      if (laterDetails instanceof HTMLDetailsElement && !laterDetails.open) {
+        laterTierUserPref = true
+        lastRenderedLaterOpen = true
+        laterDetails.open = true
+      }
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      return
+    }
+    const dimsDrawer = $('dimsDetails')
+    if (dimsDrawer instanceof HTMLDetailsElement) dimsDrawer.open = true
+    if (dimId) {
+      openDimensions.add(dimId)
+      const target = document.getElementById(`dim-${dimId}`)
+      if (target instanceof HTMLDetailsElement) {
+        target.open = true
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }
+    }
   }
 })
 
-$('findingsBody').addEventListener('click', (e) => {
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && activeInspectorDim) {
+    activeInspectorDim = ''
+    if (snapshot) renderHeaderAndMatrix(snapshot)
+  }
+})
+
+$('findingsBody')?.addEventListener('click', (e) => {
   const fixAllBtn = e.target.closest('[data-fix-all]')
   if (fixAllBtn) {
     void doFixAll()
+    return
+  }
+  const dismissBtn = e.target.closest('[data-dismiss-ids]')
+  if (dismissBtn) {
+    e.preventDefault()
+    e.stopPropagation()
+    const raw = dismissBtn.dataset.dismissIds || ''
+    const ids = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    if (ids.length) void doDismissFindings(ids)
+    return
+  }
+  const restoreBtn = e.target.closest('[data-restore-dismissed]')
+  if (restoreBtn) {
+    void doRestoreDismissed()
     return
   }
   const copyStepsBtn = e.target.closest('[data-copy-steps]')
@@ -2027,8 +2313,7 @@ $('findingsBody').addEventListener('click', (e) => {
     if (g) {
       const steps = mergeGroupSteps(g.items)
       const header = g.items.length > 1 ? g.lead.groupTitle || g.lead.title : g.lead.title
-      const text = [header, ...steps.map((s, i) => `${i + 1}. ${s}`)].join('\n')
-      void copyQuiet(text, t().stepsCopied)
+      void copyQuiet([header, ...steps.map((s, i) => `${i + 1}. ${s}`)].join('\n'), t().stepsCopied)
     }
     return
   }
@@ -2036,9 +2321,7 @@ $('findingsBody').addEventListener('click', (e) => {
   if (copyIssueBtn && snapshot) {
     const g = groupFindings(snapshot.findings).find((x) => x.key === copyIssueBtn.dataset.copyIssue)
     const draft = g ? g.items.map((f) => f.issueDraft).find((d) => d && d.title && d.body) : null
-    if (draft) {
-      void copyQuiet(`${draft.title}\n\n${draft.body}`, t().issueCopied)
-    }
+    if (draft) void copyQuiet(`${draft.title}\n\n${draft.body}`, t().issueCopied)
     return
   }
   const fixBtn = e.target.closest('[data-fix]')
@@ -2067,10 +2350,7 @@ $('findingsBody').addEventListener('click', (e) => {
   if (confirmReconsultBtn && snapshot) {
     const f = snapshot.findings.find((x) => x.id === confirmReconsultBtn.dataset.reconsultConfirm)
     if (f) {
-      const prefix =
-        currentLang === 'en'
-          ? 'Diagnose and propose safest fix:'
-          : '请定位并给出安全处理方案：'
+      const prefix = currentLang === 'en' ? 'Diagnose and propose safest fix:' : '请定位并给出安全处理方案：'
       void doConsult(`${prefix} ${f.title} (${f.evidence})`, f.id, { force: true })
     }
     return
@@ -2079,22 +2359,22 @@ $('findingsBody').addEventListener('click', (e) => {
   if (consultBtn && snapshot) {
     const f = snapshot.findings.find((x) => x.id === consultBtn.dataset.consultFinding)
     if (f) {
-      const prefix =
-        currentLang === 'en'
-          ? 'Diagnose and propose safest fix:'
-          : '请定位并给出安全处理方案：'
+      const prefix = currentLang === 'en' ? 'Diagnose and propose safest fix:' : '请定位并给出安全处理方案：'
       void doConsult(`${prefix} ${f.title} (${f.evidence})`, f.id)
     }
   }
 })
 
-$('findingsBody').addEventListener(
+$('findingsBody')?.addEventListener(
   'toggle',
   (e) => {
     const el = e.target
     if (!(el instanceof HTMLDetailsElement)) return
     if (el.classList.contains('tier-later')) {
-      laterTierOpen = el.open
+      if (el.open !== lastRenderedLaterOpen) {
+        laterTierUserPref = el.open
+        lastRenderedLaterOpen = el.open
+      }
     } else if (el.dataset.moreKey) {
       if (el.open) openMoreKeys.add(el.dataset.moreKey)
       else openMoreKeys.delete(el.dataset.moreKey)
@@ -2103,7 +2383,7 @@ $('findingsBody').addEventListener(
   true,
 )
 
-$('dimsList').addEventListener(
+$('dimsList')?.addEventListener(
   'toggle',
   (e) => {
     const item = e.target
@@ -2139,6 +2419,8 @@ if (api?.plugin) {
       sendHeartbeat(document.visibilityState !== 'hidden')
     })
     .catch((err) => {
-      $('findingsBody').innerHTML = `<p class="empty-note">${escapeHtml(t().snapshotErr(err?.message || err))}</p>`
+      if ($('findingsBody')) {
+        $('findingsBody').innerHTML = `<p class="empty-note">${escapeHtml(t().snapshotErr(err?.message || err))}</p>`
+      }
     })
 }

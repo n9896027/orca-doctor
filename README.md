@@ -18,10 +18,10 @@ Install and enable the Orca plugin n9896027/orca-doctor
 orca plugin install n9896027/orca-doctor
 ```
 
-最新正式版 / Latest release: [v1.4.3](https://github.com/n9896027/orca-doctor/releases/tag/v1.4.3)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
+最新正式版 / Latest release: [v1.4.4](https://github.com/n9896027/orca-doctor/releases/tag/v1.4.4)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.3-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.4-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#bilingual-switch--中英双语切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -42,16 +42,22 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.4.3 (2026-12-12)
-
-#### Fixed
-- **No More "Remove and Re-add" That Breaks Mobile**: Removing a group member makes Orca freeze that member's turn records into the group's messages (`turns[].frozenItems`), and Orca (verified through v1.4.305) does not strip them when a room opens. Doctor used to advise "remove and re-add" for every bloated member, which could push the room's Mobile first screen over the limit and then raise a new snapshot error. Doctor now estimates, per room, how large the Mobile first screen gets after removal (journal size of the member's turns on that screen × 2), sums every flagged member in the same room, and only advises removal when the result stays under 1000 KB. Otherwise, or when the room already overflows, it says not to remove and to create a new group with the same bots (`groupKey: group-chat-bloat-freeze-risk`, `freezeCheck` on the finding).
-- **Frozen Snapshot Severity Matches What Mobile Loads**: Only the first screen (newest 40 messages of a room) is an error. A heavy older "load earlier" page is a warning ("opens on Mobile, scrolling back may fail"). Total snapshot weight alone is a detail line. Titles now always agree with the meter, so a group under the limit is no longer shown as over the limit.
+### What's New in v1.4.4 (2026-12-12)
 
 #### Added
-- **Self-Heal Estimate**: For an overflowing first screen, Doctor computes how many ordinary new messages push the snapshots off screen. Up to 30 messages, the first step is "keep chatting, Mobile recovers by itself"; otherwise it recommends a new group. Every snapshot card also says not to remove more members from that group.
-- **Orca Version Gate**: The installed Orca version is recorded in the evidence. On an Orca newer than the last verified release (1.4.305), a first-screen overflow drops to a warning with a note to recheck on Mobile.
-- `skills/orca-doctor/references/orca-internals.md` documents the removal → `frozenItems` mechanism for consults.
+- **Precision HUD Dual-Skin Interface (`A1 Obsidian Halo` ⇄ `A3 Forged Carbon Gold`)**: Re-engineered the `366px` sidebar UI into a borderless Precision HUD featuring a persistent `doctor.setSkin` theme switcher (`◆ 黑曜` / `◆ 碳金`). `A1` aligns with CleanNest's obsidian halo & 3D pearl slider track; `A3` features 2×2 twill carbon-fiber weave, brushed gunmetal bevels, platinum-champagne gradient numerals, 24/36-tick 18K gold machined scales, and a brushed gunmetal & 18K champagne-rimmed self-heal button. Deduplicated process memory readouts, unified stuck-automation + safe-cleanup actions into one primary CTA, collapsed healthy daemons to a single footer line, and merged Workspaces / Bot Gauges / Cron Schedule into a 3-in-1 segmented deck.
+- **7-Dimension Labeled Micro-Keys & Inline Dimension Inspector**: Replaced ambiguous top-bar LED dashes with a 7-column labeled micro-key strip (`守护 / 聊天 / 调度 / 插件 / 守则 / 权限 / 散热` | `Core / Chat / Cron / Plug / SOUL / MCP / Mac`) that expands, switches, or dismisses an inline diagnostic inspector (`#dimInspector`) in place with direct one-click fix or card-locate actions.
+- **4-Period Cron Schedule View & RFC 5545 iCal `RRULE` Support**: Extended `_parse_cron_schedule` to parse Orca's native `FREQ=DAILY/WEEKLY/HOURLY/MINUTELY` iCal rules alongside 5-field cron expressions, and organized the Cron tab into a lightweight 4-period busyness bar plus ascending Morning (`06–12`), Afternoon (`12–18`), Evening (`18–24`), Night (`00–06`), and 24h loop lists.
+- **Human vs. AI Worktime & Parallel Ratio Telemetry**: Added read-only `_collect_orca_usage_stats` parsing numeric aggregates (`firstEventAt`, `totalAgentTimeMs`, `totalAgentsSpawned`, `totalPRsCreated`) from local `orca-stats.json` (never emitting `countedPRs` URLs) and surfaced the human-vs-agent ratio (`5.2d → 30.6d · 5.9×`) directly inside the hero dual-core pod.
+
+#### Fixed
+- **Calibrate Mobile Group Snapshot Limit to Real 4 MiB (4096 KB) Payload Cap**: Verified against Orca `v1.4.305` IPC limits (`4,194,304` bytes / 4.0 MiB in `reply_too_large`). Raised `GROUP_FROZEN_MOBILE_LAST40_ERR_KB` from `1500 KB` to `4096 KB` (with a `3072 KB` pre-warning tier and `4096 KB` scroll-back threshold), eliminating false-positive critical errors on healthy 2–3 MB groups.
+- **Always Show Version Pill in Sidebar Header**: `#versionPill` was previously overwritten with polling seconds (`15s`) in `panel/doctor.js` and hidden below `378px` in `panel/doctor.css`, making it invisible in Orca's default `366px` sidebar. It now stays visible in a clean neutral badge beside the title (`Doctor v1.4.4`) while keeping poll interval info in its tooltip.
+- **Stale Panel Reopen Guidance on Scan Timeout / Channel Close**: When the plugin is upgraded or restarted while an older panel instance remains open, clicking Scan now detects disconnected/timed-out IPC channels (28s guard) and explicitly instructs the user to click Orca's top-right `Doctor` toolbar button to close and reopen the panel.
+- **Decluttered Sidebar UI & Triage Cards**: Removed the redundant verdict box at the top of the panel, aggregated stuck/broken automation runs into compact summary chips, shortened card hints/steps to eliminate duplicate text walls, and collapsed passed client-smoothness items into a single summary line with warning-first display.
+- **Dismiss & Auto-Reopen for Non-Auto-Fixable Findings**: Added `doctor.dismissFinding` and `doctor.restoreDismissed` worker handlers with persistent storage (`doctor.dismissedFindings`). Users can mute non-auto-fixable cards, `trend-*` alerts, or `rerun_automation` alerts individually or via **Dismiss all**, while Doctor automatically resurfaces metric-backed findings if size regrows by >= 1.5x or when restored from the footer bar.
+- **Ignore Cancelled Automation Runs & Align Warning Counts**: `_check_automation_health` now skips `cancelled`/`canceled` and Orca `"Cancelled before Orca saw it finish."` runs so cancelling a stuck run no longer immediately spawns a rerun warning (`auto-fail-<id>-<runNumber>`), excludes `rerun_automation` from blind batch "Fix all", shows exact per-dimension counts (`!2`) on the 7-pill strip, and auto-expands "Can wait" when no urgent/batch items remain.
+- **Separate First-Screen Critical vs. Scroll-Back Frozen Snapshot Cards**: `_check_group_frozen_payload_bloat` now uses distinct `groupKey`s (`group-frozen-bloat` for first-screen errors vs. `group-frozen-page-bloat` for scroll-back warnings) with compact summaries and group-named self-heal steps, preventing low-urgency scroll-back warnings from mixing into critical first-screen action cards.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
@@ -148,6 +154,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 ### 最近更新
 
+- **`v1.4.4` 精密遥测 HUD 改版（双材质一键切换 + 原地 7 维快检 + 四时段定时视图 + 4 MiB 校准）**：重构右侧栏为精密遥测 HUD，支持顶栏一键切换并持久化 **A1 黑曜薄膜**（珠光描边 + 3D 珍珠游标尺）与 **A3 锻造碳金**（2×2 碳纤维斜纹 + 18K 黄金刻度与暗炮铜金边自愈按钮），新增只读人机工时与并行算力杠杆（如 `5.2天 → 30.6天 · 5.9×`）；顶栏升级为 **7 维明文微键 + 原地可开关快检卡**；定时面板补齐 RFC 5545 iCal `RRULE` 解析并按 **早/中/晚/夜** 轻量四时段展示忙闲峰区；对照 Orca `v1.4.305` 真实 4 MiB（4096 KB）上限校准群聊快照检测，跳过已取消自动化 run 防止假重跑告警，支持单条/全部忽略与 1.5 倍增长自动复出。
 - **`v1.4.3` 不再让「移出再加回」撑爆手机端**：Orca 移出群成员时会把它的工具记录冻结进群消息（`frozenItems`），打开群聊时不裁剪（核验至 Orca 1.4.305）。Doctor 现在先按房间预估移出后的手机首屏体积，低于 1000 KB 才建议「移出再加回」，否则改为建议新建群组；已有冻结快照只在首屏超限时报故障，旧消息翻页超限降为可稍后，并估算再聊多少条手机端会自动恢复。Orca 升级到更新版本后，首屏超限项自动降为提醒并提示复核。
 - **`v1.4.2` 严格只读合规版 & `frozenItems` 手机超限预检**：全面移除对 Orca 私有 SQLite（`orchestration.db` / `profile-state.db`）的离线直写与退出重拉辅助函数（`#10`）；保留只读的移群归档快照 `frozenItems` 手机超限检测（提供匿名上游 Issue 草稿与桌面端新建群组恢复指引）和 6 项客户端流畅度设置核查（附精确设置菜单路径与一键复制清单）。
 - **`v1.4.0` 先分拣、少决策**：异常队列顶部只给一句结论（如「需要你处理 1 件 · Doctor 能代劳 1 件 · 1 件可以稍后」），下面分三层：**Doctor 能代劳**（一个「全部处理」按钮）、**需要你动手**（默认展开，每个问题一行加一句怎么做）、**可以稍后**（默认收起）。所有群会话过大合成一张卡，步骤、证据和会诊都收在「怎么做 / 详情」里。

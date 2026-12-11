@@ -2,6 +2,7 @@ export type FindingSeverity = 'error' | 'warning'
 export type DimensionStatus = 'ok' | 'warning' | 'error'
 export type OverallStatus = 'healthy' | 'warning' | 'error'
 export type DoctorLang = 'zh' | 'en'
+export type DoctorSkin = 'obsidian' | 'carbon'
 
 export interface DoctorIssueDraft {
   title: string
@@ -269,6 +270,18 @@ export interface DoctorOptimizeResponse {
   snapshot: DoctorSnapshot | null
 }
 
+export interface DoctorUsageStats {
+  firstEventAt: number
+  sinceText: string
+  humanTimeMs: number
+  agentTimeMs: number
+  humanDays: number
+  agentDays: number
+  parallelRatio: number | null
+  totalAgentsSpawned: number
+  totalPRsCreated: number
+}
+
 export interface DoctorTelemetry {
   macHistory: DoctorMacSample[]
   memoryBuckets: DoctorMemoryBucket[]
@@ -280,12 +293,14 @@ export interface DoctorTelemetry {
   fleetNodes?: DoctorFleetNode[]
   optimizer?: DoctorOptimizerState | null
   trend?: DoctorTrendState | null
+  usageStats?: DoctorUsageStats | null
 }
 
 export interface DoctorSnapshot {
   schemaVersion: number
   pluginVersion?: string
   language?: DoctorLang
+  skin?: DoctorSkin
   pollMode?: 'fast' | 'slow'
   pollIntervalSeconds?: number
   generatedAt: number
@@ -308,7 +323,13 @@ export interface DoctorSnapshot {
   dimensions: DoctorDimension[]
   proposeBotRequestedAt?: number | null
   consultedFindings?: Record<string, DoctorConsultRecord>
+  dismissedCount?: number
   cliCommand?: string
+}
+
+export interface DoctorDismissedRecord {
+  dismissedAt: number
+  metricKb?: number | null
 }
 
 export interface DoctorConsultRecord {
@@ -364,12 +385,20 @@ declare module 'orca' {
     'doctor.rescan': { output: DoctorSnapshot }
     'doctor.heartbeat': { input?: { visible?: boolean } | null; output: { ok: boolean; pollMode: 'fast' | 'slow'; intervalSeconds: number } }
     'doctor.setLanguage': { input: { language: DoctorLang }; output: DoctorSnapshot }
+    'doctor.setSkin': { input: { skin: DoctorSkin }; output: { skin: DoctorSkin } }
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
     'doctor.optimize': { input?: { action?: string } | null; output: DoctorOptimizeResponse }
     'doctor.consult': { input: { symptom: string; findingId?: string; force?: boolean }; output: DoctorConsultResponse }
     'doctor.openConsultChat': { input: { targetBot: string; chatId: string }; output: DoctorOpenConsultChatResponse }
     'doctor.proposeBot': { output: DoctorProposeBotResponse }
     'doctor.testAlert': { output: DoctorTestAlertResponse }
+    'doctor.dismissFinding': {
+      input: { ids?: string[]; id?: string }
+      output: { ok: boolean; dismissedCount: number; snapshot: DoctorSnapshot | null }
+    }
+    'doctor.restoreDismissed': {
+      output: { ok: boolean; dismissedCount: number; snapshot: DoctorSnapshot | null }
+    }
   }
   interface PluginPanelEvents {
     'doctor.updated': { snapshot: DoctorSnapshot }

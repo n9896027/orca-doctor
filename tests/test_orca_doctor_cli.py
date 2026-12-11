@@ -97,6 +97,18 @@ class TestOrcaDoctorCli(unittest.TestCase):
             cli._parse_cron_schedule("0 10 * * *"),
             {"minutes": [0], "hourly": False, "hourSpec": "10"},
         )
+        self.assertEqual(
+            cli._parse_cron_schedule("FREQ=DAILY;BYHOUR=9;BYMINUTE=30"),
+            {"minutes": [30], "hourly": False, "hourSpec": "9"},
+        )
+        self.assertEqual(
+            cli._parse_cron_schedule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=17;BYMINUTE=30"),
+            {"minutes": [30], "hourly": False, "hourSpec": "17"},
+        )
+        self.assertEqual(
+            cli._parse_cron_schedule("FREQ=HOURLY;INTERVAL=2;BYMINUTE=20"),
+            {"minutes": [20], "hourly": True, "hourSpec": "*/2"},
+        )
         self.assertIsNone(cli._parse_cron_schedule("invalid cron"))
 
         now_ms = int(time.time() * 1000)
@@ -1269,20 +1281,34 @@ class TestOrcaDoctorCli(unittest.TestCase):
             )
             aid = "11111111-2222-4333-8444-555555555555"
 
-            def fake_orca(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
-                if args[:2] == ["automations", "list"]:
-                    return True, {"automations": [{"id": aid, "name": "Daily Summary", "enabled": True, "on": [], "lastRunAt": "2026-12-10T08:00:00Z"}]}, ""
-                if args[:2] == ["automations", "runs"]:
-                    return True, {"runs": [{"id": "run-1", "runNumber": 5, "status": "dispatch_failed", "error": "Cancelled"}]}, ""
-                return True, {}, ""
+            def run_case(run_obj: dict[str, Any]) -> list[dict[str, Any]]:
+                def fake_orca(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                    if args[:2] == ["automations", "list"]:
+                        return True, {"automations": [{"id": aid, "name": "Daily Summary", "enabled": True, "on": [], "lastRunAt": "2026-12-10T08:00:00Z"}]}, ""
+                    if args[:2] == ["automations", "runs"]:
+                        return True, {"runs": [run_obj]}, ""
+                    return True, {}, ""
 
-            with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
-                _dim, findings, _tele = cli._check_automation_health(paths, lang="en")
-            fail = [f for f in findings if f["id"].startswith("auto-fail-")]
+                with mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca):
+                    _dim, findings, _tele = cli._check_automation_health(paths, lang="en")
+                return [f for f in findings if f["id"].startswith("auto-fail-")]
+
+            fail = run_case({"id": "run-1", "runNumber": 5, "status": "dispatch_failed", "error": "Agent process exited with code 1"})
             self.assertEqual(len(fail), 1)
+            self.assertEqual(fail[0]["id"], f"auto-fail-{aid[:8]}-5")
             self.assertTrue(fail[0]["fixable"])
             self.assertEqual(fail[0]["fixAction"], f"rerun_automation:{aid}")
             self.assertIn("Run #5", fail[0]["summary"])
+
+            # Cancelled runs (including Orca's "Cancelled before Orca saw it finish." message) must not trigger failure alerts
+            self.assertEqual(
+                run_case({"id": "run-2", "runNumber": 6, "status": "dispatch_failed", "error": "Cancelled before Orca saw it finish."}),
+                [],
+            )
+            self.assertEqual(
+                run_case({"id": "run-3", "runNumber": 7, "status": "cancelled", "error": ""}),
+                [],
+            )
 
     def test_group_member_bloat_pi_vs_cloud_thresholds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1504,7 +1530,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
         )
 
     def test_group_frozen_payload_audit_and_anonymized_issue_draft(self) -> None:
-        heavy_blob = "X" * (600 * 1024)
+        heavy_blob = "X" * (1100 * 1024)
         secret_sentinel = "CONFIDENTIAL_CHAT_LINE_DO_NOT_LEAK"
         records = [
             (
@@ -1573,30 +1599,50 @@ class TestOrcaDoctorCli(unittest.TestCase):
             ]
 
         with tempfile.TemporaryDirectory() as td:
-            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(1600))
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(4300))
             with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
                 findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="en")
             self.assertEqual(len(findings), 1)
             f = findings[0]
             self.assertEqual(f["severity"], "warning")
+            self.assertEqual(f["groupKey"], "group-frozen-page-bloat")
             self.assertFalse(f["fixable"])
             self.assertNotIn("offlineAction", f)
-            self.assertIn("scrolling back", f["title"])
-            self.assertGreaterEqual(f["metric"]["currentKb"], 1500.0)
+            self.assertIn("exceeds 4 MB", f["title"])
+            self.assertGreaterEqual(f["metric"]["currentKb"], 4096.0)
             # Title number must match the meter (no "over limit" claim below the limit)
             self.assertGreaterEqual(f["metric"]["currentKb"], f["metric"]["limitKb"])
 
-        # Total snapshot weight alone (page below the Mobile limit) is a detail line, not a finding
+        # Total snapshot weight alone (older page 2.9 MB below the 4 MiB Mobile limit) is a detail line, not a finding
         with tempfile.TemporaryDirectory() as td:
-            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(1100))
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(2900))
+            findings, details = cli._check_group_frozen_payload_bloat(paths, lang="en")
+            self.assertEqual(findings, [])
+            self.assertTrue(details)
+
+        # First-screen frozen payload at 2.7 MB (below 3 MiB warn / 4 MiB limit) is not a false alarm
+        with tempfile.TemporaryDirectory() as td:
+            first_screen_ok = [
+                (
+                    f"m-fs-{i}",
+                    {
+                        "id": f"m-fs-{i}",
+                        "groupId": "grp99999-aaaa-0000-0000-000000000000",
+                        "text": "ok",
+                        "turns": [{"sessionId": "bot-group-member-old001", "frozenItems": [{"body": "W" * (900 * 1024)}]}],
+                    },
+                )
+                for i in range(3)
+            ]
+            paths = self._setup_frozen_group_fixture(Path(td), group_name="OkFirstScreen", msg_records=first_screen_ok)
             findings, details = cli._check_group_frozen_payload_bloat(paths, lang="en")
             self.assertEqual(findings, [])
             self.assertTrue(details)
 
     def test_group_frozen_first_screen_self_heal_and_version_gate(self) -> None:
-        # 3 heavy frozen messages at the old end of the first screen: a few new messages push them off screen
+        # 5 heavy frozen messages at the old end of the first screen: a few new messages push them off screen
         records: list[tuple[str, dict[str, Any]]] = []
-        for i in range(3):
+        for i in range(5):
             records.append(
                 (
                     f"m-heavy-{i}",
@@ -1608,7 +1654,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
                             {
                                 "sessionId": "bot-group-member-old001",
                                 "operationId": f"179699583684{i}-bd71ab2d7ebe7b43a8378270e1c6567c",
-                                "frozenItems": [{"body": "F" * (600 * 1024)}],
+                                "frozenItems": [{"body": "F" * (900 * 1024)}],
                             }
                         ],
                     },
@@ -1619,7 +1665,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
                 f"m-{i}",
                 {"id": f"m-{i}", "groupId": "grp99999-aaaa-0000-0000-000000000000", "text": "hi", "turns": []},
             )
-            for i in range(30)
+            for i in range(25)
         ]
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_frozen_group_fixture(Path(td), group_name="HealGroup", msg_records=records)
@@ -1628,11 +1674,62 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             f = findings[0]
             self.assertEqual(f["severity"], "error")
-            self.assertIn("首屏", f["title"])
+            self.assertEqual(f["groupKey"], "group-frozen-bloat")
+            self.assertIn("超手机端 4 MB 上限", f["title"])
             joined = "\n".join(f["steps"])
-            self.assertIn("继续在这个群正常聊约", joined)
+            self.assertIn("继续聊约", joined)
+            self.assertIn("HealGroup", joined)
             self.assertIn("别再移出", joined)
-            self.assertIn("再正常聊约", f["hint"])
+            self.assertIn("自动恢复", f["hint"])
+
+            # Adding an older-page-only bloated group in the same scan keeps its groupKey separate
+            o_conn = sqlite3.connect(str(paths.orca_support_dir / "orchestration.db"))
+            o_conn.execute(
+                "INSERT INTO bot_groups(id, record) VALUES (?, ?)",
+                (
+                    "grp88888-bbbb-0000-0000-000000000000",
+                    json.dumps(
+                        {
+                            "id": "grp88888-bbbb-0000-0000-000000000000",
+                            "name": "PageOnlyGroup",
+                            "members": [],
+                            "formerSessionIds": ["bot-group-member-old002"],
+                        }
+                    ),
+                ),
+            )
+            o_conn.execute(
+                "INSERT INTO bot_group_messages(id, group_id, record) VALUES (?, ?, ?)",
+                (
+                    "p-old-0",
+                    "grp88888-bbbb-0000-0000-000000000000",
+                    json.dumps(
+                        {
+                            "id": "p-old-0",
+                            "groupId": "grp88888-bbbb-0000-0000-000000000000",
+                            "text": "old",
+                            "turns": [{"sessionId": "bot-group-member-old002", "frozenItems": [{"body": "W" * (4300 * 1024)}]}],
+                        }
+                    ),
+                ),
+            )
+            for idx in range(41):
+                o_conn.execute(
+                    "INSERT INTO bot_group_messages(id, group_id, record) VALUES (?, ?, ?)",
+                    (
+                        f"p-new-{idx}",
+                        "grp88888-bbbb-0000-0000-000000000000",
+                        json.dumps({"id": f"p-new-{idx}", "groupId": "grp88888-bbbb-0000-0000-000000000000", "text": "ok", "turns": []}),
+                    ),
+                )
+            o_conn.commit()
+            o_conn.close()
+            with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
+                mixed_findings, _ = cli._check_group_frozen_payload_bloat(paths, lang="zh")
+            by_group_id = {x["id"]: x for x in mixed_findings}
+            self.assertEqual(by_group_id["group-frozen-bloat-grp99999"]["groupKey"], "group-frozen-bloat")
+            self.assertEqual(by_group_id["group-frozen-bloat-grp88888"]["groupKey"], "group-frozen-page-bloat")
+            self.assertEqual(by_group_id["group-frozen-bloat-grp88888"]["severity"], "warning")
 
             # Newer Orca than Doctor verified: soften to warning and say so
             with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.400"):
@@ -1738,7 +1835,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertGreaterEqual(f["freezeCheck"]["projectedKb"], cli.GROUP_FREEZE_SAFE_LAST40_KB)
             joined = "\n".join(f["steps"])
             self.assertIn("别移出", joined)
-            self.assertIn("新建一个群组", joined)
+            self.assertIn("新建群组", joined)
             self.assertNotIn("移出再加回", joined)
             self.assertNotIn("移出群聊再重新加回", f["evidence"])
 
@@ -1752,18 +1849,19 @@ class TestOrcaDoctorCli(unittest.TestCase):
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "safe")
             self.assertEqual(f["groupKey"], "group-chat-bloat")
-            self.assertIn("移出再加回", f["steps"][0])
+            self.assertIn("移出「HeavyBot」再加回", f["steps"][0])
             self.assertIn("安全", f["steps"][0])
 
     def test_group_member_bloat_blocks_removal_when_room_already_overflows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_member_freeze_fixture(
-                Path(td), member_turns_at=list(range(0, 20)), total_msgs=80, per_turn_kb=90, prior_frozen_kb=1800
+                Path(td), member_turns_at=list(range(0, 20)), total_msgs=80, per_turn_kb=90, prior_frozen_kb=4400
             )
             _dim, findings, _ = cli._check_home_chat_bloat(paths, lang="en")
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "unsafe")
-            self.assertIn("already fill", f["steps"][0])
+            self.assertIn("do not remove", f["steps"][0])
+            self.assertIn("4.3 MB", f["steps"][0])
             frozen = [x for x in findings if x["id"].startswith("group-frozen-bloat-")]
             self.assertEqual(len(frozen), 1)
 
@@ -1786,6 +1884,52 @@ class TestOrcaDoctorCli(unittest.TestCase):
             "_prune_group_frozen_offline",
         ):
             self.assertNotIn(forbidden, src)
+
+    def test_collect_orca_usage_stats_readonly_and_excludes_pr_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            self.assertIsNone(cli._collect_orca_usage_stats(paths, now_ms=1_800_000_000_000))
+
+            stats_file = root / "orca-stats.json"
+            stats_file.write_text("{corrupt json", encoding="utf-8")
+            self.assertIsNone(cli._collect_orca_usage_stats(paths, now_ms=1_800_000_000_000))
+
+            first_ms = 1_796_577_261_602
+            now_ms = first_ms + int(5.15 * 86_400_000)
+            stats_file.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "aggregates": {
+                            "totalAgentsSpawned": 2628,
+                            "totalPRsCreated": 23,
+                            "totalAgentTimeMs": 2_644_029_729,
+                            "countedPRs": ["https://github.com/private-org/secret-repo/pull/99"],
+                            "firstEventAt": first_ms,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = cli._collect_orca_usage_stats(paths, now_ms=now_ms)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res["humanDays"], 5.15)
+            self.assertEqual(res["agentDays"], 30.6)
+            self.assertEqual(res["parallelRatio"], 5.94)
+            self.assertEqual(res["totalAgentsSpawned"], 2628)
+            self.assertEqual(res["totalPRsCreated"], 23)
+            dumped = json.dumps(res)
+            self.assertNotIn("secret-repo", dumped)
+            self.assertNotIn("countedPRs", dumped)
 
 
 if __name__ == "__main__":
