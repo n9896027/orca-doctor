@@ -18,6 +18,7 @@ import type {
   DoctorOptimizeResponse,
   DoctorOptimizeStep,
   DoctorProposeBotResponse,
+  DoctorSkin,
   DoctorSnapshot,
   DoctorTestAlertResponse,
   DoctorTrendState,
@@ -44,6 +45,7 @@ const STORAGE_CONSULT_RECORDS = 'doctor.consultRecords'
 const STORAGE_LANGUAGE = 'doctor.language'
 const STORAGE_TREND_SAMPLES = 'doctor.trendSamples'
 const STORAGE_DISMISSED_FINDINGS = 'doctor.dismissedFindings'
+const STORAGE_SKIN = 'doctor.skin'
 const DISMISS_REOPEN_GROWTH_RATIO = 1.5
 const TREND_SAMPLE_MIN_GAP_MS = 30 * 60 * 1000
 const TREND_KEEP_MS = 14 * 24 * 60 * 60 * 1000
@@ -345,6 +347,10 @@ function normalizeLocale(raw: unknown): DoctorLang | null {
   const clean = raw.trim().toLowerCase()
   if (!clean || clean === 'auto') return null
   return clean.startsWith('zh') ? 'zh' : 'en'
+}
+
+function normalizeSkin(raw: unknown): DoctorSkin {
+  return raw === 'carbon' ? 'carbon' : 'obsidian'
 }
 
 function buildEnv(): NodeJS.ProcessEnv {
@@ -771,6 +777,14 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     return fromEnv ?? 'en'
   }
 
+  async function resolveSkin(): Promise<DoctorSkin> {
+    try {
+      return normalizeSkin(await orca.storage.get(STORAGE_SKIN))
+    } catch {
+      return 'obsidian'
+    }
+  }
+
   async function readProposedAt(): Promise<number | null> {
     try {
       const v = await orca.storage.get(STORAGE_BOT_PROPOSED_AT)
@@ -1027,6 +1041,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     )
     const consultRecords = await loadConsultRecords(activeFindingIds)
     withTrend.language = lang
+    withTrend.skin = await resolveSkin()
     withTrend.pluginVersion = pluginVersion
     withTrend.pollMode = pollMode
     withTrend.pollIntervalSeconds = pollIntervalSeconds
@@ -1217,6 +1232,27 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       }
     }
     return performScan()
+  })
+
+  orca.panels.handle('doctor.setSkin', async (input): Promise<{ skin: DoctorSkin }> => {
+    const skin = normalizeSkin(input?.skin)
+    try {
+      await orca.storage.set(STORAGE_SKIN, skin)
+    } catch {
+      // ignore storage errors
+    }
+    if (rawLatest) {
+      rawLatest = { ...rawLatest, skin }
+    }
+    if (latest) {
+      latest = { ...latest, skin }
+      try {
+        orca.panels.post('doctor.updated', { snapshot: trimSnapshotForPost(latest) })
+      } catch {
+        // no open panel
+      }
+    }
+    return { skin }
   })
 
   orca.panels.handle('doctor.fix', async (input): Promise<DoctorFixResponse> => {

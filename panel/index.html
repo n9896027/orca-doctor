@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-skin="obsidian">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -14,166 +14,169 @@
             <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
             <h1>Doctor</h1>
             <span class="ver-pill" id="versionPill">v1.4.4</span>
-            <span class="badge" id="statusBadge" data-state="neutral">--</span>
           </div>
           <div class="top-actions">
-            <span class="stamp" id="scanStamp">--:--:--</span>
-            <button type="button" class="btn btn-lang" id="langBtn" title="Switch Language / 切换语言">中</button>
-            <button type="button" class="btn btn-primary" id="rescanBtn">Scan</button>
+            <span class="badge" id="statusBadge" data-state="neutral">--</span>
+            <button type="button" class="btn-pill btn-skin" id="skinBtn" title="切换材质主题 / Switch Material Skin">◆ 黑曜</button>
+            <button type="button" class="btn-pill btn-lang" id="langBtn" title="Switch Language / 切换语言">EN</button>
+            <button type="button" class="btn-pill btn-refresh" id="rescanBtn" title="立即体检" aria-label="Rescan">↻</button>
           </div>
         </header>
-        <nav class="matrix-strip" id="matrixStrip" aria-label="7-Dimension Health Matrix"></nav>
+        <div class="hud-led-row">
+          <nav class="matrix-strip" id="matrixStrip" aria-label="7-Dimension Health Matrix"></nav>
+          <div class="hud-led-meta" id="hudStatusMeta">--</div>
+        </div>
       </div>
 
       <div class="banner" id="feedbackBanner" role="status" hidden></div>
 
       <main class="content">
-        <section class="section" id="findingsSection" aria-labelledby="findingsTitle">
-          <div class="section-head">
-            <h2 id="findingsTitle">Action Queue</h2>
-            <span class="count-meta" id="findingsMeta">--</span>
+        <!-- 首屏双核主仪表（算力杠杆 + 流畅度 + 材质标尺） -->
+        <section class="hero-pod-shell" id="optimizerSection" aria-labelledby="optimizerTitle">
+          <div class="hero-pod-in">
+            <div class="hero-pair">
+              <div class="hero-col">
+                <div class="hero-kicker" id="heroLeverageKicker">AI 算力杠杆</div>
+                <div class="num-hero mono" id="heroLeverageVal">--</div>
+                <div class="hero-sub mono" id="heroWorktimeSub">--</div>
+              </div>
+              <div class="hero-col is-right">
+                <div class="hero-kicker" id="optimizerTitle">客户端流畅度</div>
+                <div class="num-hero mono" id="optimizerScorePill" data-level="moderate">--<small>/100</small></div>
+                <button type="button" class="hero-sub-btn mono" id="heroSmoothSub" title="点击查看流畅度与设置详情">--</button>
+              </div>
+            </div>
+            <div id="heroScaleWrap" class="hero-scale-wrap"></div>
+            <div class="hero-foot mono" id="heroFootMeta">
+              <span id="heroFootLeft">--</span>
+              <span id="heroFootRight">--</span>
+            </div>
           </div>
+        </section>
+
+        <!-- 合并自愈与异常分拣区 -->
+        <section class="section-triage" id="findingsSection" aria-label="Action Queue">
           <div id="findingsBody" class="findings-list">
             <p class="empty-note" id="loadingFindingsNote">Collecting 7-dimension runtime baseline…</p>
           </div>
         </section>
 
-        <section class="section optimizer-card" id="optimizerSection" aria-labelledby="optimizerTitle">
-          <div class="opt-head">
-            <div class="opt-title-group">
-              <h2 id="optimizerTitle">Performance Optimizer</h2>
-              <span class="opt-score-pill" id="optimizerScorePill" data-level="moderate">-- / 100</span>
+        <!-- 全宽统一内存 & 热力光谱带 -->
+        <section class="vitals-band" id="vitalsBand" aria-labelledby="memoryTitle">
+          <div class="band-head">
+            <div class="band-head-l">
+              <h2 id="memoryTitle">统一内存 &amp; 热力</h2>
+              <button type="button" class="cn-pill" id="cnBadgeBtn" hidden title="CleanNest">CleanNest ↗</button>
             </div>
-            <button type="button" class="btn btn-primary" id="optimizeAllBtn" disabled>⚡ 1-Click Optimize</button>
+            <span class="band-val mono" id="vitalsHeadline">--</span>
           </div>
-          <p class="opt-summary" id="optimizerSummary">Analyzing UI lag, session DB &amp; idle repos…</p>
-          <div class="opt-metrics-strip" id="optimizerMetricsStrip"></div>
-          <div class="opt-actions-list" id="optimizerActionsList"></div>
-          <details class="opt-settings-details" id="optimizerSettingsDetails">
-            <summary class="opt-settings-summary">
-              <span id="optimizerSettingsSummaryText">Client Performance Settings Audit</span>
-              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-            </summary>
-            <div class="opt-settings-toolbar" id="optimizerSettingsToolbar" hidden></div>
-            <div class="opt-settings-list" id="optimizerSettingsList"></div>
-          </details>
+          <div class="mem-wrap" id="memoryBarWrap">
+            <p class="empty-inline">Waiting for memory telemetry…</p>
+          </div>
+          <div class="chart-wrap" id="thermalChartWrap"></div>
+          <div class="band-caption mono" id="thermalSubLine">
+            <span id="thermalSummaryTxt">--</span>
+            <span id="cpuHeadline">CPU --%</span>
+          </div>
+          <div class="cn-promo" id="cnPromoBox" hidden></div>
         </section>
 
-        <section class="telemetry-deck" aria-label="Live Runtime Telemetry">
-          <article class="tele-card" id="thermalCard">
-            <header class="tele-head">
-              <div class="tele-title-row">
-                <h2 id="thermalTitle">Thermal &amp; CPU Waveform</h2>
-                <span class="tele-legend">
-                  <span class="leg-item"><i class="leg-line is-temp"></i><span id="legTempLbl">Temp °C</span></span>
-                  <span class="leg-item"><i class="leg-dash is-cpu"></i><span id="legCpuLbl">CPU %</span></span>
-                </span>
-              </div>
-              <div class="tele-kpis">
-                <div class="kpi-main" id="thermalHeadline">--°C</div>
-                <div class="kpi-sub" id="cpuHeadline">CPU --%</div>
-              </div>
-            </header>
-            <div class="chart-wrap" id="thermalChartWrap">
-              <p class="empty-inline">Waiting for samples…</p>
-            </div>
-          </article>
+        <!-- 3 合 1 分段遥测台（工作区 / Bot 水位 / 定时刻度） -->
+        <section class="deck-card" id="fleetWorkspacesCard" aria-label="Live Workloads">
+          <div class="seg-bar" id="deckTabBar" role="tablist">
+            <button type="button" class="seg-tab is-active" id="tabBtnWs" data-deck-tab="ws" role="tab" aria-selected="true">工作区</button>
+            <button type="button" class="seg-tab" id="tabBtnBots" data-deck-tab="bots" role="tab" aria-selected="false">Bot 水位</button>
+            <button type="button" class="seg-tab" id="tabBtnCron" data-deck-tab="cron" role="tab" aria-selected="false">定时刻度</button>
+          </div>
 
-          <article class="tele-card" id="memoryCard">
-            <header class="tele-head">
-              <div class="tele-title-row">
-                <h2 id="memoryTitle">Unified Memory &amp; Guards</h2>
-                <div class="mem-head-right">
-                  <span class="count-meta" id="memPressureMeta">--</span>
-                  <button type="button" class="cn-pill" id="cnBadgeBtn" hidden title="Powered by CleanNest">⚡ CleanNest ↗</button>
-                </div>
-              </div>
-            </header>
-            <div class="mem-wrap" id="memoryBarWrap">
-              <p class="empty-inline">Waiting for memory telemetry…</p>
-            </div>
-            <div class="cn-promo" id="cnPromoBox" hidden></div>
-            <div class="guards-bar" id="runtimeGuardsBar"></div>
-          </article>
-
-          <article class="tele-card" id="fleetWorkspacesCard">
-            <header class="tele-head">
-              <div class="tele-title-row">
-                <h2 id="fleetWsTitle">Fleet &amp; Active Workspaces</h2>
-                <span class="count-meta" id="fleetWsMeta">--</span>
-              </div>
-            </header>
+          <div class="deck-pane" id="deckPaneWs" data-deck-pane="ws">
             <div class="fleet-grid" id="fleetNodesWrap" hidden></div>
-            <div class="app-proc-strip" id="orcaAppBarWrap"></div>
-            <div class="bot-bars" id="workspacesList">
+            <div class="live-rows" id="workspacesList">
               <p class="empty-inline" id="loadingWsNote">Reading Orca &amp; workspace telemetry…</p>
             </div>
-          </article>
+          </div>
 
-          <article class="tele-card" id="botChatsCard">
-            <header class="tele-head">
-              <div class="tele-title-row">
-                <h2 id="botChatsTitle">Bot Context Gauges</h2>
-                <span class="count-meta" id="botChatsMeta">--</span>
-              </div>
-            </header>
+          <div class="deck-pane" id="deckPaneBots" data-deck-pane="bots" hidden>
+            <div class="pane-meta-row">
+              <span class="count-meta mono" id="botChatsMeta">--</span>
+            </div>
             <div class="bot-bars" id="botChatsList">
               <p class="empty-inline">Waiting for bot sessions…</p>
             </div>
             <div class="tele-foot" id="botChatsFoot" hidden>
               <button type="button" class="btn-link" id="toggleAllBotsBtn">Show all</button>
             </div>
-          </article>
+          </div>
 
-          <article class="tele-card" id="autoRulerCard">
-            <header class="tele-head">
-              <div class="tele-title-row">
-                <h2 id="autoRulerTitle">60m Cron Distribution</h2>
-                <span class="count-meta" id="autoMeta">--</span>
-              </div>
-            </header>
+          <div class="deck-pane" id="deckPaneCron" data-deck-pane="cron" hidden>
+            <div class="pane-meta-row">
+              <span class="count-meta mono" id="autoMeta">--</span>
+            </div>
             <div class="ruler-wrap" id="autoRulerWrap">
               <p class="empty-inline">Waiting for schedules…</p>
             </div>
-          </article>
-        </section>
-
-        <section class="section consult-panel" aria-labelledby="consultTitle">
-          <div class="section-head">
-            <h2 id="consultTitle">Diagnosis &amp; External Rescue</h2>
-            <span class="bot-route-pill" id="botStateMeta">On-demand</span>
-          </div>
-          <form class="consult-form" id="consultForm">
-            <label class="sr-only" for="symptomInput" id="symptomLabel">Describe an unknown symptom</label>
-            <input
-              id="symptomInput"
-              type="text"
-              maxlength="240"
-              placeholder="Describe issue (e.g., stuck bot, stalled session)…"
-              autocomplete="off"
-            />
-            <button type="submit" class="btn btn-primary" id="consultBtn">Diagnose</button>
-          </form>
-          <div class="helper-actions">
-            <button type="button" class="btn btn-secondary" id="proposeBotBtn">
-              Create Dedicated orca-doctor Bot
-            </button>
-            <button type="button" class="btn btn-ghost" id="testAlertBtn">
-              Test Alert
-            </button>
-            <button type="button" class="btn btn-ghost" id="copyCliBtn">
-              Copy External Rescue CLI
-            </button>
           </div>
         </section>
 
-        <section class="section" id="dimsSection" aria-labelledby="dimsTitle">
-          <div class="section-head">
-            <h2 id="dimsTitle">7-Dimension Clinical Report</h2>
-            <span class="count-meta" id="dimsMeta">- / 7</span>
-          </div>
-          <div id="dimsList" class="dims-list"></div>
+        <!-- 折叠工具抽屉组（流畅度设置 / 深度会诊 / 7 维凭单） -->
+        <section class="utility-drawers" aria-label="Clinical Utilities">
+          <details class="util-drawer" id="optimizerSettingsDetails">
+            <summary class="util-summary">
+              <span id="optimizerSettingsSummaryText">Client Performance Settings Audit</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <div class="opt-settings-toolbar" id="optimizerSettingsToolbar" hidden></div>
+              <div class="opt-settings-list" id="optimizerSettingsList"></div>
+            </div>
+          </details>
+
+          <details class="util-drawer" id="consultDetails">
+            <summary class="util-summary">
+              <span id="consultTitle">Diagnosis &amp; External Rescue</span>
+              <span class="bot-route-pill" id="botStateMeta">On-demand</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <form class="consult-form" id="consultForm">
+                <label class="sr-only" for="symptomInput" id="symptomLabel">Describe an unknown symptom</label>
+                <input
+                  id="symptomInput"
+                  type="text"
+                  maxlength="240"
+                  placeholder="Describe issue (e.g., stuck bot, stalled session)…"
+                  autocomplete="off"
+                />
+                <button type="submit" class="btn btn-primary btn-compact" id="consultBtn">Diagnose</button>
+              </form>
+              <div class="helper-actions">
+                <button type="button" class="btn btn-secondary btn-compact" id="proposeBotBtn">
+                  Create Dedicated orca-doctor Bot
+                </button>
+                <button type="button" class="btn btn-ghost btn-compact" id="testAlertBtn">
+                  Test Alert
+                </button>
+                <button type="button" class="btn btn-ghost btn-compact" id="copyCliBtn">
+                  Copy External Rescue CLI
+                </button>
+              </div>
+            </div>
+          </details>
+
+          <details class="util-drawer" id="dimsDetails">
+            <summary class="util-summary">
+              <span id="dimsTitle">7-Dimension Clinical Report</span>
+              <span class="count-meta mono" id="dimsMeta">- / 7</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <div id="dimsList" class="dims-list"></div>
+            </div>
+          </details>
         </section>
+
+        <!-- 极简底部守护与磁盘一行总结 -->
+        <footer class="guards-foot mono" id="runtimeGuardsBar"></footer>
       </main>
     </div>
     <script type="module" src="./doctor.js"></script>

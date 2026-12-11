@@ -2,6 +2,7 @@ export type FindingSeverity = 'error' | 'warning'
 export type DimensionStatus = 'ok' | 'warning' | 'error'
 export type OverallStatus = 'healthy' | 'warning' | 'error'
 export type DoctorLang = 'zh' | 'en'
+export type DoctorSkin = 'obsidian' | 'carbon'
 
 export interface DoctorIssueDraft {
   title: string
@@ -299,6 +300,7 @@ export interface DoctorSnapshot {
   schemaVersion: number
   pluginVersion?: string
   language?: DoctorLang
+  skin?: DoctorSkin
   pollMode?: 'fast' | 'slow'
   pollIntervalSeconds?: number
   generatedAt: number
@@ -383,6 +385,7 @@ declare module 'orca' {
     'doctor.rescan': { output: DoctorSnapshot }
     'doctor.heartbeat': { input?: { visible?: boolean } | null; output: { ok: boolean; pollMode: 'fast' | 'slow'; intervalSeconds: number } }
     'doctor.setLanguage': { input: { language: DoctorLang }; output: DoctorSnapshot }
+    'doctor.setSkin': { input: { skin: DoctorSkin }; output: { skin: DoctorSkin } }
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
     'doctor.optimize': { input?: { action?: string } | null; output: DoctorOptimizeResponse }
     'doctor.consult': { input: { symptom: string; findingId?: string; force?: boolean }; output: DoctorConsultResponse }

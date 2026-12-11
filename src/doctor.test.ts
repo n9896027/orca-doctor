@@ -1317,3 +1317,37 @@ test('doctor.dismissFinding supports trend warnings and rerun_automation finding
     ['auto-stuck-22222222-run1'],
   )
 })
+
+test('doctor.setSkin persists obsidian/carbon skin in storage and reflects in subsequent snapshots', async () => {
+  const host = makeHost({ language: 'zh' })
+  const snap = makeSnapshot()
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const initial = await activeWorker.request('doctor.snapshot')
+  assert.equal(initial.skin, 'obsidian')
+
+  const switched = await activeWorker.request('doctor.setSkin', { skin: 'carbon' })
+  assert.equal(switched.skin, 'carbon')
+  assert.equal(host.data().storage['doctor.skin'], 'carbon')
+
+  const cached = await activeWorker.request('doctor.snapshot')
+  assert.equal(cached.skin, 'carbon')
+
+  const rescanned = await activeWorker.request('doctor.rescan')
+  assert.equal(rescanned.skin, 'carbon')
+})
