@@ -3,7 +3,7 @@
 ## [1.5.0] - 2026-12-13
 
 ### Added
-- **Lost Group Reply Inspector**: Read-only comparison of group-room turns whose `reply` is null or blank against assistant text already stored in the member journal. The sidebar shows a safe summary and the owning bot, plus copyable commands to print the landed text locally or open that bot chat. Audit results still omit message text.
+- **Lost Group Reply Inspector**: Read-only comparison of group-room turns whose `reply` is null or blank, and of finished `bot_group_reply_intents` with no matching `bot_group_posted_replies` row, against assistant text already stored in the member journal. The sidebar shows a safe summary (excerpt size and owning bot) plus copyable commands to print the text locally or open that bot chat. Audit results still omit message text.
 - **Home Chat text vs zstd ranking**: Home Chat size now includes `output_blob`. The bot list splits plain journal text, zstd tool blobs, and uncompressed tool blobs, and a bloated Home Chat offers `orca bot new-chat` (the previous chat stays in history; the session database is not deleted).
 
 ### Changed

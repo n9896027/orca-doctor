@@ -981,8 +981,11 @@ def run_recover_reply(
         journal_cols = _sqlite_table_columns(sess_conn, "journal_items")
         if not {"session_id", "assistant_prose", "turn_item_id", "payload_json"}.issubset(journal_cols):
             return {"ok": False, "items": [], "message": "Journal schema is missing columns Doctor needs"}
+        has_turn_id = "turn_id" in journal_cols
+        turn_sql = ", turn_id" if has_turn_id else ""
         rows = sess_conn.execute(
-            "SELECT turn_item_id, payload_json FROM journal_items WHERE session_id = ? AND assistant_prose = 1",
+            f"SELECT turn_item_id, payload_json{turn_sql} FROM journal_items "
+            "WHERE session_id = ? AND assistant_prose = 1",
             (session_id,),
         ).fetchall()
     except sqlite3.Error as exc:
@@ -991,21 +994,34 @@ def run_recover_reply(
         sess_conn.close()
 
     found: dict[str, str] = {}
-    for turn_item_id, payload_json in rows:
-        if not isinstance(turn_item_id, str) or not turn_item_id:
-            continue
-        m_tid = RE_OP_TOKEN.search(turn_item_id)
-        if not m_tid:
-            continue
-        tid_op = m_tid.group(1)
-        if tid_op not in wanted:
+    for row in rows:
+        turn_item_id = row[0]
+        payload_json = row[1]
+        journal_turn_id = row[2] if has_turn_id and len(row) > 2 else None
+        matched: set[str] = set()
+        if isinstance(turn_item_id, str) and turn_item_id:
+            if turn_item_id in wanted:
+                matched.add(turn_item_id)
+            m_tid = RE_OP_TOKEN.search(turn_item_id)
+            if m_tid and m_tid.group(1) in wanted:
+                matched.add(m_tid.group(1))
+        if isinstance(journal_turn_id, str) and journal_turn_id:
+            if journal_turn_id in wanted:
+                matched.add(journal_turn_id)
+            if journal_turn_id.startswith("wake:") and journal_turn_id[5:] in wanted:
+                matched.add(journal_turn_id[5:])
+            m_turn = RE_OP_TOKEN.search(journal_turn_id)
+            if m_turn and m_turn.group(1) in wanted:
+                matched.add(m_turn.group(1))
+        if not matched:
             continue
         prose = _extract_journal_prose_text(payload_json).strip()
         if not prose or prose == "NO_REPLY":
             continue
-        prev = found.get(tid_op)
-        if prev is None or len(prose) > len(prev):
-            found[tid_op] = prose
+        for tid_op in matched:
+            prev = found.get(tid_op)
+            if prev is None or len(prose) > len(prev):
+                found[tid_op] = prose
     items = [{"operationId": op, "chars": len(found[op]), "text": found[op]} for op in ops if op in found]
     if not items:
         return {"ok": False, "items": [], "message": "No landed assistant text for those operation ids"}
@@ -2845,6 +2861,386 @@ def _sanitize_slug(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "-", raw.strip()).strip("-").lower()
 
 
+def _operation_token_from_turn(turn_id: str) -> str | None:
+    """Pull an operation id out of a reply-intent turn id. `wake:<op>` is the mail form."""
+    raw = turn_id[5:] if turn_id.startswith("wake:") else turn_id
+    match = RE_OP_TOKEN.search(raw)
+    if match:
+        return match.group(1)
+    return None
+
+
+def _index_group_member_sessions(
+    orch_conn: sqlite3.Connection,
+    id_to_folder: dict[str, str],
+    id_to_name: dict[str, str],
+) -> dict[str, dict[str, str]]:
+    """Map a member session id to its bot. Reads group records only."""
+    indexed: dict[str, dict[str, str]] = {}
+    if not {"id", "record"}.issubset(_sqlite_table_columns(orch_conn, "bot_groups")):
+        return indexed
+    for _gid, rec_s in orch_conn.execute("SELECT id, record FROM bot_groups").fetchall():
+        try:
+            rec = json.loads(rec_s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        members: list[Any] = []
+        raw_members = rec.get("members")
+        if isinstance(raw_members, list):
+            members.extend(raw_members)
+        threads = rec.get("threads")
+        if isinstance(threads, list):
+            for thread in threads:
+                if isinstance(thread, dict) and isinstance(thread.get("members"), list):
+                    members.extend(thread["members"])
+        for mem in members:
+            if not isinstance(mem, dict):
+                continue
+            sid = str(mem.get("sessionId") or "").strip()
+            if not sid:
+                continue
+            bot_id = str(mem.get("botId") or "").strip()
+            folder = id_to_folder.get(bot_id, "")
+            name = str(id_to_name.get(bot_id) or mem.get("botName") or folder or "member").strip()
+            indexed[sid] = {"bot_id": bot_id, "bot_folder": folder, "bot_name": name or "member"}
+    return indexed
+
+
+def _reply_intent_landed(
+    orch_conn: sqlite3.Connection,
+    reply_order: int,
+    group_id: str,
+    after_sequence: int,
+    thread_id: str,
+    *,
+    match_thread: bool,
+) -> bool:
+    """True when a posted reply row owns this intent. Posted text is not read."""
+    if match_thread:
+        row = orch_conn.execute(
+            """
+            SELECT 1 FROM bot_group_posted_replies
+            WHERE reply_order = ? AND group_id = ? AND after_sequence = ?
+              AND coalesce(thread_id, '') = ?
+            LIMIT 1
+            """,
+            (reply_order, group_id, after_sequence, thread_id),
+        ).fetchone()
+    else:
+        row = orch_conn.execute(
+            """
+            SELECT 1 FROM bot_group_posted_replies
+            WHERE reply_order = ? AND group_id = ? AND after_sequence = ?
+            LIMIT 1
+            """,
+            (reply_order, group_id, after_sequence),
+        ).fetchone()
+    return row is not None
+
+
+def _journal_prose_for_intent(
+    rows: list[tuple[Any, ...]],
+    turn_id: str,
+    operation_id: str | None,
+) -> str:
+    """Longest assistant prose for this intent. The caller must not put it in the audit."""
+    best = ""
+    for journal_turn_id, turn_item_id, payload_json in rows:
+        matched = False
+        if isinstance(journal_turn_id, str) and journal_turn_id and journal_turn_id == turn_id:
+            matched = True
+        elif operation_id and isinstance(turn_item_id, str) and operation_id in turn_item_id:
+            matched = True
+        elif operation_id and isinstance(journal_turn_id, str) and (
+            journal_turn_id == operation_id or journal_turn_id == f"wake:{operation_id}"
+        ):
+            matched = True
+        elif isinstance(turn_item_id, str) and turn_id and turn_id in turn_item_id:
+            matched = True
+        if not matched:
+            continue
+        prose = _extract_journal_prose_text(payload_json).strip()
+        if not prose or prose == "NO_REPLY":
+            continue
+        if len(prose) > len(best):
+            best = prose
+    return best
+
+
+def _covered_reply_tokens(findings: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Session and operation tokens already reported by the room-reply check."""
+    covered: set[tuple[str, str]] = set()
+    for finding in findings:
+        for cmd in finding.get("copyCommands") or []:
+            text = str(cmd.get("text") or "")
+            session_match = re.search(r"--session\s+(\S+)", text)
+            if not session_match:
+                continue
+            session_id = session_match.group(1)
+            for op in re.findall(r"--operation\s+(\S+)", text):
+                covered.add((session_id, op))
+    return covered
+
+
+def _check_unposted_reply_intents(
+    paths: DoctorPaths,
+    lang: str,
+    group_names: dict[str, str],
+    id_to_folder: dict[str, str],
+    id_to_name: dict[str, str],
+    already_findings: list[dict[str, Any]],
+    now_ms: int | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Finished reply intents with journal text and no posted room reply.
+
+    Compares bot_group_reply_intents, bot_group_posted_replies, and journal_items.
+    The audit stores sizes and ids only.
+    """
+    cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cutoff_ms = cur_ms - GROUP_REPLY_SWALLOWED_WINDOW_MS
+    orch_conn = _open_sqlite_ro(paths.orca_support_dir / "orchestration.db")
+    sess_conn = _open_sqlite_ro(paths.orca_support_dir / "agent-session-domain.db")
+    if orch_conn is None or sess_conn is None:
+        if orch_conn is not None:
+            orch_conn.close()
+        if sess_conn is not None:
+            sess_conn.close()
+        return [], []
+
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    try:
+        intent_cols = _sqlite_table_columns(orch_conn, "bot_group_reply_intents")
+        posted_cols = _sqlite_table_columns(orch_conn, "bot_group_posted_replies")
+        journal_cols = _sqlite_table_columns(sess_conn, "journal_items")
+        if not {
+            "reply_order",
+            "session_id",
+            "turn_id",
+            "group_id",
+            "after_sequence",
+            "ended_at",
+        }.issubset(intent_cols):
+            return [], []
+        if not {"reply_order", "group_id", "after_sequence"}.issubset(posted_cols):
+            return [], []
+        if not {"session_id", "assistant_prose", "payload_json"}.issubset(journal_cols):
+            return [], []
+
+        covered = _covered_reply_tokens(already_findings)
+        session_bots = _index_group_member_sessions(orch_conn, id_to_folder, id_to_name)
+        has_journal_turn = "turn_id" in journal_cols
+        has_journal_item = "turn_item_id" in journal_cols
+        match_thread = "thread_id" in posted_cols
+        turn_sql = "turn_id" if has_journal_turn else "NULL"
+        item_sql = "turn_item_id" if has_journal_item else "NULL"
+        intent_thread_sql = "thread_id" if "thread_id" in intent_cols else "NULL"
+        intent_rows = orch_conn.execute(
+            f"""
+            SELECT reply_order, session_id, turn_id, group_id, {intent_thread_sql}, after_sequence, ended_at
+            FROM bot_group_reply_intents
+            WHERE ended_at >= ?
+            """,
+            (cutoff_ms,),
+        ).fetchall()
+
+        journal_cache: dict[str, list[tuple[Any, ...]]] = {}
+
+        def _journal_rows(session_id: str) -> list[tuple[Any, ...]]:
+            cached = journal_cache.get(session_id)
+            if cached is not None:
+                return cached
+            fetched = sess_conn.execute(
+                f"SELECT {turn_sql}, {item_sql}, payload_json FROM journal_items "
+                "WHERE session_id = ? AND assistant_prose = 1",
+                (session_id,),
+            ).fetchall()
+            journal_cache[session_id] = fetched
+            return fetched
+
+        buckets: dict[tuple[str, str], dict[str, Any]] = {}
+        for reply_order, session_id, turn_id, group_id, thread_id, after_sequence, ended_at in intent_rows:
+            sid = str(session_id or "").strip()
+            tid = str(turn_id or "").strip()
+            gid = str(group_id or "").strip()
+            if not sid or not tid or not gid:
+                continue
+            if not isinstance(ended_at, int) or isinstance(ended_at, bool) or ended_at <= 0:
+                continue
+            if not isinstance(reply_order, int) or isinstance(reply_order, bool):
+                continue
+            if not isinstance(after_sequence, int) or isinstance(after_sequence, bool):
+                continue
+            thread_key = str(thread_id or "")
+            if _reply_intent_landed(
+                orch_conn, reply_order, gid, after_sequence, thread_key, match_thread=match_thread
+            ):
+                continue
+            operation_id = _operation_token_from_turn(tid)
+            recover_token = operation_id or tid
+            if (sid, recover_token) in covered:
+                continue
+            prose = _journal_prose_for_intent(_journal_rows(sid), tid, operation_id)
+            if len(prose) < GROUP_REPLY_SWALLOWED_MIN_PROSE_CHARS:
+                continue
+            bot = session_bots.get(sid) or {}
+            bot_name = str(bot.get("bot_name") or "member")
+            gname = group_names.get(gid) or (gid[:8] if gid else "unknown")
+            key = (gname, bot_name)
+            excerpt_bytes = len(prose.encode("utf-8"))
+            bucket = buckets.get(key)
+            if bucket is None:
+                buckets[key] = {
+                    "group_id": gid,
+                    "group_name": gname,
+                    "bot_id": str(bot.get("bot_id") or ""),
+                    "bot_folder": str(bot.get("bot_folder") or ""),
+                    "bot_name": bot_name,
+                    "session_id": sid,
+                    "count": 1,
+                    "latest_ended_at": int(ended_at),
+                    "latest_turn_id": tid,
+                    "excerpt_bytes": excerpt_bytes,
+                    "recover_token": recover_token,
+                }
+            else:
+                bucket["count"] += 1
+                if int(ended_at) >= int(bucket["latest_ended_at"]):
+                    bucket["latest_ended_at"] = int(ended_at)
+                    bucket["latest_turn_id"] = tid
+                    bucket["session_id"] = sid
+                    bucket["recover_token"] = recover_token
+                    bucket["bot_folder"] = str(bot.get("bot_folder") or bucket["bot_folder"])
+                if excerpt_bytes > int(bucket["excerpt_bytes"]):
+                    bucket["excerpt_bytes"] = excerpt_bytes
+
+        for item in sorted(buckets.values(), key=lambda row: (row["group_name"], row["bot_name"])):
+            safe_gname = redact_text(str(item["group_name"]))
+            safe_bname = redact_text(str(item["bot_name"]))
+            session_id = str(item["session_id"])
+            recover_token = str(item["recover_token"])
+            excerpt_kb = round(int(item["excerpt_bytes"]) / 1024.0, 1)
+            cnt = int(item["count"])
+            ended_at = int(item["latest_ended_at"])
+            latest_str = datetime.datetime.fromtimestamp(ended_at / 1000.0, tz=local_tz()).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            recover_cmd = _format_recover_reply_command(session_id, [recover_token])
+            jump_cmd = _format_jump_chat_command(session_id, str(item["bot_folder"]))
+            copy_commands: list[dict[str, str]] = []
+            if recover_cmd:
+                copy_commands.append(
+                    {
+                        "id": "recover",
+                        "label": tr(lang, "复制找回指令", "Copy recover command"),
+                        "text": recover_cmd,
+                    }
+                )
+            if jump_cmd:
+                copy_commands.append(
+                    {
+                        "id": "jump",
+                        "label": tr(lang, "复制直跳指令", "Copy jump command"),
+                        "text": jump_cmd,
+                    }
+                )
+            slug_source = str(item["bot_folder"] or item["bot_name"] or item["bot_id"] or session_id)
+            slug = _sanitize_slug(slug_source) or hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:10]
+            safe_summary = tr(
+                lang,
+                f"{safe_bname} · {cnt} 条回复未落地 · 摘录 {excerpt_kb} KB",
+                f"{safe_bname} · {cnt} unposted · excerpt {excerpt_kb} KB",
+            )
+            copy_command = recover_cmd or jump_cmd or ""
+            findings.append(
+                {
+                    "id": f"group-reply-unposted-{slug}",
+                    "dimension": "soul_and_group_hygiene",
+                    "severity": "warning",
+                    "title": tr(
+                        lang,
+                        f"群聊「{safe_gname}」{safe_bname} 有 {cnt} 条回复已写完但未落地",
+                        f'Group "{safe_gname}": {safe_bname} finished {cnt} reply(ies) that never landed',
+                    ),
+                    "evidence": tr(
+                        lang,
+                        f"近 6h 有 {cnt} 条成员会话已结束（最新 {latest_str}），journal 有完成文本（摘录 {excerpt_kb} KB），bot_group_posted_replies 没有对应落地行。",
+                        f"{cnt} member turn(s) ended in 6h (latest {latest_str}) with journal text (excerpt {excerpt_kb} KB) and no bot_group_posted_replies row.",
+                    ),
+                    "fixable": False,
+                    "fixAction": None,
+                    "fixLabel": None,
+                    "groupKey": "group-reply-unposted",
+                    "groupTitle": tr(lang, "群聊回复未落地", "Lost group replies"),
+                    "hint": tr(
+                        lang,
+                        "可复制找回指令或直跳指令；体检结果只有体积和所属 Bot",
+                        "Copy a recover or jump command; the audit keeps the size and the owning bot only",
+                    ),
+                    "summary": safe_summary,
+                    "safeSummary": safe_summary,
+                    "botName": safe_bname,
+                    "copyCommands": copy_commands,
+                    "lostReply": {
+                        "groupId": str(item["group_id"]),
+                        "groupName": safe_gname,
+                        "missingReplyCount": cnt,
+                        "latest": {
+                            "sessionId": session_id,
+                            "turnId": str(item["latest_turn_id"]),
+                            "excerptKb": excerpt_kb,
+                            "endedAt": ended_at,
+                            "copyCommand": copy_command,
+                            "botName": safe_bname,
+                        },
+                    },
+                    "steps": [
+                        tr(
+                            lang,
+                            "成员会话里已经有完成文本，但房间没有对应的已发布回复。",
+                            "The member chat has the finished text, and the room has no posted reply for it.",
+                        ),
+                        tr(
+                            lang,
+                            "复制找回指令可在本机只读打印原文；复制直跳指令可打开该 Bot 的会话。两边都不把原文放进体检结果。",
+                            "The recover command prints the text locally, read-only. The jump command opens that bot chat. Neither stores the text in the audit.",
+                        ),
+                    ],
+                    "issueDraft": {
+                        "title": "Group reply intent finished but no posted reply landed",
+                        "body": "\n".join(
+                            [
+                                "## Summary",
+                                "A member session finished a group reply (`bot_group_reply_intents.ended_at` is set) "
+                                "and assistant text is stored in `journal_items`, but `bot_group_posted_replies` has "
+                                "no row for that reply order.",
+                                "",
+                                f"Hits in this card: {cnt}. Largest excerpt: {excerpt_kb} KB.",
+                                "No message text, group name, or bot name is included.",
+                                "",
+                                "_Generated by Doctor for Orca (read-only audit)._",
+                            ]
+                        ),
+                    },
+                }
+            )
+            details.append(
+                tr(
+                    lang,
+                    f"群聊「{safe_gname}」{safe_bname}: {cnt} 条回复未落地（最新 {latest_str}，摘录 {excerpt_kb} KB）",
+                    f'Group "{safe_gname}" {safe_bname}: {cnt} unposted reply(ies) (latest {latest_str}, excerpt {excerpt_kb} KB)',
+                )
+            )
+    except sqlite3.Error:
+        return [], []
+    finally:
+        orch_conn.close()
+        sess_conn.close()
+    return findings, details
+
+
 def _check_group_reply_swallowed(
     paths: DoctorPaths,
     lang: str,
@@ -3317,6 +3713,11 @@ def _check_soul_and_groups(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
     )
     findings.extend(swallowed_findings)
     details.extend(swallowed_details)
+    unposted_findings, unposted_details = _check_unposted_reply_intents(
+        paths, lang, group_names, id_to_folder, id_to_name, swallowed_findings
+    )
+    findings.extend(unposted_findings)
+    details.extend(unposted_details)
 
     dim_status = "ok" if not findings else "warning"
     summary = (

@@ -47,6 +47,8 @@ export interface DoctorFinding {
   botName?: string
   /** Commands the sidebar can copy. Text is a command, never message contents. */
   copyCommands?: DoctorCopyCommand[]
+  /** Finished member reply with journal text but no posted room reply. No message text. */
+  lostReply?: DoctorLostReply
   /**
    * Group member bloat only: projected effect on the room's Mobile first screen if the member
    * were removed (Orca freezes its turn items into group messages). `unsafe` means Doctor will
@@ -142,10 +144,35 @@ export interface DoctorBotChatLoad {
   agent: string
   items: number
   kb: number
+  /** Plain journal payload, excluding tool blobs. */
+  payloadKb?: number
+  /** All tool output blobs, compressed and plain. */
+  blobKb?: number
+  /** zstd-framed tool blobs (0x01 prefix or raw zstd magic). */
+  zstdKb?: number
+  /** Tool blobs that are not zstd. */
+  textBlobKb?: number
+  blobShare?: number
   warnKb: number
   errKb: number
   status: DimensionStatus
   forkCount: number
+}
+
+export interface DoctorLostReplyLatest {
+  sessionId: string
+  turnId: string
+  excerptKb: number
+  endedAt: number
+  copyCommand?: string
+  botName?: string
+}
+
+export interface DoctorLostReply {
+  groupId: string
+  groupName: string
+  missingReplyCount: number
+  latest: DoctorLostReplyLatest
 }
 
 export interface DoctorGroupChatLoad {

@@ -1115,6 +1115,155 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertTrue(recovered["ok"])
             self.assertEqual(recovered["items"][0]["text"], secret)
 
+    def test_unposted_reply_intent_compares_posted_rows_and_hides_prose(self) -> None:
+        now_ms = int(time.time() * 1000)
+        recent = now_ms - 15 * 60 * 1000
+        stale = now_ms - 7 * 3600 * 1000
+        secret = "PRIVATE_UNPOSTED_REPLY_SENTINEL_SHOULD_NOT_ENTER_THE_AUDIT"
+        long_prose = json.dumps({"body": {"text": secret + " and enough characters to pass the minimum."}})
+        short_prose = json.dumps({"body": {"text": "short"}})
+        noreply = json.dumps({"body": {"text": "NO_REPLY"}})
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bots").mkdir()
+            (root / "logs").mkdir()
+            prof = root / "profiles" / "local-default"
+            prof.mkdir(parents=True)
+            p_conn = sqlite3.connect(prof / "profile-state.db")
+            p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+            p_conn.execute(
+                "INSERT INTO profile_state_documents VALUES ('bots', ?)",
+                (
+                    json.dumps(
+                        [{"id": "bot-9", "name": "Fleet Bot", "folder": "fleet-bot", "agent": "codex"}]
+                    ),
+                ),
+            )
+            p_conn.commit()
+            p_conn.close()
+
+            o_conn = sqlite3.connect(root / "orchestration.db")
+            o_conn.execute("CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT)")
+            o_conn.execute(
+                "INSERT INTO bot_groups VALUES (?, ?)",
+                (
+                    "grp-9",
+                    json.dumps(
+                        {
+                            "name": "Fleet Room",
+                            "replyMode": "coordinator",
+                            "members": [{"botId": "bot-9", "sessionId": "sid-fleet"}],
+                        }
+                    ),
+                ),
+            )
+            o_conn.execute(
+                "CREATE TABLE bot_group_messages (sequence INTEGER, id TEXT, group_id TEXT, record TEXT)"
+            )
+            o_conn.execute(
+                """
+                CREATE TABLE bot_group_reply_intents (
+                    reply_order INTEGER PRIMARY KEY,
+                    session_id TEXT,
+                    turn_id TEXT,
+                    group_id TEXT,
+                    thread_id TEXT,
+                    after_sequence INTEGER,
+                    ended_at INTEGER
+                )
+                """
+            )
+            o_conn.execute(
+                """
+                CREATE TABLE bot_group_posted_replies (
+                    id INTEGER PRIMARY KEY,
+                    operation_id TEXT,
+                    message_id TEXT,
+                    group_id TEXT,
+                    thread_id TEXT,
+                    after_sequence INTEGER,
+                    reply_order INTEGER,
+                    turn_excerpt TEXT,
+                    reply_tie INTEGER
+                )
+                """
+            )
+            o_conn.executemany(
+                "INSERT INTO bot_group_reply_intents VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (1001, "sid-fleet", "turn-fleet-1", "grp-9", None, 20, recent),
+                    (1002, "sid-landed", "turn-landed", "grp-9", None, 21, recent),
+                    (1003, "sid-inflight", "turn-inflight", "grp-9", None, 22, 0),
+                    (1004, "sid-stale", "turn-stale", "grp-9", None, 23, stale),
+                    (1005, "sid-noreply", "turn-noreply", "grp-9", None, 24, recent),
+                    (1006, "sid-short", "turn-short", "grp-9", None, 25, recent),
+                ],
+            )
+            o_conn.execute(
+                "INSERT INTO bot_group_posted_replies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (1, "op-landed", "msg-landed", "grp-9", "", 21, 1002, "", None),
+            )
+            o_conn.commit()
+            o_conn.close()
+
+            s_conn = sqlite3.connect(root / "agent-session-domain.db")
+            s_conn.execute(
+                """
+                CREATE TABLE journal_items (
+                    session_id TEXT,
+                    assistant_prose INTEGER,
+                    turn_item_id TEXT,
+                    turn_id TEXT,
+                    payload_json TEXT
+                )
+                """
+            )
+            s_conn.executemany(
+                "INSERT INTO journal_items VALUES (?, 1, ?, ?, ?)",
+                [
+                    ("sid-fleet", "turn-fleet-1", "turn-fleet-1", long_prose),
+                    ("sid-landed", "turn-landed", "turn-landed", long_prose),
+                    ("sid-inflight", "turn-inflight", "turn-inflight", long_prose),
+                    ("sid-stale", "turn-stale", "turn-stale", long_prose),
+                    ("sid-noreply", "turn-noreply", "turn-noreply", noreply),
+                    ("sid-short", "turn-short", "turn-short", short_prose),
+                ],
+            )
+            s_conn.commit()
+            s_conn.close()
+
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            _dim, findings = cli._check_soul_and_groups(paths, lang="en")
+            lost = [f for f in findings if str(f["id"]).startswith("group-reply-unposted-")]
+            self.assertEqual(len(lost), 1)
+            found = lost[0]
+            self.assertEqual(found["botName"], "Fleet Bot")
+            self.assertEqual(found["lostReply"]["missingReplyCount"], 1)
+            self.assertEqual(found["lostReply"]["groupId"], "grp-9")
+            self.assertEqual(found["lostReply"]["latest"]["sessionId"], "sid-fleet")
+            self.assertEqual(found["lostReply"]["latest"]["turnId"], "turn-fleet-1")
+            self.assertGreater(found["lostReply"]["latest"]["excerptKb"], 0)
+            self.assertIn("excerpt", found["safeSummary"])
+            self.assertNotIn(secret, found["safeSummary"])
+            cmds = {c["id"]: c["text"] for c in found["copyCommands"]}
+            self.assertIn("--session sid-fleet", cmds["recover"])
+            self.assertIn("--operation turn-fleet-1", cmds["recover"])
+            self.assertEqual(cmds["jump"], "orca bot chats open sid-fleet --bot fleet-bot --focus")
+            serialized = json.dumps(findings, ensure_ascii=False)
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn("Fleet Bot", found["issueDraft"]["title"] + found["issueDraft"]["body"])
+            self.assertNotIn("Fleet Room", found["issueDraft"]["title"] + found["issueDraft"]["body"])
+            recovered = cli.run_recover_reply(paths, "sid-fleet", ["turn-fleet-1"])
+            self.assertTrue(recovered["ok"])
+            self.assertEqual(recovered["items"][0]["text"], secret + " and enough characters to pass the minimum.")
+
     def _setup_group_bloat_fixture(
         self,
         root: Path,

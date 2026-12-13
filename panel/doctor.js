@@ -138,6 +138,7 @@ const I18N = {
     issueCopied: '已复制匿名 Issue 草稿，可提交至 Orca 官方反馈渠道。',
     cmdCopied: '已复制命令。',
     botBlobSplit: (textKb, zstdKb, plainKb) => `文本 ${textKb} KB · zstd ${zstdKb} KB · 明文工具 ${plainKb} KB`,
+    lostReplyLine: (bot, n, kb) => `${bot} · ${n} 条回复未落地 · 摘录 ${kb} KB`,
     copyFallback: '剪贴板不可用，请手动复制：',
     groupCount: (n) => `${n} 项`,
     tierLater: (n) => `可稍后处理（${n}）`,
@@ -325,6 +326,7 @@ const I18N = {
     issueCopied: 'Anonymized issue draft copied.',
     cmdCopied: 'Command copied.',
     botBlobSplit: (textKb, zstdKb, plainKb) => `text ${textKb} KB · zstd ${zstdKb} KB · plain tools ${plainKb} KB`,
+    lostReplyLine: (bot, n, kb) => `${bot} · ${n} unposted · excerpt ${kb} KB`,
     copyFallback: 'Clipboard unavailable; copy manually:',
     groupCount: (n) => `${n} items`,
     tierLater: (n) => `Can wait (${n})`,
@@ -992,6 +994,17 @@ function dismissBtnHtml(g) {
   return `<button type="button" class="btn btn-ghost" data-dismiss-ids="${escapeHtml(ids.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissBtn)}</button>`
 }
 
+function lostReplyHtml(g) {
+  const dict = t()
+  const lost = g.lead && g.lead.lostReply
+  if (!lost || !lost.latest) return ''
+  const kb = Number(lost.latest.excerptKb)
+  if (!Number.isFinite(kb)) return ''
+  const bot = String(lost.latest.botName || g.lead.botName || '')
+  const count = Number(lost.missingReplyCount || 1)
+  return `<p class="tri-hint">${escapeHtml(dict.lostReplyLine(bot, count, kb.toFixed(1)))}</p>`
+}
+
 function renderYouCard(g, snap) {
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
@@ -1007,6 +1020,7 @@ function renderYouCard(g, snap) {
         ${dismissBtnHtml(g)}
       </div>
       ${g.lead.hint || metricLine ? `<p class="tri-hint">${escapeHtml(g.lead.hint || '')}${metricLine}</p>` : ''}
+      ${lostReplyHtml(g)}
       ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
       ${detailsHtml(g, snap, dict.more, isOpen)}
     </article>`

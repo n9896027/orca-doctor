@@ -45,7 +45,7 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 ### What's New in v1.5.0 (2026-12-13)
 
 #### Added
-- **Lost Group Reply Inspector**: Read-only comparison of group-room turns whose `reply` is null or blank against assistant text already stored in the member journal. The sidebar shows a safe summary and the owning bot, plus copyable commands to print the landed text locally or open that bot chat. Audit results still omit message text.
+- **Lost Group Reply Inspector**: Read-only comparison of group-room turns whose `reply` is null or blank, and of finished `bot_group_reply_intents` with no matching `bot_group_posted_replies` row, against assistant text already stored in the member journal. The sidebar shows a safe summary (excerpt size and owning bot) plus copyable commands to print the text locally or open that bot chat. Audit results still omit message text.
 - **Home Chat text vs zstd ranking**: Home Chat size now includes `output_blob`. The bot list splits plain journal text, zstd tool blobs, and uncompressed tool blobs, and a bloated Home Chat offers `orca bot new-chat` (the previous chat stays in history; the session database is not deleted).
 
 #### Changed
@@ -154,7 +154,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 ### 最近更新
 
-- **`v1.5.0` 多 Bot 舰队伴生 SRE 舱**：在 Orca v1.4.308+ 上折叠通用工作区清理和闲置仓库隐藏，改由系统自带的 Easier disk cleanup 承接。新增群聊漏显找回（安全摘要、所属 Bot、复制找回指令和直跳指令，体检结果不含原文）以及主聊天文本 / zstd 工具体积对照，并提供 `orca bot new-chat`（旧主聊天留在历史里）。僵尸外部 worker、卡死调度和孤儿 MCP 清理仍保留。侧栏继续使用黑曜与碳金两套皮肤。
+- **`v1.5.0` 多 Bot 舰队伴生 SRE 舱**：在 Orca v1.4.308+ 上折叠通用工作区清理和闲置仓库隐藏，改由系统自带的 Easier disk cleanup 承接。新增群聊漏显找回（对照回复意图与已发布回复，侧栏只显示摘录体积和所属 Bot，可复制找回指令和直跳指令，体检结果不含原文）以及主聊天文本 / zstd 工具体积对照，并提供 `orca bot new-chat`（旧主聊天留在历史里）。僵尸外部 worker、卡死调度和孤儿 MCP 清理仍保留。侧栏继续使用黑曜与碳金两套皮肤。
 - **`v1.4.5` 商店与文档视觉焕新**：将 [cover.png](assets/cover.png)、[screenshot-zh.png](assets/screenshot-zh.png)、[screenshot-en.png](assets/screenshot-en.png)、[screenshot-light.png](assets/screenshot-light.png) 全部重制为最新 **A1 黑曜 ⇄ A3 锻造碳金** 实装界面（脱敏示范数据），同步更新 Orca 插件商店图注与双材质切换指引。
 - **`v1.4.4` 精密遥测 HUD 改版（双材质一键切换 + 原地 7 维快检 + 四时段定时视图 + 4 MiB 校准）**：重构右侧栏为精密遥测 HUD，支持顶栏一键切换并持久化 **A1 黑曜薄膜**（珠光描边 + 3D 珍珠游标尺）与 **A3 锻造碳金**（2×2 碳纤维斜纹 + 18K 黄金刻度与暗炮铜金边自愈按钮），新增只读人机工时与并行算力杠杆（如 `5.2天 → 30.6天 · 5.9×`）；顶栏升级为 **7 维明文微键 + 原地可开关快检卡**；定时面板补齐 RFC 5545 iCal `RRULE` 解析并按 **早/中/晚/夜** 轻量四时段展示忙闲峰区；对照 Orca `v1.4.305` 真实 4 MiB（4096 KB）上限校准群聊快照检测，跳过已取消自动化 run 防止假重跑告警，支持单条/全部忽略与 1.5 倍增长自动复出。
 - **`v1.4.3` 不再让「移出再加回」撑爆手机端**：Orca 移出群成员时会把它的工具记录冻结进群消息（`frozenItems`），打开群聊时不裁剪（核验至 Orca 1.4.305）。Doctor 现在先按房间预估移出后的手机首屏体积，低于 1000 KB 才建议「移出再加回」，否则改为建议新建群组；已有冻结快照只在首屏超限时报故障，旧消息翻页超限降为可稍后，并估算再聊多少条手机端会自动恢复。Orca 升级到更新版本后，首屏超限项自动降为提醒并提示复核。
