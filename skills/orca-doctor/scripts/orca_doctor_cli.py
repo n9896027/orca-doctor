@@ -86,6 +86,10 @@ GROUP_FREEZE_SAFE_LAST40_KB = 3072.0
 GROUP_FROZEN_SELF_HEAL_MAX_MSGS = 30
 # Last Orca version where Doctor verified the initial room read still returns unstripped frozenItems.
 ORCA_FROZEN_UNSTRIPPED_VERIFIED_THROUGH = "1.4.305"
+# Orca v1.4.308 added native Easier disk cleanup. Releases newer than 1.4.307 own
+# workspace worktree cleanup and stale-repo hiding, so Doctor folds those two actions.
+ORCA_NATIVE_DISK_CLEANUP_THROUGH = "1.4.307"
+RE_SAFE_COPY_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,180}$")
 RE_OP_TOKEN = re.compile(r"(\d{13}-[0-9a-f]{16,})")
 RE_OP_TS_PREFIX = re.compile(r"^(\d{13})(?:-|$)")
 
@@ -854,6 +858,174 @@ def _orca_newer_than_verified(ver: str, verified: str = ORCA_FROZEN_UNSTRIPPED_V
         return False
     width = max(len(cur), len(ref))
     return cur + (0,) * (width - len(cur)) > ref + (0,) * (width - len(ref))
+
+
+def _orca_native_disk_cleanup_active(ver: str | None = None) -> bool:
+    """True when installed Orca is v1.4.308+ and owns Easier disk cleanup."""
+    current = _read_orca_app_version() if ver is None else ver
+    return _orca_newer_than_verified(current, ORCA_NATIVE_DISK_CLEANUP_THROUGH)
+
+
+def _session_journal_sizes(
+    conn: sqlite3.Connection,
+    session_id: str,
+    journal_cols: set[str],
+) -> dict[str, int]:
+    """Read-only payload vs output_blob split. Zstd blobs are classified by magic bytes, not decompressed."""
+    empty = {
+        "items": 0,
+        "payloadBytes": 0,
+        "blobBytes": 0,
+        "zstdBytes": 0,
+        "textBlobBytes": 0,
+        "totalBytes": 0,
+    }
+    if "output_blob" not in journal_cols:
+        row = conn.execute(
+            "SELECT count(*), coalesce(sum(length(payload_json)), 0) FROM journal_items WHERE session_id=?",
+            (session_id,),
+        ).fetchone()
+        items = int(row[0] or 0) if row else 0
+        payload = int(row[1] or 0) if row else 0
+        return {**empty, "items": items, "payloadBytes": payload, "totalBytes": payload}
+
+    row = conn.execute(
+        """
+        SELECT count(*),
+               coalesce(sum(length(payload_json)), 0),
+               coalesce(sum(length(output_blob)), 0),
+               coalesce(sum(CASE
+                 WHEN output_blob IS NOT NULL AND (
+                   substr(output_blob, 1, 4) = x'28b52ffd'
+                   OR (
+                     length(output_blob) >= 5
+                     AND substr(output_blob, 1, 1) = x'01'
+                     AND substr(output_blob, 2, 4) = x'28b52ffd'
+                   )
+                 ) THEN length(output_blob) ELSE 0 END), 0)
+        FROM journal_items WHERE session_id=?
+        """,
+        (session_id,),
+    ).fetchone()
+    items = int(row[0] or 0) if row else 0
+    payload = int(row[1] or 0) if row else 0
+    blob = int(row[2] or 0) if row else 0
+    zstd = int(row[3] or 0) if row else 0
+    if zstd > blob:
+        zstd = blob
+    return {
+        "items": items,
+        "payloadBytes": payload,
+        "blobBytes": blob,
+        "zstdBytes": zstd,
+        "textBlobBytes": blob - zstd,
+        "totalBytes": payload + blob,
+    }
+
+
+def _home_chat_new_chat_command(folder: str) -> str:
+    """Copyable rotation command. The previous Home Chat stays in history."""
+    if folder and VALID_BOT_FOLDER_RE.match(folder):
+        return f"orca bot new-chat --bot {folder}"
+    return "orca bot new-chat"
+
+
+def _reply_text_missing(reply: Any) -> bool:
+    """True when a group turn has no landed reply text (null or blank)."""
+    if reply is None:
+        return True
+    if isinstance(reply, str):
+        return not reply.strip()
+    return False
+
+
+def _format_recover_reply_command(session_id: str, operation_ids: list[str]) -> str | None:
+    """Build a read-only CLI command that prints landed prose. The command itself contains no prose."""
+    if not RE_SAFE_COPY_ID.match(session_id):
+        return None
+    ops = [op for op in operation_ids if RE_SAFE_COPY_ID.match(op)]
+    if not ops:
+        return None
+    op_args = " ".join(f"--operation {op}" for op in ops[:6])
+    return (
+        "python3 skills/orca-doctor/scripts/orca_doctor_cli.py recover-reply "
+        f"--session {session_id} {op_args}"
+    )
+
+
+def _format_jump_chat_command(session_id: str, bot_folder: str) -> str | None:
+    """Copyable command that opens the member chat tab. Contains ids only."""
+    if not RE_SAFE_COPY_ID.match(session_id):
+        return None
+    if bot_folder and VALID_BOT_FOLDER_RE.match(bot_folder):
+        return f"orca bot chats open {session_id} --bot {bot_folder} --focus"
+    return f"orca bot chats open {session_id} --focus"
+
+
+def run_recover_reply(
+    paths: DoctorPaths,
+    session_id: str,
+    operation_ids: list[str],
+) -> dict[str, Any]:
+    """Read-only print of assistant prose for explicit operation ids. Never writes SQLite."""
+    if not RE_SAFE_COPY_ID.match(session_id):
+        return {"ok": False, "items": [], "message": "Invalid session id"}
+    ops = [op for op in operation_ids if RE_SAFE_COPY_ID.match(op)]
+    if not ops:
+        return {"ok": False, "items": [], "message": "At least one operation id is required"}
+    wanted = set(ops)
+    sess_conn = _open_sqlite_ro(paths.orca_support_dir / "agent-session-domain.db")
+    if sess_conn is None:
+        return {"ok": False, "items": [], "message": "Session database is not readable"}
+    try:
+        journal_cols = _sqlite_table_columns(sess_conn, "journal_items")
+        if not {"session_id", "assistant_prose", "turn_item_id", "payload_json"}.issubset(journal_cols):
+            return {"ok": False, "items": [], "message": "Journal schema is missing columns Doctor needs"}
+        has_turn_id = "turn_id" in journal_cols
+        turn_sql = ", turn_id" if has_turn_id else ""
+        rows = sess_conn.execute(
+            f"SELECT turn_item_id, payload_json{turn_sql} FROM journal_items "
+            "WHERE session_id = ? AND assistant_prose = 1",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return {"ok": False, "items": [], "message": redact_text(str(exc))}
+    finally:
+        sess_conn.close()
+
+    found: dict[str, str] = {}
+    for row in rows:
+        turn_item_id = row[0]
+        payload_json = row[1]
+        journal_turn_id = row[2] if has_turn_id and len(row) > 2 else None
+        matched: set[str] = set()
+        if isinstance(turn_item_id, str) and turn_item_id:
+            if turn_item_id in wanted:
+                matched.add(turn_item_id)
+            m_tid = RE_OP_TOKEN.search(turn_item_id)
+            if m_tid and m_tid.group(1) in wanted:
+                matched.add(m_tid.group(1))
+        if isinstance(journal_turn_id, str) and journal_turn_id:
+            if journal_turn_id in wanted:
+                matched.add(journal_turn_id)
+            if journal_turn_id.startswith("wake:") and journal_turn_id[5:] in wanted:
+                matched.add(journal_turn_id[5:])
+            m_turn = RE_OP_TOKEN.search(journal_turn_id)
+            if m_turn and m_turn.group(1) in wanted:
+                matched.add(m_turn.group(1))
+        if not matched:
+            continue
+        prose = _extract_journal_prose_text(payload_json).strip()
+        if not prose or prose == "NO_REPLY":
+            continue
+        for tid_op in matched:
+            prev = found.get(tid_op)
+            if prev is None or len(prose) > len(prev):
+                found[tid_op] = prose
+    items = [{"operationId": op, "chars": len(found[op]), "text": found[op]} for op in ops if op in found]
+    if not items:
+        return {"ok": False, "items": [], "message": "No landed assistant text for those operation ids"}
+    return {"ok": True, "items": items, "message": f"Recovered {len(items)} reply text(s)"}
 
 
 def _build_reply_swallowed_issue_draft(items: list[dict[str, Any]]) -> dict[str, str]:
@@ -1934,6 +2106,7 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         bot_by_id: dict[str, dict[str, str]] = {}
         first_regular_name: str | None = None
         max_kb = 0.0
+        journal_cols = _sqlite_table_columns(s_conn, "journal_items")
         for b in bots:
             bid = str(b.get("id") or "").strip()
             bname = str(b.get("name") or b.get("folder") or bid or "")
@@ -1958,13 +2131,19 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
             if not home_sid:
                 continue
 
-            cnt_row = s_conn.execute(
-                "SELECT count(*), coalesce(sum(length(payload_json)), 0) FROM journal_items WHERE session_id=?",
-                (home_sid,),
-            ).fetchone()
-            item_cnt = int(cnt_row[0] or 0) if cnt_row else 0
-            total_bytes = int(cnt_row[1] or 0) if cnt_row else 0
+            sizes = _session_journal_sizes(s_conn, home_sid, journal_cols)
+            item_cnt = sizes["items"]
+            total_bytes = sizes["totalBytes"]
+            payload_bytes = sizes["payloadBytes"]
+            zstd_bytes = sizes["zstdBytes"]
+            text_blob_bytes = sizes["textBlobBytes"]
+            blob_bytes = sizes["blobBytes"]
             kb = round(total_bytes / 1024.0, 1)
+            payload_kb = round(payload_bytes / 1024.0, 1)
+            zstd_kb = round(zstd_bytes / 1024.0, 1)
+            text_blob_kb = round(text_blob_bytes / 1024.0, 1)
+            blob_share = round(blob_bytes / total_bytes, 3) if total_bytes else 0.0
+            new_chat_cmd = _home_chat_new_chat_command(bfolder)
             if kb > max_kb:
                 max_kb = kb
 
@@ -1983,21 +2162,28 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                         ),
                         "hint": tr(
                             lang,
-                            "重任务点 + 新开对话；主聊天只留轻量指挥",
-                            "Open a new chat (+) for heavy tasks; keep Home Chat light",
+                            "复制命令新开主聊天；旧对话留在历史里，会话库不会被删除",
+                            "Copy the command to start a new Home Chat; the old chat stays in history",
                         ),
                         "steps": [
                             tr(
                                 lang,
-                                "把巡检、批量写作、长脚本等重任务移到「+ 新建对话」或独立工作流",
-                                "Run heavy jobs in a new chat (+) or dedicated workflow",
+                                "旧主聊天会留在历史里，会话库不会被删除。复制下面的命令再开一条主聊天，把重任务放到新对话。",
+                                "The current Home Chat stays in history and the session database is not deleted. Copy the command to open a new Home Chat and keep heavy work there.",
                             )
+                        ],
+                        "copyCommands": [
+                            {
+                                "id": "new-chat",
+                                "label": tr(lang, "复制新主聊天命令", "Copy new Home Chat command"),
+                                "text": new_chat_cmd,
+                            }
                         ],
                         "metric": {"currentKb": kb, "limitKb": err_kb},
                         "evidence": tr(
                             lang,
-                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (阈值 {int(err_kb)} KB)",
-                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (limit {int(err_kb)} KB)",
+                            f"session={home_sid[:8]}, items={item_cnt}, total={total_bytes} (payload={payload_bytes}, zstd={zstd_bytes}, textBlob={text_blob_bytes}, blobShare={blob_share:.0%}, 阈值 {int(err_kb)} KB)",
+                            f"session={home_sid[:8]}, items={item_cnt}, total={total_bytes} (payload={payload_bytes}, zstd={zstd_bytes}, textBlob={text_blob_bytes}, blobShare={blob_share:.0%}, limit {int(err_kb)} KB)",
                         ),
                         "fixable": False,
                         "fixAction": None,
@@ -2017,21 +2203,28 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                         ),
                         "hint": tr(
                             lang,
-                            "重任务点 + 新开对话；主聊天只留轻量指挥",
-                            "Open a new chat (+) for heavy tasks; keep Home Chat light",
+                            "复制命令新开主聊天；旧对话留在历史里，会话库不会被删除",
+                            "Copy the command to start a new Home Chat; the old chat stays in history",
                         ),
                         "steps": [
                             tr(
                                 lang,
-                                "把巡检、批量写作、长脚本等重任务移到「+ 新建对话」或独立工作流",
-                                "Run heavy jobs in a new chat (+) or dedicated workflow",
+                                "旧主聊天会留在历史里，会话库不会被删除。复制下面的命令再开一条主聊天，把重任务放到新对话。",
+                                "The current Home Chat stays in history and the session database is not deleted. Copy the command to open a new Home Chat and keep heavy work there.",
                             )
+                        ],
+                        "copyCommands": [
+                            {
+                                "id": "new-chat",
+                                "label": tr(lang, "复制新主聊天命令", "Copy new Home Chat command"),
+                                "text": new_chat_cmd,
+                            }
                         ],
                         "metric": {"currentKb": kb, "limitKb": warn_kb},
                         "evidence": tr(
                             lang,
-                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (建议 < {int(warn_kb)} KB)",
-                            f"session={home_sid[:8]}, items={item_cnt}, bytes={total_bytes} (target < {int(warn_kb)} KB)",
+                            f"session={home_sid[:8]}, items={item_cnt}, total={total_bytes} (payload={payload_bytes}, zstd={zstd_bytes}, textBlob={text_blob_bytes}, blobShare={blob_share:.0%}, 建议 < {int(warn_kb)} KB)",
+                            f"session={home_sid[:8]}, items={item_cnt}, total={total_bytes} (payload={payload_bytes}, zstd={zstd_bytes}, textBlob={text_blob_bytes}, blobShare={blob_share:.0%}, target < {int(warn_kb)} KB)",
                         ),
                         "fixable": False,
                         "fixAction": None,
@@ -2042,8 +2235,8 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
             details.append(
                 tr(
                     lang,
-                    f"{bname} ({agent}): Home {item_cnt} 条 / {kb} KB",
-                    f"{bname} ({agent}): Home {item_cnt} items / {kb} KB",
+                    f"{bname} ({agent}): Home {item_cnt} 条 / {kb} KB（文本 {payload_kb} KB · zstd {zstd_kb} KB）",
+                    f"{bname} ({agent}): Home {item_cnt} items / {kb} KB (text {payload_kb} KB · zstd {zstd_kb} KB)",
                 )
             )
 
@@ -2108,6 +2301,11 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                     "agent": agent or "unknown",
                     "items": item_cnt,
                     "kb": kb,
+                    "payloadKb": payload_kb,
+                    "blobKb": round(blob_bytes / 1024.0, 1),
+                    "zstdKb": zstd_kb,
+                    "textBlobKb": text_blob_kb,
+                    "blobShare": blob_share,
                     "warnKb": warn_kb,
                     "errKb": err_kb,
                     "status": chat_status,
@@ -2663,6 +2861,386 @@ def _sanitize_slug(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "-", raw.strip()).strip("-").lower()
 
 
+def _operation_token_from_turn(turn_id: str) -> str | None:
+    """Pull an operation id out of a reply-intent turn id. `wake:<op>` is the mail form."""
+    raw = turn_id[5:] if turn_id.startswith("wake:") else turn_id
+    match = RE_OP_TOKEN.search(raw)
+    if match:
+        return match.group(1)
+    return None
+
+
+def _index_group_member_sessions(
+    orch_conn: sqlite3.Connection,
+    id_to_folder: dict[str, str],
+    id_to_name: dict[str, str],
+) -> dict[str, dict[str, str]]:
+    """Map a member session id to its bot. Reads group records only."""
+    indexed: dict[str, dict[str, str]] = {}
+    if not {"id", "record"}.issubset(_sqlite_table_columns(orch_conn, "bot_groups")):
+        return indexed
+    for _gid, rec_s in orch_conn.execute("SELECT id, record FROM bot_groups").fetchall():
+        try:
+            rec = json.loads(rec_s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        members: list[Any] = []
+        raw_members = rec.get("members")
+        if isinstance(raw_members, list):
+            members.extend(raw_members)
+        threads = rec.get("threads")
+        if isinstance(threads, list):
+            for thread in threads:
+                if isinstance(thread, dict) and isinstance(thread.get("members"), list):
+                    members.extend(thread["members"])
+        for mem in members:
+            if not isinstance(mem, dict):
+                continue
+            sid = str(mem.get("sessionId") or "").strip()
+            if not sid:
+                continue
+            bot_id = str(mem.get("botId") or "").strip()
+            folder = id_to_folder.get(bot_id, "")
+            name = str(id_to_name.get(bot_id) or mem.get("botName") or folder or "member").strip()
+            indexed[sid] = {"bot_id": bot_id, "bot_folder": folder, "bot_name": name or "member"}
+    return indexed
+
+
+def _reply_intent_landed(
+    orch_conn: sqlite3.Connection,
+    reply_order: int,
+    group_id: str,
+    after_sequence: int,
+    thread_id: str,
+    *,
+    match_thread: bool,
+) -> bool:
+    """True when a posted reply row owns this intent. Posted text is not read."""
+    if match_thread:
+        row = orch_conn.execute(
+            """
+            SELECT 1 FROM bot_group_posted_replies
+            WHERE reply_order = ? AND group_id = ? AND after_sequence = ?
+              AND coalesce(thread_id, '') = ?
+            LIMIT 1
+            """,
+            (reply_order, group_id, after_sequence, thread_id),
+        ).fetchone()
+    else:
+        row = orch_conn.execute(
+            """
+            SELECT 1 FROM bot_group_posted_replies
+            WHERE reply_order = ? AND group_id = ? AND after_sequence = ?
+            LIMIT 1
+            """,
+            (reply_order, group_id, after_sequence),
+        ).fetchone()
+    return row is not None
+
+
+def _journal_prose_for_intent(
+    rows: list[tuple[Any, ...]],
+    turn_id: str,
+    operation_id: str | None,
+) -> str:
+    """Longest assistant prose for this intent. The caller must not put it in the audit."""
+    best = ""
+    for journal_turn_id, turn_item_id, payload_json in rows:
+        matched = False
+        if isinstance(journal_turn_id, str) and journal_turn_id and journal_turn_id == turn_id:
+            matched = True
+        elif operation_id and isinstance(turn_item_id, str) and operation_id in turn_item_id:
+            matched = True
+        elif operation_id and isinstance(journal_turn_id, str) and (
+            journal_turn_id == operation_id or journal_turn_id == f"wake:{operation_id}"
+        ):
+            matched = True
+        elif isinstance(turn_item_id, str) and turn_id and turn_id in turn_item_id:
+            matched = True
+        if not matched:
+            continue
+        prose = _extract_journal_prose_text(payload_json).strip()
+        if not prose or prose == "NO_REPLY":
+            continue
+        if len(prose) > len(best):
+            best = prose
+    return best
+
+
+def _covered_reply_tokens(findings: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Session and operation tokens already reported by the room-reply check."""
+    covered: set[tuple[str, str]] = set()
+    for finding in findings:
+        for cmd in finding.get("copyCommands") or []:
+            text = str(cmd.get("text") or "")
+            session_match = re.search(r"--session\s+(\S+)", text)
+            if not session_match:
+                continue
+            session_id = session_match.group(1)
+            for op in re.findall(r"--operation\s+(\S+)", text):
+                covered.add((session_id, op))
+    return covered
+
+
+def _check_unposted_reply_intents(
+    paths: DoctorPaths,
+    lang: str,
+    group_names: dict[str, str],
+    id_to_folder: dict[str, str],
+    id_to_name: dict[str, str],
+    already_findings: list[dict[str, Any]],
+    now_ms: int | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Finished reply intents with journal text and no posted room reply.
+
+    Compares bot_group_reply_intents, bot_group_posted_replies, and journal_items.
+    The audit stores sizes and ids only.
+    """
+    cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cutoff_ms = cur_ms - GROUP_REPLY_SWALLOWED_WINDOW_MS
+    orch_conn = _open_sqlite_ro(paths.orca_support_dir / "orchestration.db")
+    sess_conn = _open_sqlite_ro(paths.orca_support_dir / "agent-session-domain.db")
+    if orch_conn is None or sess_conn is None:
+        if orch_conn is not None:
+            orch_conn.close()
+        if sess_conn is not None:
+            sess_conn.close()
+        return [], []
+
+    findings: list[dict[str, Any]] = []
+    details: list[str] = []
+    try:
+        intent_cols = _sqlite_table_columns(orch_conn, "bot_group_reply_intents")
+        posted_cols = _sqlite_table_columns(orch_conn, "bot_group_posted_replies")
+        journal_cols = _sqlite_table_columns(sess_conn, "journal_items")
+        if not {
+            "reply_order",
+            "session_id",
+            "turn_id",
+            "group_id",
+            "after_sequence",
+            "ended_at",
+        }.issubset(intent_cols):
+            return [], []
+        if not {"reply_order", "group_id", "after_sequence"}.issubset(posted_cols):
+            return [], []
+        if not {"session_id", "assistant_prose", "payload_json"}.issubset(journal_cols):
+            return [], []
+
+        covered = _covered_reply_tokens(already_findings)
+        session_bots = _index_group_member_sessions(orch_conn, id_to_folder, id_to_name)
+        has_journal_turn = "turn_id" in journal_cols
+        has_journal_item = "turn_item_id" in journal_cols
+        match_thread = "thread_id" in posted_cols
+        turn_sql = "turn_id" if has_journal_turn else "NULL"
+        item_sql = "turn_item_id" if has_journal_item else "NULL"
+        intent_thread_sql = "thread_id" if "thread_id" in intent_cols else "NULL"
+        intent_rows = orch_conn.execute(
+            f"""
+            SELECT reply_order, session_id, turn_id, group_id, {intent_thread_sql}, after_sequence, ended_at
+            FROM bot_group_reply_intents
+            WHERE ended_at >= ?
+            """,
+            (cutoff_ms,),
+        ).fetchall()
+
+        journal_cache: dict[str, list[tuple[Any, ...]]] = {}
+
+        def _journal_rows(session_id: str) -> list[tuple[Any, ...]]:
+            cached = journal_cache.get(session_id)
+            if cached is not None:
+                return cached
+            fetched = sess_conn.execute(
+                f"SELECT {turn_sql}, {item_sql}, payload_json FROM journal_items "
+                "WHERE session_id = ? AND assistant_prose = 1",
+                (session_id,),
+            ).fetchall()
+            journal_cache[session_id] = fetched
+            return fetched
+
+        buckets: dict[tuple[str, str], dict[str, Any]] = {}
+        for reply_order, session_id, turn_id, group_id, thread_id, after_sequence, ended_at in intent_rows:
+            sid = str(session_id or "").strip()
+            tid = str(turn_id or "").strip()
+            gid = str(group_id or "").strip()
+            if not sid or not tid or not gid:
+                continue
+            if not isinstance(ended_at, int) or isinstance(ended_at, bool) or ended_at <= 0:
+                continue
+            if not isinstance(reply_order, int) or isinstance(reply_order, bool):
+                continue
+            if not isinstance(after_sequence, int) or isinstance(after_sequence, bool):
+                continue
+            thread_key = str(thread_id or "")
+            if _reply_intent_landed(
+                orch_conn, reply_order, gid, after_sequence, thread_key, match_thread=match_thread
+            ):
+                continue
+            operation_id = _operation_token_from_turn(tid)
+            recover_token = operation_id or tid
+            if (sid, recover_token) in covered:
+                continue
+            prose = _journal_prose_for_intent(_journal_rows(sid), tid, operation_id)
+            if len(prose) < GROUP_REPLY_SWALLOWED_MIN_PROSE_CHARS:
+                continue
+            bot = session_bots.get(sid) or {}
+            bot_name = str(bot.get("bot_name") or "member")
+            gname = group_names.get(gid) or (gid[:8] if gid else "unknown")
+            key = (gname, bot_name)
+            excerpt_bytes = len(prose.encode("utf-8"))
+            bucket = buckets.get(key)
+            if bucket is None:
+                buckets[key] = {
+                    "group_id": gid,
+                    "group_name": gname,
+                    "bot_id": str(bot.get("bot_id") or ""),
+                    "bot_folder": str(bot.get("bot_folder") or ""),
+                    "bot_name": bot_name,
+                    "session_id": sid,
+                    "count": 1,
+                    "latest_ended_at": int(ended_at),
+                    "latest_turn_id": tid,
+                    "excerpt_bytes": excerpt_bytes,
+                    "recover_token": recover_token,
+                }
+            else:
+                bucket["count"] += 1
+                if int(ended_at) >= int(bucket["latest_ended_at"]):
+                    bucket["latest_ended_at"] = int(ended_at)
+                    bucket["latest_turn_id"] = tid
+                    bucket["session_id"] = sid
+                    bucket["recover_token"] = recover_token
+                    bucket["bot_folder"] = str(bot.get("bot_folder") or bucket["bot_folder"])
+                if excerpt_bytes > int(bucket["excerpt_bytes"]):
+                    bucket["excerpt_bytes"] = excerpt_bytes
+
+        for item in sorted(buckets.values(), key=lambda row: (row["group_name"], row["bot_name"])):
+            safe_gname = redact_text(str(item["group_name"]))
+            safe_bname = redact_text(str(item["bot_name"]))
+            session_id = str(item["session_id"])
+            recover_token = str(item["recover_token"])
+            excerpt_kb = round(int(item["excerpt_bytes"]) / 1024.0, 1)
+            cnt = int(item["count"])
+            ended_at = int(item["latest_ended_at"])
+            latest_str = datetime.datetime.fromtimestamp(ended_at / 1000.0, tz=local_tz()).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            recover_cmd = _format_recover_reply_command(session_id, [recover_token])
+            jump_cmd = _format_jump_chat_command(session_id, str(item["bot_folder"]))
+            copy_commands: list[dict[str, str]] = []
+            if recover_cmd:
+                copy_commands.append(
+                    {
+                        "id": "recover",
+                        "label": tr(lang, "复制找回指令", "Copy recover command"),
+                        "text": recover_cmd,
+                    }
+                )
+            if jump_cmd:
+                copy_commands.append(
+                    {
+                        "id": "jump",
+                        "label": tr(lang, "复制直跳指令", "Copy jump command"),
+                        "text": jump_cmd,
+                    }
+                )
+            slug_source = str(item["bot_folder"] or item["bot_name"] or item["bot_id"] or session_id)
+            slug = _sanitize_slug(slug_source) or hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:10]
+            safe_summary = tr(
+                lang,
+                f"{safe_bname} · {cnt} 条回复未落地 · 摘录 {excerpt_kb} KB",
+                f"{safe_bname} · {cnt} unposted · excerpt {excerpt_kb} KB",
+            )
+            copy_command = recover_cmd or jump_cmd or ""
+            findings.append(
+                {
+                    "id": f"group-reply-unposted-{slug}",
+                    "dimension": "soul_and_group_hygiene",
+                    "severity": "warning",
+                    "title": tr(
+                        lang,
+                        f"群聊「{safe_gname}」{safe_bname} 有 {cnt} 条回复已写完但未落地",
+                        f'Group "{safe_gname}": {safe_bname} finished {cnt} reply(ies) that never landed',
+                    ),
+                    "evidence": tr(
+                        lang,
+                        f"近 6h 有 {cnt} 条成员会话已结束（最新 {latest_str}），journal 有完成文本（摘录 {excerpt_kb} KB），bot_group_posted_replies 没有对应落地行。",
+                        f"{cnt} member turn(s) ended in 6h (latest {latest_str}) with journal text (excerpt {excerpt_kb} KB) and no bot_group_posted_replies row.",
+                    ),
+                    "fixable": False,
+                    "fixAction": None,
+                    "fixLabel": None,
+                    "groupKey": "group-reply-unposted",
+                    "groupTitle": tr(lang, "群聊回复未落地", "Lost group replies"),
+                    "hint": tr(
+                        lang,
+                        "可复制找回指令或直跳指令；体检结果只有体积和所属 Bot",
+                        "Copy a recover or jump command; the audit keeps the size and the owning bot only",
+                    ),
+                    "summary": safe_summary,
+                    "safeSummary": safe_summary,
+                    "botName": safe_bname,
+                    "copyCommands": copy_commands,
+                    "lostReply": {
+                        "groupId": str(item["group_id"]),
+                        "groupName": safe_gname,
+                        "missingReplyCount": cnt,
+                        "latest": {
+                            "sessionId": session_id,
+                            "turnId": str(item["latest_turn_id"]),
+                            "excerptKb": excerpt_kb,
+                            "endedAt": ended_at,
+                            "copyCommand": copy_command,
+                            "botName": safe_bname,
+                        },
+                    },
+                    "steps": [
+                        tr(
+                            lang,
+                            "成员会话里已经有完成文本，但房间没有对应的已发布回复。",
+                            "The member chat has the finished text, and the room has no posted reply for it.",
+                        ),
+                        tr(
+                            lang,
+                            "复制找回指令可在本机只读打印原文；复制直跳指令可打开该 Bot 的会话。两边都不把原文放进体检结果。",
+                            "The recover command prints the text locally, read-only. The jump command opens that bot chat. Neither stores the text in the audit.",
+                        ),
+                    ],
+                    "issueDraft": {
+                        "title": "Group reply intent finished but no posted reply landed",
+                        "body": "\n".join(
+                            [
+                                "## Summary",
+                                "A member session finished a group reply (`bot_group_reply_intents.ended_at` is set) "
+                                "and assistant text is stored in `journal_items`, but `bot_group_posted_replies` has "
+                                "no row for that reply order.",
+                                "",
+                                f"Hits in this card: {cnt}. Largest excerpt: {excerpt_kb} KB.",
+                                "No message text, group name, or bot name is included.",
+                                "",
+                                "_Generated by Doctor for Orca (read-only audit)._",
+                            ]
+                        ),
+                    },
+                }
+            )
+            details.append(
+                tr(
+                    lang,
+                    f"群聊「{safe_gname}」{safe_bname}: {cnt} 条回复未落地（最新 {latest_str}，摘录 {excerpt_kb} KB）",
+                    f'Group "{safe_gname}" {safe_bname}: {cnt} unposted reply(ies) (latest {latest_str}, excerpt {excerpt_kb} KB)',
+                )
+            )
+    except sqlite3.Error:
+        return [], []
+    finally:
+        orch_conn.close()
+        sess_conn.close()
+    return findings, details
+
+
 def _check_group_reply_swallowed(
     paths: DoctorPaths,
     lang: str,
@@ -2743,7 +3321,7 @@ def _check_group_reply_swallowed(
             for turn in turns:
                 if not isinstance(turn, dict):
                     continue
-                if turn.get("reply") is not None:
+                if not _reply_text_missing(turn.get("reply")):
                     continue
                 if turn.get("outcome") != "success":
                     continue
@@ -2778,6 +3356,7 @@ def _check_group_reply_swallowed(
                         "bot_id": bot_id,
                         "bot_folder": bot_folder,
                         "bot_name": bot_name,
+                        "session_id": sid,
                     }
                 )
 
@@ -2811,19 +3390,26 @@ def _check_group_reply_swallowed(
                     prose_by_tid[tid_op] = (tid_ts, prose_len)
 
             for tid_op, (tid_ts, prose_len) in prose_by_tid.items():
+                exact = next((cand for cand in cand_list if cand["op"] == tid_op), None)
                 best_cand: dict[str, Any] | None = None
                 best_delta: int | None = None
-                for cand in cand_list:
-                    if tid_op == cand["op"]:
-                        continue
-                    delta_ms = tid_ts - cand["op_ts"]
-                    if 0 <= delta_ms <= GROUP_REPLY_SWALLOWED_MAX_DELTA_MS:
-                        if best_delta is None or delta_ms < best_delta:
-                            best_delta = delta_ms
-                            best_cand = cand
-                if best_cand is None or best_delta is None:
+                match_kind = ""
+                if exact is not None:
+                    best_cand = exact
+                    best_delta = 0
+                    match_kind = "same-op"
+                else:
+                    for cand in cand_list:
+                        delta_ms = tid_ts - cand["op_ts"]
+                        if 0 <= delta_ms <= GROUP_REPLY_SWALLOWED_MAX_DELTA_MS:
+                            if best_delta is None or delta_ms < best_delta:
+                                best_delta = delta_ms
+                                best_cand = cand
+                                match_kind = "torn-uuid"
+                if best_cand is None or best_delta is None or not match_kind:
                     continue
                 key = (best_cand["group_name"], best_cand["bot_name"])
+                recover_pair = (str(best_cand["session_id"]), tid_op)
                 bucket = agg.get(key)
                 if bucket is None:
                     agg[key] = {
@@ -2832,16 +3418,24 @@ def _check_group_reply_swallowed(
                         "bot_id": best_cand["bot_id"],
                         "bot_folder": best_cand["bot_folder"],
                         "bot_name": best_cand["bot_name"],
+                        "session_id": best_cand["session_id"],
                         "count": 1,
                         "latest_ts_ms": best_cand["created_ms"],
                         "max_prose_chars": prose_len,
                         "min_delta_ms": best_delta,
                         "max_delta_ms": best_delta,
+                        "match_kinds": {match_kind},
+                        "recover_pairs": [recover_pair],
                     }
                 else:
                     bucket["count"] += 1
+                    bucket["match_kinds"].add(match_kind)
+                    if recover_pair not in bucket["recover_pairs"] and len(bucket["recover_pairs"]) < 6:
+                        bucket["recover_pairs"].append(recover_pair)
                     if best_cand["created_ms"] > bucket["latest_ts_ms"]:
                         bucket["latest_ts_ms"] = best_cand["created_ms"]
+                        bucket["session_id"] = best_cand["session_id"]
+                        bucket["bot_folder"] = best_cand["bot_folder"]
                     if prose_len > bucket["max_prose_chars"]:
                         bucket["max_prose_chars"] = prose_len
                     if best_delta < bucket["min_delta_ms"]:
@@ -2887,6 +3481,49 @@ def _check_group_reply_swallowed(
             delta_str = f"+{min_d}ms" if min_d == max_d else f"+{min_d}ms~+{max_d}ms"
             cnt = item["count"]
             max_chars = item["max_prose_chars"]
+            torn = "torn-uuid" in item.get("match_kinds", set())
+            pairs = list(item.get("recover_pairs") or [])
+            session_for_cmd = str(item.get("session_id") or "")
+            ops_for_session = [op for sid, op in pairs if sid == session_for_cmd]
+            if not ops_for_session and pairs:
+                session_for_cmd = str(pairs[0][0])
+                ops_for_session = [op for sid, op in pairs if sid == session_for_cmd]
+            recover_cmd = _format_recover_reply_command(session_for_cmd, ops_for_session)
+            jump_cmd = _format_jump_chat_command(session_for_cmd, str(item.get("bot_folder") or ""))
+            copy_commands: list[dict[str, str]] = []
+            if recover_cmd:
+                copy_commands.append(
+                    {
+                        "id": "recover",
+                        "label": tr(lang, "复制找回指令", "Copy recover command"),
+                        "text": recover_cmd,
+                    }
+                )
+            if jump_cmd:
+                copy_commands.append(
+                    {
+                        "id": "jump",
+                        "label": tr(lang, "复制直跳指令", "Copy jump command"),
+                        "text": jump_cmd,
+                    }
+                )
+            safe_summary = tr(
+                lang,
+                f"{safe_bname} · {cnt} 条房间回复缺失 · 最长 {max_chars} 字符 · {delta_str}",
+                f"{safe_bname} · {cnt} missing room reply(ies) · max {max_chars} chars · {delta_str}",
+            )
+            if torn:
+                evidence = tr(
+                    lang,
+                    f"近 6h 命中 {cnt} 次（最新 {latest_str}），正文最长 {max_chars} 字符，偏差 {delta_str}（reply=null 但 journal 已落盘，疑为操作 UUID 撕裂）。",
+                    f"{cnt} hit(s) in 6h (latest {latest_str}), max prose {max_chars} chars, delta {delta_str} (reply=null despite persisted journal prose; likely operation UUID mismatch).",
+                )
+            else:
+                evidence = tr(
+                    lang,
+                    f"近 6h 命中 {cnt} 次（最新 {latest_str}），正文最长 {max_chars} 字符，偏差 {delta_str}（同一 operation id 的 journal 已有完成文本，房间 reply 仍为空）。",
+                    f"{cnt} hit(s) in 6h (latest {latest_str}), max prose {max_chars} chars, delta {delta_str} (journal has completed text for the same operation id, but the room reply is empty).",
+                )
 
             findings.append(
                 {
@@ -2898,11 +3535,7 @@ def _check_group_reply_swallowed(
                         f"群聊「{safe_gname}」{safe_bname} 近 6h 有 {cnt} 条回复疑被吞",
                         f'Group "{safe_gname}": {safe_bname} had {cnt} swallowed reply turn(s) in 6h',
                     ),
-                    "evidence": tr(
-                        lang,
-                        f"近 6h 命中 {cnt} 次（最新 {latest_str}），正文最长 {max_chars} 字符，偏差 {delta_str}（reply=null 但 journal 已落盘，疑为操作 UUID 撕裂）。",
-                        f"{cnt} hit(s) in 6h (latest {latest_str}), max prose {max_chars} chars, delta {delta_str} (reply=null despite persisted journal prose; likely operation UUID mismatch).",
-                    ),
+                    "evidence": evidence,
                     "fixable": False,
                     "fixAction": None,
                     "fixLabel": None,
@@ -2914,19 +3547,23 @@ def _check_group_reply_swallowed(
                     ),
                     "hint": tr(
                         lang,
-                        "Orca 自己的问题，Doctor 修不了；需要时复制匿名报告发给 Orca",
-                        "An Orca-side bug Doctor cannot fix; copy the anonymized report for Orca if needed",
+                        "可复制找回指令或直跳指令；匿名 Issue 草稿不含原文",
+                        "Copy a recover or jump command; the anonymized issue draft has no message text",
                     ),
-                    "summary": tr(
-                        lang,
-                        f"群聊「{safe_gname}」{safe_bname}：近 6h {cnt} 次，最新 {latest_str[11:16]}",
-                        f'Group "{safe_gname}" {safe_bname}: {cnt} in 6h, latest {latest_str[11:16]}',
-                    ),
+                    "summary": safe_summary,
+                    "safeSummary": safe_summary,
+                    "botName": safe_bname,
+                    "copyCommands": copy_commands,
                     "steps": [
                         tr(
                             lang,
                             "Bot 已写好回复，但 Orca 没把它显示到群里；Doctor 无法修复这个写回问题",
                             "The bot wrote its reply but Orca did not show it in the group; Doctor cannot repair this write-back",
+                        ),
+                        tr(
+                            lang,
+                            "复制找回指令可在本机只读打印已落盘原文；复制直跳指令可打开该 Bot 的会话。两边都不把原文放进体检结果",
+                            "The recover command prints the landed text locally, read-only. The jump command opens that bot chat. Neither command stores the text in the audit result",
                         ),
                         tr(
                             lang,
@@ -3076,6 +3713,11 @@ def _check_soul_and_groups(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
     )
     findings.extend(swallowed_findings)
     details.extend(swallowed_details)
+    unposted_findings, unposted_details = _check_unposted_reply_intents(
+        paths, lang, group_names, id_to_folder, id_to_name, swallowed_findings
+    )
+    findings.extend(unposted_findings)
+    details.extend(unposted_details)
 
     dim_status = "ok" if not findings else "warning"
     summary = (
@@ -4175,7 +4817,8 @@ def _finalize_optimizer_with_process(
         score -= 8
 
     idle_repos = int(metrics.get("idleRepoCount") or 0)
-    if idle_repos > 0:
+    native_cleanup = metrics.get("nativeDiskCleanup") if isinstance(metrics.get("nativeDiskCleanup"), dict) else {}
+    if idle_repos > 0 and not native_cleanup.get("active"):
         score -= min(10, idle_repos * 3)
 
     if _safe_float(metrics.get("rotatedLogMb")) >= 5.0:
@@ -4322,6 +4965,9 @@ def _collect_performance_optimizer(
     rotated_log_bytes = sum(int(x.get("sizeBytes") or 0) for x in reclaim_files)
     rotated_log_mb = round(rotated_log_bytes / 1048576.0, 2)
 
+    native_cleanup = _orca_native_disk_cleanup_active()
+    folded_stale = 0
+    folded_cleanup = 0
     auto_actions: list[dict[str, Any]] = []
     if reclaim_files:
         auto_actions.append(
@@ -4341,24 +4987,27 @@ def _collect_performance_optimizer(
         )
 
     if stale_repos:
-        sample_txt = ", ".join(f"{r['displayName']} ({r['inactiveDays']}d)" for r in stale_repos[:3])
-        if len(stale_repos) > 3:
-            sample_txt += f" +{len(stale_repos) - 3}"
-        auto_actions.append(
-            {
-                "id": "hide_stale_repos",
-                "action": "hide_stale_repos:auto",
-                "title": tr(lang, "侧栏隐藏长期闲置 Git 仓库", "Hide stale clean Git repos from sidebar"),
-                "detail": tr(
-                    lang,
-                    f"{len(stale_repos)} 个超过 14 天未提交且无未提交改动的仓库：{sample_txt}（减少 git 轮询，可随时 unhide 恢复）",
-                    f"{len(stale_repos)} clean repo(s) inactive ≥14d: {sample_txt} (cuts git polling; reversible via unhide)",
-                ),
-                "count": len(stale_repos),
-                "reclaimMb": 0.0,
-                "reversible": True,
-            }
-        )
+        if native_cleanup:
+            folded_stale = len(stale_repos)
+        else:
+            sample_txt = ", ".join(f"{r['displayName']} ({r['inactiveDays']}d)" for r in stale_repos[:3])
+            if len(stale_repos) > 3:
+                sample_txt += f" +{len(stale_repos) - 3}"
+            auto_actions.append(
+                {
+                    "id": "hide_stale_repos",
+                    "action": "hide_stale_repos:auto",
+                    "title": tr(lang, "侧栏隐藏长期闲置 Git 仓库", "Hide stale clean Git repos from sidebar"),
+                    "detail": tr(
+                        lang,
+                        f"{len(stale_repos)} 个超过 14 天未提交且无未提交改动的仓库：{sample_txt}（减少 git 轮询，可随时 unhide 恢复）",
+                        f"{len(stale_repos)} clean repo(s) inactive ≥14d: {sample_txt} (cuts git polling; reversible via unhide)",
+                    ),
+                    "count": len(stale_repos),
+                    "reclaimMb": 0.0,
+                    "reversible": True,
+                }
+            )
 
     if releasable_workers:
         auto_actions.append(
@@ -4378,22 +5027,25 @@ def _collect_performance_optimizer(
         )
 
     if cleanup_info["count"] > 0:
-        names_txt = ", ".join(cleanup_info["names"])
-        auto_actions.append(
-            {
-                "id": "run_workspace_cleanup",
-                "action": "run_workspace_cleanup:auto",
-                "title": tr(lang, "清理符合规则的过期 Worktree", "Run eligible workspace worktree cleanup"),
-                "detail": tr(
-                    lang,
-                    f"{cleanup_info['count']} 个待清理工作区（约 {cleanup_info['reclaimMb']:.1f} MB）：{names_txt}",
-                    f"{cleanup_info['count']} eligible worktree(s) (~{cleanup_info['reclaimMb']:.1f} MB): {names_txt}",
-                ),
-                "count": cleanup_info["count"],
-                "reclaimMb": cleanup_info["reclaimMb"],
-                "reversible": False,
-            }
-        )
+        if native_cleanup:
+            folded_cleanup = int(cleanup_info["count"])
+        else:
+            names_txt = ", ".join(cleanup_info["names"])
+            auto_actions.append(
+                {
+                    "id": "run_workspace_cleanup",
+                    "action": "run_workspace_cleanup:auto",
+                    "title": tr(lang, "清理符合规则的过期 Worktree", "Run eligible workspace worktree cleanup"),
+                    "detail": tr(
+                        lang,
+                        f"{cleanup_info['count']} 个待清理工作区（约 {cleanup_info['reclaimMb']:.1f} MB）：{names_txt}",
+                        f"{cleanup_info['count']} eligible worktree(s) (~{cleanup_info['reclaimMb']:.1f} MB): {names_txt}",
+                    ),
+                    "count": cleanup_info["count"],
+                    "reclaimMb": cleanup_info["reclaimMb"],
+                    "reversible": False,
+                }
+            )
 
     if reapable_orphans:
         orphan_mb = round(sum(_safe_float(o.get("rssMb")) for o in reapable_orphans), 1)
@@ -4538,6 +5190,21 @@ def _collect_performance_optimizer(
             "mainMb": 0.0,
             "rendererMb": 0.0,
             "idleRepoCount": len(stale_repos),
+            "nativeDiskCleanup": {
+                "active": native_cleanup,
+                "orcaVersion": _read_orca_app_version(),
+                "foldedStaleRepos": folded_stale,
+                "foldedCleanupCount": folded_cleanup,
+                "note": (
+                    tr(
+                        lang,
+                        f"已折叠 {folded_stale} 个闲置仓库与 {folded_cleanup} 个工作区清理项，由 Orca v1.4.308+ Easier disk cleanup 承接",
+                        f"Folded {folded_stale} stale repo(s) and {folded_cleanup} workspace cleanup item(s); Orca v1.4.308+ Easier disk cleanup owns them",
+                    )
+                    if native_cleanup and (folded_stale or folded_cleanup)
+                    else ""
+                ),
+            },
             "rotatedLogMb": rotated_log_mb,
             "releasableWorkerCount": len(releasable_workers),
         },
@@ -5606,13 +6273,14 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         _, active_wt_paths, active_repo_ids = _extract_active_worktree_sets(wt_res if ok_wt else None)
 
         pending_actions: list[str] = []
+        native_cleanup = _orca_native_disk_cleanup_active()
         if _collect_reclaimable_files(paths):
             pending_actions.append("trim_rotated_logs:auto")
-        if _collect_stale_git_repos(paths, active_wt_paths, active_repo_ids, stale_days=14):
+        if not native_cleanup and _collect_stale_git_repos(paths, active_wt_paths, active_repo_ids, stale_days=14):
             pending_actions.append("hide_stale_repos:auto")
         if _collect_releasable_workers(paths):
             pending_actions.append("release_settled_workers:auto")
-        if _collect_cleanup_candidates(paths)["count"] > 0:
+        if not native_cleanup and _collect_cleanup_candidates(paths)["count"] > 0:
             pending_actions.append("run_workspace_cleanup:auto")
         if _collect_reapable_orphan_pids(paths):
             pending_actions.append("sweep_orphan_mcps:auto")
@@ -5722,6 +6390,14 @@ def main() -> int:
     p_ins.add_argument("--decompress-tools", type=int, default=3)
     p_ins.add_argument("--json", action="store_true")
 
+    p_rec = sub.add_parser(
+        "recover-reply",
+        help="Read-only print of assistant text that landed in a member journal but not in the group room.",
+    )
+    p_rec.add_argument("--session", required=True, help="Member session id")
+    p_rec.add_argument("--operation", action="append", required=True, help="Operation id to recover (repeatable)")
+    p_rec.add_argument("--json", action="store_true")
+
     p_fix = sub.add_parser("fix", help="Apply an allowlisted safe self-healing fix.")
     p_fix.add_argument("--action", required=True, help="Allowlisted <kind>:<target> action.")
     p_fix.add_argument("--lang", choices=["zh", "en"], default="zh", help="Output language (zh or en).")
@@ -5752,6 +6428,18 @@ def main() -> int:
     if args.cmd == "inspect-chat":
         res = run_inspect_chat(paths, args.bot, args.session, limit=args.limit, decompress_tools=args.decompress_tools)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "recover-reply":
+        res = run_recover_reply(paths, str(args.session), [str(op) for op in (args.operation or [])])
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif not res.get("ok"):
+            print(res.get("message") or "recover failed")
+        else:
+            for item in res.get("items") or []:
+                print(f"# session={args.session} operation={item.get('operationId')} chars={item.get('chars')}")
+                print(item.get("text") or "")
         return 0 if res.get("ok") else 1
 
     if args.cmd == "fix":

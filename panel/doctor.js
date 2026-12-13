@@ -136,6 +136,9 @@ const I18N = {
     copyIssue: '复制 Issue 草稿',
     stepsCopied: '已复制处理步骤。',
     issueCopied: '已复制匿名 Issue 草稿，可提交至 Orca 官方反馈渠道。',
+    cmdCopied: '已复制命令。',
+    botBlobSplit: (textKb, zstdKb, plainKb) => `文本 ${textKb} KB · zstd ${zstdKb} KB · 明文工具 ${plainKb} KB`,
+    lostReplyLine: (bot, n, kb) => `${bot} · ${n} 条回复未落地 · 摘录 ${kb} KB`,
     copyFallback: '剪贴板不可用，请手动复制：',
     groupCount: (n) => `${n} 项`,
     tierLater: (n) => `可稍后处理（${n}）`,
@@ -321,6 +324,9 @@ const I18N = {
     copyIssue: 'Copy issue draft',
     stepsCopied: 'Steps copied.',
     issueCopied: 'Anonymized issue draft copied.',
+    cmdCopied: 'Command copied.',
+    botBlobSplit: (textKb, zstdKb, plainKb) => `text ${textKb} KB · zstd ${zstdKb} KB · plain tools ${plainKb} KB`,
+    lostReplyLine: (bot, n, kb) => `${bot} · ${n} unposted · excerpt ${kb} KB`,
     copyFallback: 'Clipboard unavailable; copy manually:',
     groupCount: (n) => `${n} items`,
     tierLater: (n) => `Can wait (${n})`,
@@ -926,6 +932,19 @@ function rowsHtml(g, maxRows) {
     </ul>`
 }
 
+function copyCommandsOf(g) {
+  const out = []
+  const seen = new Set()
+  for (const f of g.items || []) {
+    for (const cmd of f.copyCommands || []) {
+      if (!cmd || typeof cmd.text !== 'string' || !cmd.text || seen.has(cmd.text)) continue
+      seen.add(cmd.text)
+      out.push(cmd)
+    }
+  }
+  return out
+}
+
 function detailsHtml(g, snap, label, openByDefault) {
   const dict = t()
   const steps = mergeGroupSteps(g.items)
@@ -934,7 +953,14 @@ function detailsHtml(g, snap, label, openByDefault) {
   const failHint = consult.consultFailMsg
     ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consult.consultFailMsg))}</span>`
     : ''
+  const copyCmdBtns = copyCommandsOf(g)
+    .map(
+      (cmd) =>
+        `<button type="button" class="btn" data-copy-cmd="${escapeHtml(cmd.text)}">${escapeHtml(cmd.label || dict.cmdCopied)}</button>`,
+    )
+    .join('')
   const buttons = [
+    copyCmdBtns,
     steps.length > 1 ? `<button type="button" class="btn" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
     issueDraft ? `<button type="button" class="btn" data-copy-issue="${escapeHtml(g.key)}">${escapeHtml(dict.copyIssue)}</button>` : '',
     consult.actionHtml,
@@ -968,6 +994,17 @@ function dismissBtnHtml(g) {
   return `<button type="button" class="btn btn-ghost" data-dismiss-ids="${escapeHtml(ids.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissBtn)}</button>`
 }
 
+function lostReplyHtml(g) {
+  const dict = t()
+  const lost = g.lead && g.lead.lostReply
+  if (!lost || !lost.latest) return ''
+  const kb = Number(lost.latest.excerptKb)
+  if (!Number.isFinite(kb)) return ''
+  const bot = String(lost.latest.botName || g.lead.botName || '')
+  const count = Number(lost.missingReplyCount || 1)
+  return `<p class="tri-hint">${escapeHtml(dict.lostReplyLine(bot, count, kb.toFixed(1)))}</p>`
+}
+
 function renderYouCard(g, snap) {
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
@@ -983,6 +1020,7 @@ function renderYouCard(g, snap) {
         ${dismissBtnHtml(g)}
       </div>
       ${g.lead.hint || metricLine ? `<p class="tri-hint">${escapeHtml(g.lead.hint || '')}${metricLine}</p>` : ''}
+      ${g.items.length === 1 ? lostReplyHtml(g) : ''}
       ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
       ${detailsHtml(g, snap, dict.more, isOpen)}
     </article>`
@@ -1012,6 +1050,7 @@ function renderLaterTier(tri, snap) {
             <span class="tri-later-actions">${fixHtml}${dismissBtnHtml(g)}</span>
           </div>
           ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
+          ${g.items.length === 1 ? lostReplyHtml(g) : ''}
           ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
           ${detailsHtml(g, snap, dict.more, isOpen)}
         </div>`
@@ -1352,6 +1391,11 @@ function renderBotChatsChart(snap) {
             </span>
             <span class="bot-metric">${escapeHtml(dict.botMetric(Number(b.kb || 0).toFixed(1), b.items))}</span>
           </div>
+          ${
+            Number(b.zstdKb) > 0 || Number(b.textBlobKb) > 0
+              ? `<div class="bot-split">${escapeHtml(dict.botBlobSplit(Number(b.payloadKb || 0).toFixed(1), Number(b.zstdKb || 0).toFixed(1), Number(b.textBlobKb || 0).toFixed(1)))}</div>`
+              : ''
+          }
           <div class="bot-track">
             <div class="bot-fill" style="width:${fillPct}%"></div>
             <div class="bot-thresh-tick" style="left:${tickPct}%" title="${escapeHtml(dict.botLimitTip(b.errKb))}"></div>
@@ -1669,7 +1713,12 @@ function renderOptimizerSettings(snap) {
       okCnt > 0
         ? `<p class="opt-settings-ok-note">${escapeHtml(warnCnt > 0 ? dict.optSettingsOtherOk(okCnt) : dict.optSettingsAllOk(okCnt))}</p>`
         : ''
-    settingsListEl.innerHTML = warnHtml + okNoteHtml
+    const native = opt?.metrics?.nativeDiskCleanup
+    const nativeHtml =
+      native?.active && native.note
+        ? `<p class="opt-settings-ok-note">${escapeHtml(native.note)}</p>`
+        : ''
+    settingsListEl.innerHTML = nativeHtml + warnHtml + okNoteHtml
   }
 }
 
@@ -1790,7 +1839,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.4.5'
+    const ver = snap.pluginVersion || '1.5.0'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -2305,6 +2354,11 @@ $('findingsBody')?.addEventListener('click', (e) => {
   const restoreBtn = e.target.closest('[data-restore-dismissed]')
   if (restoreBtn) {
     void doRestoreDismissed()
+    return
+  }
+  const copyCmdBtn = e.target.closest('[data-copy-cmd]')
+  if (copyCmdBtn && copyCmdBtn.dataset.copyCmd) {
+    void copyQuiet(copyCmdBtn.dataset.copyCmd, t().cmdCopied)
     return
   }
   const copyStepsBtn = e.target.closest('[data-copy-steps]')

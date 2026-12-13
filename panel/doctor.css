@@ -1441,6 +1441,12 @@ html[data-skin="carbon"] .seg-tab.is-active {
   color: var(--text-2);
   white-space: nowrap;
 }
+.bot-split {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  margin: -1px 0 3px;
+}
 .bot-row.is-warning .bot-metric,
 .bot-row.is-error .bot-metric {
   color: var(--warn);

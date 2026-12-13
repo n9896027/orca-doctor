@@ -21,6 +21,144 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import orca_doctor_cli as cli  # noqa: E402
 
+PANEL_DIR = Path(__file__).resolve().parents[1] / "panel"
+
+# Node harness that loads the real panel/doctor.js in a bare vm context (no
+# browser, no orca API) so its pure triage/render helpers can be exercised.
+# It reports rendered HTML plus hit counts instead of asserting, keeping all
+# expectations in the Python test.
+_PANEL_RENDER_PROBE = r"""
+'use strict'
+const fs = require('node:fs')
+const vm = require('node:vm')
+
+const doctorPath = process.argv[2]
+if (!doctorPath) {
+  console.error('usage: node probe.cjs <panel/doctor.js>')
+  process.exit(2)
+}
+const source = fs.readFileSync(doctorPath, 'utf8')
+const PROSE = 'PRIVATE_PROSE_SENTINEL_DO_NOT_RENDER'
+const noop = () => {}
+const classList = { contains: () => false, toggle: noop, add: noop, remove: noop }
+
+function makeContext(language) {
+  const sandbox = {
+    document: {
+      documentElement: { classList, dataset: {}, lang: '' },
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      addEventListener: noop,
+      removeEventListener: noop,
+      visibilityState: 'visible',
+    },
+    navigator: { language },
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    console,
+    setInterval: () => 0,
+    clearInterval: noop,
+    setTimeout: noop,
+    clearTimeout: noop,
+  }
+  vm.createContext(sandbox)
+  vm.runInContext(source, sandbox, { filename: doctorPath })
+  return sandbox
+}
+
+// Mirrors the shape of a group-reply-unposted finding; `prose`/`text`/
+// `excerptText` are deliberate leak probes the panel must never print.
+function finding(id, bot, excerptKb, severity) {
+  return {
+    id,
+    dimension: 'soul_and_group_hygiene',
+    severity: severity || 'warning',
+    title: 'Group reply never landed',
+    evidence: 'Journal has finished text and the room has no posted reply row.',
+    fixable: false,
+    fixAction: null,
+    groupKey: 'group-reply-unposted',
+    groupTitle: 'Lost group replies',
+    hint: 'Copy a recover or jump command; the audit keeps the size and the owning bot only',
+    summary: bot + ' · 1 unposted · excerpt ' + excerptKb + ' KB',
+    safeSummary: bot + ' · 1 unposted · excerpt ' + excerptKb + ' KB',
+    botName: bot,
+    copyCommands: [],
+    lostReply: {
+      groupId: 'group-fixture',
+      groupName: 'Fleet Room',
+      missingReplyCount: 1,
+      latest: { sessionId: 'session-fixture', turnId: '1', excerptKb, endedAt: 1, copyCommand: '', botName: bot },
+    },
+    steps: ['The member chat has the finished text, and the room has no posted reply for it.'],
+    prose: PROSE,
+    text: PROSE,
+    excerptText: PROSE,
+  }
+}
+
+function countOf(haystack, needle) {
+  if (!needle) return 0
+  let n = 0
+  let i = haystack.indexOf(needle)
+  while (i !== -1) {
+    n += 1
+    i = haystack.indexOf(needle, i + needle.length)
+  }
+  return n
+}
+
+const out = {}
+for (const language of ['en-US', 'zh-CN']) {
+  const ctx = makeContext(language)
+  const singleTri = ctx.triageFindings({ findings: [finding('single-a', 'Fleet Bot A', 12.3)] })
+  const multiTri = ctx.triageFindings({
+    findings: [finding('multi-b', 'Fleet Bot B', 5.1), finding('multi-c', 'Fleet Bot C', 7.5)],
+  })
+  const singleLine = ctx.lostReplyHtml(singleTri.later[0])
+  const multiLines = multiTri.later.map((g) => ctx.lostReplyHtml(g))
+  const singleHtml = ctx.renderLaterTier(singleTri, {})
+  const multiHtml = ctx.renderLaterTier(multiTri, {})
+
+  const youSingleTri = ctx.triageFindings({ findings: [finding('you-single', 'Fleet Bot D', 3.2, 'error')] })
+  const youMultiTri = ctx.triageFindings({
+    findings: [finding('you-multi-e', 'Fleet Bot E', 2.5, 'error'), finding('you-multi-f', 'Fleet Bot F', 4.8, 'error')],
+  })
+  const youSingleLine = ctx.lostReplyHtml(youSingleTri.you[0])
+  const youMultiLines = youMultiTri.you.map((g) => ctx.lostReplyHtml(g))
+  const youSingleHtml = ctx.renderYouCard(youSingleTri.you[0], {})
+  const youMultiHtml = ctx.renderYouCard(youMultiTri.you[0], {})
+
+  out[language] = {
+    single: {
+      severity: singleTri.later[0] ? singleTri.later[0].severity : null,
+      youCount: singleTri.you.length,
+      laterCount: singleTri.later.length,
+      itemCount: singleTri.later[0] ? singleTri.later[0].items.length : 0,
+      line: singleLine,
+      lineHits: countOf(singleHtml, singleLine),
+      rowHits: countOf(singleHtml, 'class="tri-row-text"'),
+      html: singleHtml,
+    },
+    multi: {
+      laterCount: multiTri.later.length,
+      itemCount: multiTri.later.reduce((s, g) => s + g.items.length, 0),
+      lines: multiLines,
+      lineHits: multiLines.map((line) => countOf(multiHtml, line)),
+      rowHits: countOf(multiHtml, 'class="tri-row-text"'),
+      html: multiHtml,
+    },
+    youSingle: { line: youSingleLine, lineHits: countOf(youSingleHtml, youSingleLine), html: youSingleHtml },
+    youMulti: {
+      lines: youMultiLines,
+      lineHits: youMultiLines.map((line) => countOf(youMultiHtml, line)),
+      html: youMultiHtml,
+    },
+    proseSentinel: PROSE,
+  }
+}
+process.stdout.write(JSON.stringify(out))
+"""
+
 
 class TestOrcaDoctorCli(unittest.TestCase):
     def test_privacy_path_guard_and_redaction(self) -> None:
@@ -521,6 +659,57 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(len(hide_calls), 1)
             self.assertIn("id:id-stale-clean", hide_calls[0])
 
+    def test_native_disk_cleanup_folds_stale_repos_and_workspace_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            stale = [{"id": "id-old", "displayName": "old-repo", "inactiveDays": 30, "path": "/tmp/old"}]
+            cleanup = {"count": 2, "reclaimMb": 4.0, "names": ["demo/wt"]}
+
+            def collect(ver: str) -> dict:
+                with mock.patch.object(cli, "_read_orca_app_version", return_value=ver), mock.patch.object(
+                    cli, "_collect_stale_git_repos", return_value=stale
+                ), mock.patch.object(
+                    cli, "_collect_cleanup_candidates", return_value=cleanup
+                ), mock.patch.object(cli, "_collect_reclaimable_files", return_value=[]), mock.patch.object(
+                    cli, "_collect_releasable_workers", return_value=[]
+                ), mock.patch.object(cli, "_collect_reapable_orphan_pids", return_value=[]):
+                    return cli._collect_performance_optimizer(paths, lang="en")
+
+            folded = collect("1.4.308")
+            folded_ids = {a["id"] for a in folded["autoActions"]}
+            self.assertNotIn("hide_stale_repos", folded_ids)
+            self.assertNotIn("run_workspace_cleanup", folded_ids)
+            note = folded["metrics"]["nativeDiskCleanup"]
+            self.assertTrue(note["active"])
+            self.assertEqual(note["foldedStaleRepos"], 1)
+            self.assertEqual(note["foldedCleanupCount"], 2)
+            self.assertIn("1.4.308", note["note"])
+
+            legacy = collect("1.4.307")
+            legacy_ids = {a["id"] for a in legacy["autoActions"]}
+            self.assertIn("hide_stale_repos", legacy_ids)
+            self.assertIn("run_workspace_cleanup", legacy_ids)
+            self.assertFalse(legacy["metrics"]["nativeDiskCleanup"]["active"])
+
+            with mock.patch.object(cli, "_orca_native_disk_cleanup_active", return_value=True), mock.patch.object(
+                cli, "_collect_stale_git_repos", return_value=stale
+            ), mock.patch.object(cli, "_collect_cleanup_candidates", return_value=cleanup), mock.patch.object(
+                cli, "_collect_reclaimable_files", return_value=[]
+            ), mock.patch.object(cli, "_collect_releasable_workers", return_value=[]), mock.patch.object(
+                cli, "_collect_reapable_orphan_pids", return_value=[]
+            ), mock.patch.object(cli, "_run_orca_json", return_value=(True, {"worktrees": []}, "")):
+                skipped = cli.run_fix(paths, "optimize_all:safe", lang="en")
+            self.assertTrue(skipped["ok"])
+            self.assertEqual(skipped["steps"], [])
+
     def test_optimize_all_safe_aggregates_and_rejects_invalid_target(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -835,7 +1024,8 @@ class TestOrcaDoctorCli(unittest.TestCase):
                     ("sid-mail", 1, f"legacy:{recent_ts + 1015}-bbbbbbbbbbbbbbbb", prose_long),
                     ("sid-noreply", 1, f"legacy:{recent_ts + 2010}-cccccccccccccccc", prose_noreply),
                     ("sid-stale", 1, f"legacy:{stale_ts + 20}-dddddddddddddddd", prose_long),
-                    ("sid-same-uuid", 1, f"legacy:{op_same_uuid}", prose_long),
+                    # Same operation id with short prose stays quiet. Long same-op text is covered separately.
+                    ("sid-same-uuid", 1, f"legacy:{op_same_uuid}", prose_short),
                     ("sid-too-late", 1, f"legacy:{recent_ts + 4000 + 5001}-eeeeeeeeeeeeeeee", prose_long),
                     ("sid-short", 1, f"legacy:{recent_ts + 5015}-ffffffffffffffff", prose_short),
                     ("sid-err", 1, f"legacy:{recent_ts + 6015}-1111111111111111", prose_long),
@@ -1005,6 +1195,212 @@ class TestOrcaDoctorCli(unittest.TestCase):
             snap = cli.run_audit(paths, lang="en", include_fleet=False)
             self.assertEqual(len(snap["dimensions"]), 7)
             self.assertFalse(any(f["id"].startswith("group-reply-swallowed-") for f in snap["findings"]))
+
+    def test_group_reply_lost_same_operation_offers_commands_without_leaking_prose(self) -> None:
+        now_ms = int(time.time() * 1000)
+        created = now_ms - 15 * 60 * 1000
+        op = f"{created}-abcdefabcdefabcd"
+        secret = "PRIVATE_LOST_REPLY_SENTINEL_SHOULD_NOT_ENTER_THE_AUDIT"
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_swallowed_fixture(
+                Path(td),
+                profile_bots=[{"id": "bot-9", "name": "Fleet Bot", "folder": "fleet-bot"}],
+                groups=[("grp-9", {"name": "Fleet Room", "replyMode": "coordinator", "members": []})],
+                messages=[
+                    (
+                        30,
+                        "msg-9",
+                        "grp-9",
+                        {
+                            "groupId": "grp-9",
+                            "createdAt": created,
+                            "turns": [
+                                {
+                                    "botId": "bot-9",
+                                    "botName": "Fleet Bot",
+                                    "sessionId": "sid-fleet",
+                                    "operationId": op,
+                                    "outcome": "success",
+                                }
+                            ],
+                        },
+                    )
+                ],
+                journal_rows=[
+                    (
+                        "sid-fleet",
+                        1,
+                        f"legacy:{op}",
+                        json.dumps({"body": {"text": secret}}),
+                    )
+                ],
+            )
+            _dim, findings = cli._check_soul_and_groups(paths, lang="en")
+            self.assertEqual(len(findings), 1)
+            found = findings[0]
+            self.assertEqual(found["botName"], "Fleet Bot")
+            self.assertIn("Fleet Bot", found["safeSummary"])
+            self.assertIn("missing room reply", found["safeSummary"])
+            self.assertNotIn(secret, found["safeSummary"])
+            cmds = {c["id"]: c["text"] for c in found["copyCommands"]}
+            self.assertIn("recover-reply", cmds["recover"])
+            self.assertIn("--session sid-fleet", cmds["recover"])
+            self.assertIn(f"--operation {op}", cmds["recover"])
+            self.assertEqual(cmds["jump"], "orca bot chats open sid-fleet --bot fleet-bot --focus")
+            serialized = json.dumps(findings, ensure_ascii=False)
+            self.assertNotIn(secret, serialized)
+            recovered = cli.run_recover_reply(paths, "sid-fleet", [op])
+            self.assertTrue(recovered["ok"])
+            self.assertEqual(recovered["items"][0]["text"], secret)
+
+    def test_unposted_reply_intent_compares_posted_rows_and_hides_prose(self) -> None:
+        now_ms = int(time.time() * 1000)
+        recent = now_ms - 15 * 60 * 1000
+        stale = now_ms - 7 * 3600 * 1000
+        secret = "PRIVATE_UNPOSTED_REPLY_SENTINEL_SHOULD_NOT_ENTER_THE_AUDIT"
+        long_prose = json.dumps({"body": {"text": secret + " and enough characters to pass the minimum."}})
+        short_prose = json.dumps({"body": {"text": "short"}})
+        noreply = json.dumps({"body": {"text": "NO_REPLY"}})
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bots").mkdir()
+            (root / "logs").mkdir()
+            prof = root / "profiles" / "local-default"
+            prof.mkdir(parents=True)
+            p_conn = sqlite3.connect(prof / "profile-state.db")
+            p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+            p_conn.execute(
+                "INSERT INTO profile_state_documents VALUES ('bots', ?)",
+                (
+                    json.dumps(
+                        [{"id": "bot-9", "name": "Fleet Bot", "folder": "fleet-bot", "agent": "codex"}]
+                    ),
+                ),
+            )
+            p_conn.commit()
+            p_conn.close()
+
+            o_conn = sqlite3.connect(root / "orchestration.db")
+            o_conn.execute("CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT)")
+            o_conn.execute(
+                "INSERT INTO bot_groups VALUES (?, ?)",
+                (
+                    "grp-9",
+                    json.dumps(
+                        {
+                            "name": "Fleet Room",
+                            "replyMode": "coordinator",
+                            "members": [{"botId": "bot-9", "sessionId": "sid-fleet"}],
+                        }
+                    ),
+                ),
+            )
+            o_conn.execute(
+                "CREATE TABLE bot_group_messages (sequence INTEGER, id TEXT, group_id TEXT, record TEXT)"
+            )
+            o_conn.execute(
+                """
+                CREATE TABLE bot_group_reply_intents (
+                    reply_order INTEGER PRIMARY KEY,
+                    session_id TEXT,
+                    turn_id TEXT,
+                    group_id TEXT,
+                    thread_id TEXT,
+                    after_sequence INTEGER,
+                    ended_at INTEGER
+                )
+                """
+            )
+            o_conn.execute(
+                """
+                CREATE TABLE bot_group_posted_replies (
+                    id INTEGER PRIMARY KEY,
+                    operation_id TEXT,
+                    message_id TEXT,
+                    group_id TEXT,
+                    thread_id TEXT,
+                    after_sequence INTEGER,
+                    reply_order INTEGER,
+                    turn_excerpt TEXT,
+                    reply_tie INTEGER
+                )
+                """
+            )
+            o_conn.executemany(
+                "INSERT INTO bot_group_reply_intents VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (1001, "sid-fleet", "turn-fleet-1", "grp-9", None, 20, recent),
+                    (1002, "sid-landed", "turn-landed", "grp-9", None, 21, recent),
+                    (1003, "sid-inflight", "turn-inflight", "grp-9", None, 22, 0),
+                    (1004, "sid-stale", "turn-stale", "grp-9", None, 23, stale),
+                    (1005, "sid-noreply", "turn-noreply", "grp-9", None, 24, recent),
+                    (1006, "sid-short", "turn-short", "grp-9", None, 25, recent),
+                ],
+            )
+            o_conn.execute(
+                "INSERT INTO bot_group_posted_replies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (1, "op-landed", "msg-landed", "grp-9", "", 21, 1002, "", None),
+            )
+            o_conn.commit()
+            o_conn.close()
+
+            s_conn = sqlite3.connect(root / "agent-session-domain.db")
+            s_conn.execute(
+                """
+                CREATE TABLE journal_items (
+                    session_id TEXT,
+                    assistant_prose INTEGER,
+                    turn_item_id TEXT,
+                    turn_id TEXT,
+                    payload_json TEXT
+                )
+                """
+            )
+            s_conn.executemany(
+                "INSERT INTO journal_items VALUES (?, 1, ?, ?, ?)",
+                [
+                    ("sid-fleet", "turn-fleet-1", "turn-fleet-1", long_prose),
+                    ("sid-landed", "turn-landed", "turn-landed", long_prose),
+                    ("sid-inflight", "turn-inflight", "turn-inflight", long_prose),
+                    ("sid-stale", "turn-stale", "turn-stale", long_prose),
+                    ("sid-noreply", "turn-noreply", "turn-noreply", noreply),
+                    ("sid-short", "turn-short", "turn-short", short_prose),
+                ],
+            )
+            s_conn.commit()
+            s_conn.close()
+
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            _dim, findings = cli._check_soul_and_groups(paths, lang="en")
+            lost = [f for f in findings if str(f["id"]).startswith("group-reply-unposted-")]
+            self.assertEqual(len(lost), 1)
+            found = lost[0]
+            self.assertEqual(found["botName"], "Fleet Bot")
+            self.assertEqual(found["lostReply"]["missingReplyCount"], 1)
+            self.assertEqual(found["lostReply"]["groupId"], "grp-9")
+            self.assertEqual(found["lostReply"]["latest"]["sessionId"], "sid-fleet")
+            self.assertEqual(found["lostReply"]["latest"]["turnId"], "turn-fleet-1")
+            self.assertGreater(found["lostReply"]["latest"]["excerptKb"], 0)
+            self.assertIn("excerpt", found["safeSummary"])
+            self.assertNotIn(secret, found["safeSummary"])
+            cmds = {c["id"]: c["text"] for c in found["copyCommands"]}
+            self.assertIn("--session sid-fleet", cmds["recover"])
+            self.assertIn("--operation turn-fleet-1", cmds["recover"])
+            self.assertEqual(cmds["jump"], "orca bot chats open sid-fleet --bot fleet-bot --focus")
+            serialized = json.dumps(findings, ensure_ascii=False)
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn("Fleet Bot", found["issueDraft"]["title"] + found["issueDraft"]["body"])
+            self.assertNotIn("Fleet Room", found["issueDraft"]["title"] + found["issueDraft"]["body"])
+            recovered = cli.run_recover_reply(paths, "sid-fleet", ["turn-fleet-1"])
+            self.assertTrue(recovered["ok"])
+            self.assertEqual(recovered["items"][0]["text"], secret + " and enough characters to pass the minimum.")
 
     def _setup_group_bloat_fixture(
         self,
@@ -1224,6 +1620,68 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(gchats[0]["blobKb"], 1200.0)
             self.assertEqual(gchats[-1]["kb"], 500.0)
             self.assertEqual(gchats[-1]["status"], "ok")
+
+    def test_home_chat_bloat_ranks_text_against_zstd_and_copies_new_chat(self) -> None:
+        secret = "HOME_BLOB_SECRET_MUST_NOT_LEAK"
+        payload = json.dumps({"text": secret + ("x" * 40)})
+        zstd_blob = b"\x28\xb5\x2f\xfd" + (b"z" * (500 * 1024))
+        plain_blob = b"tool-plain" + (b"p" * (30 * 1024))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prof = root / "profiles" / "local-default"
+            prof.mkdir(parents=True)
+            (root / "bots").mkdir()
+            (root / "logs").mkdir()
+            p_conn = sqlite3.connect(prof / "profile-state.db")
+            p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+            p_conn.execute(
+                "INSERT INTO profile_state_documents VALUES ('bots', ?)",
+                (
+                    json.dumps(
+                        [
+                            {
+                                "id": "bot-home",
+                                "name": "Home Bot",
+                                "folder": "home-bot",
+                                "agent": "codex",
+                                "chatSessionId": "home-sid-1",
+                            }
+                        ]
+                    ),
+                ),
+            )
+            p_conn.commit()
+            p_conn.close()
+            s_conn = sqlite3.connect(root / "agent-session-domain.db")
+            s_conn.execute("CREATE TABLE journal_items (session_id TEXT, payload_json TEXT, output_blob BLOB)")
+            s_conn.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
+            s_conn.execute("INSERT INTO journal_items VALUES (?, ?, ?)", ("home-sid-1", payload, zstd_blob))
+            s_conn.execute("INSERT INTO journal_items VALUES (?, ?, ?)", ("home-sid-1", payload, plain_blob))
+            s_conn.commit()
+            s_conn.close()
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            dim, findings, vitals = cli._check_home_chat_bloat(paths, lang="en")
+            home_findings = [f for f in findings if str(f["id"]).startswith("chat-bloat-")]
+            self.assertEqual(dim["status"], "warning")
+            self.assertEqual(len(home_findings), 1)
+            found = home_findings[0]
+            self.assertIn("zstd=", found["evidence"])
+            self.assertIn("textBlob=", found["evidence"])
+            self.assertIn("stays in history", found["steps"][0])
+            self.assertIn("orca bot new-chat --bot home-bot", found["copyCommands"][0]["text"])
+            chat = vitals["botChats"][0]
+            self.assertGreater(chat["kb"], chat["payloadKb"])
+            self.assertGreater(chat["zstdKb"], chat["textBlobKb"])
+            self.assertGreater(chat["blobShare"], 0.3)
+            serialized = json.dumps({"dim": dim, "findings": findings, "vitals": vitals}, ensure_ascii=False)
+            self.assertNotIn(secret, serialized)
 
     def test_rerun_automation_validates_id_guards_active_runs_and_reruns(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1555,7 +2013,9 @@ class TestOrcaDoctorCli(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_frozen_group_fixture(Path(td), group_name="SecretWatermelonRoom", msg_records=records)
-            findings, details = cli._check_group_frozen_payload_bloat(paths, lang="zh")
+            # Pin the verified release so this case stays an error on hosts running a newer Orca.
+            with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
+                findings, details = cli._check_group_frozen_payload_bloat(paths, lang="zh")
             self.assertEqual(len(findings), 1)
             f = findings[0]
             self.assertEqual(f["severity"], "error")
@@ -1930,6 +2390,79 @@ class TestOrcaDoctorCli(unittest.TestCase):
             dumped = json.dumps(res)
             self.assertNotIn("secret-repo", dumped)
             self.assertNotIn("countedPRs", dumped)
+
+    def test_panel_doctor_surfaces_lost_reply_summary_in_warning_tier(self) -> None:
+        """panel/doctor.js must show the lost-reply excerpt on the card face.
+
+        Regression for the v1.5.0 release-gate P1: ``lostReplyHtml(g)`` was only
+        mounted in ``renderYouCard`` (the error tier) while every
+        ``group-reply-unposted`` finding is emitted with ``severity: "warning"``
+        and therefore renders through ``renderLaterTier``.  A single-item card
+        must show the summary line once, a merged card must not repeat it on top
+        of ``rowsHtml``, and no message prose may reach the rendered HTML.
+        """
+        doctor_js = PANEL_DIR / "doctor.js"
+        self.assertTrue(doctor_js.is_file(), f"missing {doctor_js}")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required to execute panel/doctor.js")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "panel_render_probe.cjs"
+            probe.write_text(_PANEL_RENDER_PROBE, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(probe), str(doctor_js)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(proc.returncode, 0, f"panel render probe failed: {proc.stderr}")
+        report = json.loads(proc.stdout)
+        self.assertEqual(sorted(report), ["en-US", "zh-CN"])
+
+        sentinel = report["en-US"]["proseSentinel"]
+        self.assertEqual(report["zh-CN"]["proseSentinel"], sentinel)
+
+        for language, checks in report.items():
+            with self.subTest(language=language):
+                single = checks["single"]
+                # `group-reply-unposted` is a warning: triage routes it to the
+                # later tier and never to the error card.
+                self.assertEqual(single["severity"], "warning")
+                self.assertEqual(single["youCount"], 0)
+                self.assertEqual(single["laterCount"], 1)
+                self.assertEqual(single["itemCount"], 1)
+                # The expected line is the real renderer output, so the zh/en
+                # wording can never drift away from the assertion.
+                self.assertTrue(single["line"].startswith('<p class="tri-hint">'))
+                self.assertTrue(single["line"].endswith("12.3 KB</p>"))
+                self.assertEqual(single["lineHits"], 1)
+                self.assertEqual(single["rowHits"], 0)
+                self.assertNotIn("tri-rows", single["html"])
+                self.assertIn("finding-evidence-fold", single["html"])
+
+                multi = checks["multi"]
+                self.assertEqual(multi["laterCount"], 1)
+                self.assertEqual(multi["itemCount"], 2)
+                self.assertEqual(len(multi["lines"]), 1)
+                # The line still renders in isolation, so the item-count guard
+                # is what keeps a merged card from double-reporting the lead.
+                self.assertTrue(multi["lines"][0].startswith('<p class="tri-hint">'))
+                self.assertEqual(multi["lineHits"], [0])
+                self.assertEqual(multi["rowHits"], 2)
+                self.assertIn("finding-evidence-fold", multi["html"])
+
+                you_single = checks["youSingle"]
+                self.assertTrue(you_single["line"].startswith('<p class="tri-hint">'))
+                self.assertEqual(you_single["lineHits"], 1)
+
+                you_multi = checks["youMulti"]
+                self.assertEqual(len(you_multi["lines"]), 1)
+                self.assertTrue(you_multi["lines"][0].startswith('<p class="tri-hint">'))
+                self.assertEqual(you_multi["lineHits"], [0])
+
+                for surface in ("single", "multi", "youSingle", "youMulti"):
+                    self.assertNotIn(sentinel, checks[surface]["html"], f"{language} {surface} leaked prose")
 
 
 if __name__ == "__main__":

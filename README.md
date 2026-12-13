@@ -1,7 +1,7 @@
 # Doctor for Orca
 
-**Zero-token 7-dimension clinical diagnostics, 1-click safe online optimizer & read-only client settings audit, paired fleet & active workspace vitals, allowlisted self-healing, and live telemetry for [Orca](https://orca.dev).**  
-**Orca 零 Token 常驻 7 维生态体检、流畅度一键在线优化与只读设置核查、免 SSH 配对机器与重度工作区监控、白名单原子自愈及双语遥测面板。**
+**Companion SRE bay for [Orca](https://orca.dev) v1.4.308+ multi-bot fleets: zero-token diagnostics, lost group-reply recovery, Home Chat text-vs-zstd sizing, allowlisted self-healing, and a dual-skin telemetry sidebar.**  
+**Orca v1.4.308+ 多 Bot 舰队伴生 SRE 舱：零 Token 只读体检、群聊漏显找回、主聊天文本与 zstd 体积对照、白名单自愈，以及黑曜 / 碳金双皮肤遥测侧栏。**
 
 ### 一句话安装 / One-sentence install
 
@@ -18,10 +18,10 @@ Install and enable the Orca plugin n9896027/orca-doctor
 orca plugin install n9896027/orca-doctor
 ```
 
-最新正式版 / Latest release: [v1.4.5](https://github.com/n9896027/orca-doctor/releases/tag/v1.4.5)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
+最新正式版 / Latest release: [v1.5.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.5.0)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.4.5-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.5.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#material-skins--bilingual-switch--双材质皮肤与中英切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -42,11 +42,15 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.4.5 (2026-12-12)
+### What's New in v1.5.0 (2026-12-13)
+
+#### Added
+- **Lost Group Reply Inspector**: Read-only comparison of group-room turns whose `reply` is null or blank, and of finished `bot_group_reply_intents` with no matching `bot_group_posted_replies` row, against assistant text already stored in the member journal. The sidebar shows a safe summary (excerpt size and owning bot) plus copyable commands to print the text locally or open that bot chat. Audit results still omit message text.
+- **Home Chat text vs zstd ranking**: Home Chat size now includes `output_blob`. The bot list splits plain journal text, zstd tool blobs, and uncompressed tool blobs, and a bloated Home Chat offers `orca bot new-chat` (the previous chat stays in history; the session database is not deleted).
 
 #### Changed
-- **Refreshed Store & README Showcase Assets (`assets/*.png`)**: Replaced legacy `v1.1.1` screenshots (`cover.png`, `screenshot-en.png`, `screenshot-zh.png`, `screenshot-light.png`) and `orca-plugin.json` gallery captions with authentic `1600×1000` renders of the shipped Dual-Skin Precision HUD (`A1 Obsidian Halo` ⇄ `A3 Forged Carbon Gold`), showcasing human-vs-AI worktime leverage, the 7-dimension labeled micro-key inline inspector, the 4-period (`Morning / Noon / Evening / Night`) cron schedule view, and bilingual dark/light appearances.
-- **Documentation Sync**: Updated `README.md` with material-skin toggle instructions (`◆ 黑曜` / `◆ 碳金`) and a consolidated `v1.4.4–v1.4.5` capability summary alongside the release highlights.
+- **Fold overlapping disk cleanup on Orca v1.4.308+**: Generic worktree cleanup and stale-repo hiding stay in the allowlist, but on Orca v1.4.308+ they leave the one-click optimizer. Native Easier disk cleanup owns that work. Stuck external workers, stuck schedules, and orphan MCP sweeping stay.
+- **Positioning**: Doctor for Orca is the companion SRE bay for Orca v1.4.308+ multi-bot fleets. The Obsidian and Forged Carbon Gold sidebar skins stay.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
@@ -71,9 +75,9 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 | Mode | Target | Behavior & Safety Guarantee | Reversible? |
 | :--- | :--- | :--- | :--- |
 | **Online (`optimize`)** | Rotated logs & old backups (`trim_rotated_logs:auto`) | Moves `logs/*.1\|.old\|.gz` and excess `profile-state.db.backup.*` to Trash while keeping active logs and the **2 newest backups** | Yes (Trash) |
-| **Online (`optimize`)** | Stale clean Git repos (`hide_stale_repos:auto`) | Hides visible clean Git repos inactive ≥ 14 days with no active/in-progress worktrees via `orca repo hide` | Yes (`orca repo unhide`) |
+| **Online (`optimize`)** | Stale clean Git repos (`hide_stale_repos:auto`) | Hides visible clean Git repos inactive ≥ 14 days with no active/in-progress worktrees via `orca repo hide`. Folded on Orca v1.4.308+, where Easier disk cleanup owns this | Yes (`orca repo unhide`) |
 | **Online (`optimize`)** | Reclaimable workers (`release_settled_workers:auto`) | Releases settled coordinator terminals reported under `--terminal-state reclaimable` via `orca orchestration worker-release` | — |
-| **Online (`optimize`)** | Workspace cleanup (`run_workspace_cleanup:auto`) | Runs `orca workspace cleanup run` only when `preview` finds explicit `remove` candidates | Cleanup rule |
+| **Online (`optimize`)** | Workspace cleanup (`run_workspace_cleanup:auto`) | Runs `orca workspace cleanup run` only when `preview` finds explicit `remove` candidates. Folded on Orca v1.4.308+, where Easier disk cleanup owns this | Cleanup rule |
 | **Online (`optimize`)** | Orphan helpers (`sweep_orphan_mcps:auto`) | Double-checks `ppid == 1` via `ps` (never touches `Orca`, `orcad`, `Antigravity`, `T3`, `CleanNest`, window services) before `SIGTERM` | — |
 | **Read-Only Audit** | 5 Client UI/Index/Poll settings + open `unifiedTabs` | Reads `profile-state.db` (`?mode=ro`) to highlight heavy blur, unbounded AI Vault history, high idle timeouts, git-ignored scanning, auto PR polling, and ≥ 20 tabs with exact `Settings` menu paths & checklist copy | Manual in Orca UI |
 
@@ -150,6 +154,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 ### 最近更新
 
+- **`v1.5.0` 多 Bot 舰队伴生 SRE 舱**：在 Orca v1.4.308+ 上折叠通用工作区清理和闲置仓库隐藏，改由系统自带的 Easier disk cleanup 承接。新增群聊漏显找回（对照回复意图与已发布回复，侧栏只显示摘录体积和所属 Bot，可复制找回指令和直跳指令，体检结果不含原文）以及主聊天文本 / zstd 工具体积对照，并提供 `orca bot new-chat`（旧主聊天留在历史里）。僵尸外部 worker、卡死调度和孤儿 MCP 清理仍保留。侧栏继续使用黑曜与碳金两套皮肤。
 - **`v1.4.5` 商店与文档视觉焕新**：将 [cover.png](assets/cover.png)、[screenshot-zh.png](assets/screenshot-zh.png)、[screenshot-en.png](assets/screenshot-en.png)、[screenshot-light.png](assets/screenshot-light.png) 全部重制为最新 **A1 黑曜 ⇄ A3 锻造碳金** 实装界面（脱敏示范数据），同步更新 Orca 插件商店图注与双材质切换指引。
 - **`v1.4.4` 精密遥测 HUD 改版（双材质一键切换 + 原地 7 维快检 + 四时段定时视图 + 4 MiB 校准）**：重构右侧栏为精密遥测 HUD，支持顶栏一键切换并持久化 **A1 黑曜薄膜**（珠光描边 + 3D 珍珠游标尺）与 **A3 锻造碳金**（2×2 碳纤维斜纹 + 18K 黄金刻度与暗炮铜金边自愈按钮），新增只读人机工时与并行算力杠杆（如 `5.2天 → 30.6天 · 5.9×`）；顶栏升级为 **7 维明文微键 + 原地可开关快检卡**；定时面板补齐 RFC 5545 iCal `RRULE` 解析并按 **早/中/晚/夜** 轻量四时段展示忙闲峰区；对照 Orca `v1.4.305` 真实 4 MiB（4096 KB）上限校准群聊快照检测，跳过已取消自动化 run 防止假重跑告警，支持单条/全部忽略与 1.5 倍增长自动复出。
 - **`v1.4.3` 不再让「移出再加回」撑爆手机端**：Orca 移出群成员时会把它的工具记录冻结进群消息（`frozenItems`），打开群聊时不裁剪（核验至 Orca 1.4.305）。Doctor 现在先按房间预估移出后的手机首屏体积，低于 1000 KB 才建议「移出再加回」，否则改为建议新建群组；已有冻结快照只在首屏超限时报故障，旧消息翻页超限降为可稍后，并估算再聊多少条手机端会自动恢复。Orca 升级到更新版本后，首屏超限项自动降为提醒并提示复核。
@@ -164,7 +169,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 1. **零 Token 7 维自检**：不调用大模型，常规巡检全程 `?mode=ro` 只读探测（绝不直写 Orca 私有数据库或退出重启 Orca；停机切换窗口遇到无非空 `-wal` 的库时安全回退 `immutable=1`），面板打开 `15s` 实时刷新 / 后台自动降档 `60s` 省流，状态栏实时绿/黄/红灯与 5 分钟平均温度提示。
 2. **流畅度体检与一键在线优化（`v1.4.2` 纯只读合规版）**：
-   - **在线零中断 5 项安全优化（`Doctor: 1-Click Safe Optimize`）**：计算 0–100 流畅度评分并追踪标签页、`agent-session-domain.db`、AI Vault 与进程内存压力；一键安全将轮转日志与超出最新 2 份的旧库备份移入废纸篓、侧栏隐藏 ≥14 天无未提交改动的闲置 Git 仓库（可用 `orca repo unhide` 恢复）、释放官方 `reclaimable` 滞留 Worker 终端、按规则预览清理过期 worktree、二次 `ps` `ppid=1` 校验清退孤儿进程。
+   - **在线零中断安全优化（`Doctor: 1-Click Safe Optimize`）**：计算 0–100 流畅度评分并追踪标签页、`agent-session-domain.db`、AI Vault 与进程内存压力；将轮转日志与超出最新 2 份的旧库备份移入废纸篓、释放官方 `reclaimable` 滞留 Worker 终端、二次 `ps` `ppid=1` 校验清退孤儿进程。闲置 Git 仓库隐藏和过期 worktree 清理在 Orca v1.4.308 之前仍可执行；v1.4.308+ 由系统 Easier disk cleanup 承接，Doctor 不再把它们放进优化队列。
    - **6 项客户端流畅度设置只读核查**：只读核查窗口毛玻璃、AI Vault 无限历史索引、聊天停止与 Agent 休眠阈值、显示 Git 忽略文件、PR 自动刷新与标签页数；列出对应 Orca 设置菜单精确路径并支持一键复制待调清单，改完后自动变绿。
 3. **免 SSH 编队与工作区监控**：
    - 自动汇总本机 **Orca 三进程（Main / 渲染 / Helpers）**内存拆解与 Top 5 重度活跃工作区负载；
