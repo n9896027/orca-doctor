@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import { createContext, runInContext } from 'node:vm'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { DoctorSnapshot } from './protocol'
 import { appendTrendSample, avvia, computeTrend, deactivate } from './worker'
@@ -1350,4 +1354,386 @@ test('doctor.setSkin persists obsidian/carbon skin in storage and reflects in su
 
   const rescanned = await activeWorker.request('doctor.rescan')
   assert.equal(rescanned.skin, 'carbon')
+})
+
+test('audit snapshot keeps 3-layer token ledger fields', async () => {
+  const host = makeHost()
+  const snap = makeSnapshot({
+    telemetry: {
+      macHistory: [],
+      memoryBuckets: [],
+      botChats: [
+        {
+          name: 'coord-bot',
+          agent: 'antigravity',
+          items: 2,
+          kb: 4,
+          warnKb: 450,
+          errKb: 900,
+          status: 'ok',
+          forkCount: 0,
+          botId: 'coord-bot-id',
+          launchModel: 'gemini-pro-orchestrator-neon',
+          modelLabel: 'Orchestrator (Neon)',
+          launchEffort: 'medium',
+          activeModel: 'gemini-pro-orchestrator-neon',
+          activeEffort: 'medium',
+          turns24h: 4,
+          contextTokens24h: 1200,
+          peakContextTokens24h: 800,
+          tokenReportKind: 'reported',
+          mismatches: [],
+        },
+      ],
+      automations: {
+        enabledCount: 0,
+        cronCount: 0,
+        eventCount: 0,
+        onceCount: 0,
+        cronJobs: [],
+        collidingMinutes: [],
+      },
+      tokenLedgerSummary: {
+        windowHours: 24,
+        totalBotTurns24h: 4,
+        totalBotContextTokens24h: 1200,
+        totalWorkerTurns24h: 1,
+        totalWorkerContextTokens24h: 40,
+        mismatchBotCount: 0,
+        mismatchTotalCount: 0,
+      },
+      unassignedWorkers24h: [
+        { provider: 'opencode', sessions24h: 1, turns24h: 1, contextTokens24h: 40, tokenReportKind: 'estimated' },
+      ],
+      providerPools: [{ provider: 'grok', planType: 'pro', weeklyUsedPct: 1.9, accountCount: 1, status: 'ok' }],
+    },
+  })
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async () => ({ stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }),
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  const res = await activeWorker.request('doctor.snapshot')
+  assert.equal(res.telemetry?.botChats[0].modelLabel, 'Orchestrator (Neon)')
+  assert.equal(res.telemetry?.botChats[0].tokenReportKind, 'reported')
+  assert.equal(res.telemetry?.tokenLedgerSummary?.windowHours, 24)
+  assert.equal(res.telemetry?.unassignedWorkers24h?.[0].provider, 'opencode')
+  assert.equal(res.telemetry?.providerPools?.[0].provider, 'grok')
+  assert.equal((res.telemetry?.providerPools?.[0] as { email?: string }).email, undefined)
+})
+
+function renderDoctorPanel(language: string, snap: Record<string, unknown>) {
+  const panelPath = resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.js')
+  const source = readFileSync(panelPath, 'utf8')
+  const els: Record<string, ReturnType<typeof makePanelEl>> = {}
+  const sandbox = {
+    els,
+    document: {
+      documentElement: {
+        classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+        dataset: {},
+        lang: '',
+      },
+      getElementById: (id: string) => els[id] || (els[id] = makePanelEl()),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+      visibilityState: 'visible',
+    },
+    navigator: { language },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    console,
+    setInterval: () => 0,
+    clearInterval() {},
+    setTimeout() {},
+    clearTimeout() {},
+    HTMLDetailsElement: class HTMLDetailsElement {},
+  }
+  ;(sandbox as { globalThis?: unknown }).globalThis = sandbox
+  const ctx = createContext(sandbox)
+  runInContext(source, ctx, { filename: panelPath })
+  runInContext(`renderBotChatsChart(${JSON.stringify(snap)})`, ctx)
+  return { els, ctx }
+}
+
+function makePanelEl() {
+  const classes: Record<string, boolean> = {}
+  const attrs: Record<string, string> = {}
+  const el = {
+    hidden: false,
+    textContent: '',
+    innerHTML: '',
+    title: '',
+    dataset: {} as Record<string, string>,
+    classList: {
+      toggle(name: string, on?: boolean) {
+        classes[name] = on ?? !classes[name]
+      },
+      add(name: string) {
+        classes[name] = true
+      },
+      remove(name: string) {
+        classes[name] = false
+      },
+      contains: (name: string) => Boolean(classes[name]),
+    },
+    setAttribute(key: string, value: string) {
+      attrs[key] = value
+    },
+    getAttribute: (key: string) => attrs[key] ?? null,
+    addEventListener() {},
+    querySelectorAll: () => [],
+    closest: () => null,
+  }
+  return el
+}
+
+test('panel switches 3-layer tokens and chat size in both languages without pii', () => {
+  const probeEmail = 'person' + '@' + 'example.com'
+  const prose = 'PRIVATE_PROSE_SENTINEL_DO_NOT_RENDER'
+  const bots = [
+    {
+      name: 'hot-bot',
+      agent: 'antigravity',
+      items: 4,
+      kb: 12.5,
+      payloadKb: 1,
+      zstdKb: 8,
+      textBlobKb: 1,
+      warnKb: 450,
+      errKb: 900,
+      status: 'ok',
+      forkCount: 0,
+      botId: 'hot-bot-id',
+      launchModel: 'gemini-pro-orchestrator-argon',
+      modelLabel: 'Orchestrator (Argon)',
+      launchEffort: 'high',
+      activeModel: 'gemini-pro-orchestrator-argon',
+      activeEffort: 'high',
+      turns24h: 42,
+      contextTokens24h: 1_840_000,
+      peakContextTokens24h: 90_000,
+      tokenReportKind: 'reported',
+      journalText: prose,
+      mismatches: [
+        {
+          id: 'deprecated_argon',
+          severity: 'warning',
+          layer: 'model',
+          reason: 'Argon is retired; pin Neon instead',
+          suggestedCommand: "orca bot set --bot 'hot-bot' --model gemini-pro-orchestrator-neon",
+        },
+      ],
+    },
+    {
+      name: 'local-scout',
+      agent: 'grok',
+      items: 0,
+      kb: 0,
+      warnKb: 450,
+      errKb: 900,
+      status: 'ok',
+      forkCount: 0,
+      turns24h: 0,
+      contextTokens24h: 0,
+      tokenReportKind: 'idle',
+      mismatches: [{ id: 'unlocked_model', severity: 'warning', layer: 'model', suggestedCommand: "orca bot set --bot 'local-scout' --model <pinned-model>" }],
+    },
+    {
+      name: 'turns-bot',
+      agent: 'opencode',
+      items: 2,
+      kb: 3,
+      warnKb: 450,
+      errKb: 900,
+      status: 'ok',
+      forkCount: 0,
+      turns24h: 14,
+      contextTokens24h: 0,
+      tokenReportKind: 'turns_only',
+      mismatches: [],
+    },
+    {
+      name: 'quiet-bot',
+      agent: 'kimi',
+      items: 1,
+      kb: 2,
+      warnKb: 450,
+      errKb: 900,
+      status: 'ok',
+      forkCount: 0,
+      turns24h: 3,
+      contextTokens24h: 9_000_000,
+      tokenReportKind: 'reported',
+      mismatches: [],
+    },
+    { name: 'filler-a', agent: 'kimi', items: 1, kb: 1, warnKb: 450, errKb: 900, status: 'ok', forkCount: 0, turns24h: 1, contextTokens24h: 0, tokenReportKind: 'reported', mismatches: [] },
+    { name: 'filler-b', agent: 'kimi', items: 1, kb: 1, warnKb: 450, errKb: 900, status: 'ok', forkCount: 0, turns24h: 1, contextTokens24h: 0, tokenReportKind: 'reported', mismatches: [] },
+    { name: 'filler-c', agent: 'kimi', items: 1, kb: 1, warnKb: 450, errKb: 900, status: 'ok', forkCount: 0, turns24h: 1, contextTokens24h: 0, tokenReportKind: 'reported', mismatches: [] },
+  ]
+  const snap = {
+    vitals: { workers: { activeWorktreeCount: 2, botCount: bots.length } },
+    telemetry: {
+      botChats: bots,
+      tokenLedgerSummary: {
+        windowHours: 24,
+        totalBotTurns24h: 62,
+        totalBotContextTokens24h: 1_840_000,
+        totalWorkerTurns24h: 4,
+        totalWorkerContextTokens24h: 80_000,
+        mismatchBotCount: 2,
+        mismatchTotalCount: 2,
+      },
+      unassignedWorkers24h: [{ provider: 'pi', sessions24h: 1, turns24h: 4, contextTokens24h: 80_000, tokenReportKind: 'estimated' }],
+      providerPools: [
+        { provider: 'grok', planType: 'pro', weeklyUsedPct: 1.9, accountCount: 1, status: 'ok', email: probeEmail },
+        { provider: probeEmail, weeklyUsedPct: 100 },
+        { provider: 'deepseek', status: 'ok', balanceText: 'CNY 12.5', sessionUsedPct: null, weeklyUsedPct: null, monthlyUsedPct: null },
+        { provider: 'ghost', status: 'unavailable', sessionUsedPct: null, weeklyUsedPct: null, monthlyUsedPct: null, accountCount: 0 },
+      ],
+    },
+  }
+
+  const en = renderDoctorPanel('en-US', snap)
+  const layersHtml = en.els.botChatsList.innerHTML
+  assert.equal(en.els.botViewLayersBtn.textContent, '3-Layer & Tokens')
+  assert.equal(en.els.botViewSizeBtn.textContent, 'Chat Size')
+  assert.equal(en.els.botViewLayersBtn.getAttribute('aria-selected'), 'true')
+  assert.ok(en.els.botLedgerSummary.title.includes('24h cumulative per-turn context'))
+  assert.ok(en.els.botLedgerSummary.innerHTML.includes('0 mismatches') === false)
+  assert.ok(en.els.botLedgerSummary.innerHTML.includes('2 mismatches'))
+  assert.ok(en.els.botPoolRow.innerHTML.includes('Grok 1.9%/w'))
+  assert.ok(en.els.botPoolRow.innerHTML.includes('DeepSeek CNY 12.5'))
+  assert.ok(!en.els.botPoolRow.innerHTML.includes('ghost'))
+  assert.ok(en.els.botUnassignedFoot.textContent.includes('4 turns'))
+  assert.ok(layersHtml.indexOf('data-bot-name="hot-bot"') < layersHtml.indexOf('data-bot-name="quiet-bot"'))
+  assert.ok(layersHtml.includes('is-mismatch'))
+  assert.ok(layersHtml.includes('badge-mismatch'))
+  assert.ok(layersHtml.includes('42 turns · 1.84M tok'))
+  assert.ok(layersHtml.includes('14 turns · tok N/A'))
+  assert.ok(layersHtml.includes('0 turns · Idle'))
+  assert.ok(layersHtml.includes('Argon is retired; pin Neon instead'))
+  assert.ok(layersHtml.includes('Copy Fix'))
+  assert.ok(layersHtml.includes("orca bot set --bot 'hot-bot' --model gemini-pro-orchestrator-neon"))
+  assert.equal((layersHtml.match(/data-bot-name="/g) || []).length, 6)
+  assert.ok(en.els.toggleAllBotsBtn.textContent.includes('Show all 7'))
+  assert.ok(!layersHtml.includes(probeEmail))
+  assert.ok(!layersHtml.includes(prose))
+  assert.ok(!en.els.botPoolRow.innerHTML.includes(probeEmail))
+
+  runInContext(`setBotSubview('size'); renderBotChatsChart(${JSON.stringify(snap)})`, en.ctx)
+  const sizeHtml = en.els.botChatsList.innerHTML
+  assert.equal(en.els.botViewSizeBtn.getAttribute('aria-selected'), 'true')
+  assert.ok(sizeHtml.includes('bot-track'))
+  assert.ok(sizeHtml.includes('12.5 KB'))
+  assert.ok(!sizeHtml.includes('layer-badge'))
+  assert.ok(!sizeHtml.includes('badge-mismatch'))
+  assert.ok(!sizeHtml.includes(probeEmail))
+
+  const zh = renderDoctorPanel('zh-CN', snap)
+  assert.equal(zh.els.botViewLayersBtn.textContent, '三层 & Token')
+  assert.equal(zh.els.botViewSizeBtn.textContent, '会话体积')
+  assert.ok(zh.els.botChatsList.innerHTML.includes('复制调优命令'))
+  assert.ok(zh.els.botChatsList.innerHTML.includes('Argon 已退出，建议改钉 Neon'))
+  assert.ok(zh.els.botChatsList.innerHTML.includes('42 轮 · 1.84M tok'))
+  assert.ok(zh.els.botLedgerSummary.innerHTML.includes('2 错配'))
+  assert.ok(zh.els.botLedgerSummary.title.includes('累计每轮上下文'))
+  assert.ok(zh.els.botUnassignedFoot.textContent.includes('独立子工作区 Workers'))
+  assert.ok(!zh.els.botChatsList.innerHTML.includes(probeEmail))
+  assert.ok(!zh.els.botChatsList.innerHTML.includes(prose))
+
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(css.includes('html[data-skin="obsidian"]'))
+  assert.ok(css.includes('html[data-skin="carbon"]'))
+  assert.ok(css.includes('.bot-row.is-mismatch'))
+  assert.ok(css.includes('var(--warn)'))
+  assert.ok(css.includes('var(--err)'))
+  assert.ok(css.includes('var(--ok)'))
+})
+
+function cssBlock(source: string, selector: string): string {
+  const start = source.indexOf(`${selector} {`)
+  if (start < 0) return ''
+  const open = source.indexOf('{', start)
+  const close = source.indexOf('}', open)
+  return close > open ? source.slice(open + 1, close) : ''
+}
+
+test('layer layout keeps full bot names and shows model drift without pii', () => {
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(cssBlock(css, '.bot-ident').includes('flex: 1'))
+  assert.ok(cssBlock(css, '.bot-metric').includes('flex: none'))
+  assert.ok(!css.includes('.bot-row.is-layer .bot-name'))
+  assert.ok(!css.includes('max-width: 46%'))
+  const badgeWidth = Number((cssBlock(css, '.layer-badge').match(/max-width:\s*(\d+)px/) || [])[1])
+  assert.ok(badgeWidth >= 160)
+  const driftWidth = Number((cssBlock(css, '.layer-badge.is-drift-badge').match(/max-width:\s*(\d+)px/) || [])[1])
+  assert.ok(driftWidth >= 240)
+
+  const probeEmail = 'person' + '@' + 'example.com'
+  const snap = {
+    vitals: { workers: { activeWorktreeCount: 1, botCount: 1 } },
+    telemetry: {
+      botChats: [
+        {
+          name: 'review-guard',
+          agent: 'claude',
+          items: 2,
+          kb: 4,
+          warnKb: 450,
+          errKb: 900,
+          status: 'ok',
+          forkCount: 0,
+          launchModel: 'gemini-pro-orchestrator',
+          modelLabel: 'Orchestrator (Carbon)',
+          launchEffort: 'high',
+          activeModel: 'deepseek-v4.1-flash',
+          activeEffort: 'max',
+          turns24h: 4,
+          contextTokens24h: 1200,
+          tokenReportKind: 'reported',
+          journalText: probeEmail,
+          mismatches: [
+            {
+              id: 'home_model_drift',
+              severity: 'warning',
+              layer: 'drift',
+              suggestedCommand: "orca bot set --bot 'review-guard' --model gemini-pro-orchestrator",
+            },
+            {
+              id: 'extreme_effort_overkill',
+              severity: 'warning',
+              layer: 'effort',
+              suggestedCommand: "orca bot set --bot 'review-guard' --effort medium",
+            },
+          ],
+        },
+      ],
+      tokenLedgerSummary: {
+        windowHours: 24,
+        totalBotTurns24h: 4,
+        totalBotContextTokens24h: 1200,
+        totalWorkerTurns24h: 0,
+        totalWorkerContextTokens24h: 0,
+        mismatchBotCount: 1,
+        mismatchTotalCount: 2,
+      },
+    },
+  }
+  const en = renderDoctorPanel('en-US', snap)
+  const html = en.els.botChatsList.innerHTML
+  assert.ok(html.includes('review-guard'))
+  assert.ok(html.includes('Orchestrator (Carbon)'))
+  assert.ok(html.includes('deepseek-v4.1-flash'))
+  assert.ok(html.includes('Orchestrator (Carbon) -&gt; deepseek-v4.1-flash'))
+  assert.ok(html.includes('is-drift-badge'))
+  assert.ok(html.includes('high -&gt; max'))
+  assert.ok(!html.includes(probeEmail))
+  assert.ok(!html.includes('/Users/'))
 })

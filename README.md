@@ -18,10 +18,10 @@ Install and enable the Orca plugin n9896027/orca-doctor
 orca plugin install n9896027/orca-doctor
 ```
 
-最新正式版 / Latest release: [v1.5.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.5.0)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
+最新正式版 / Latest release: [v1.6.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.6.0)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.5.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.6.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#material-skins--bilingual-switch--双材质皮肤与中英切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -42,15 +42,20 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.5.0 (2026-12-13)
+### What's New in v1.6.0 (2026-12-13)
 
 #### Added
-- **Lost Group Reply Inspector**: Read-only comparison of group-room turns whose `reply` is null or blank, and of finished `bot_group_reply_intents` with no matching `bot_group_posted_replies` row, against assistant text already stored in the member journal. The sidebar shows a safe summary (excerpt size and owning bot) plus copyable commands to print the text locally or open that bot chat. Audit results still omit message text.
-- **Home Chat text vs zstd ranking**: Home Chat size now includes `output_blob`. The bot list splits plain journal text, zstd tool blobs, and uncompressed tool blobs, and a bloated Home Chat offers `orca bot new-chat` (the previous chat stays in history; the session database is not deleted).
+- **3-Layer Bot Configuration (`Agent × Model × Effort`)**: Bot Gauges show each bot's launch model, launch effort, and the home-session active model and effort, including drift when the live home session no longer matches the pinned launch model.
+- **24h context token ledger**: Read-only rollup of per-turn `journal_items` `body.contextUsage.used` over the last 24 hours (reported, estimated, or turns-only when a provider returns zero token estimates), plus unassigned child-worktree workers grouped by provider. Counts are cumulative context-window reads, not billed tokens. Message text is never read into the ledger.
+- **Generic 3-layer mismatch alerts**: Five fleet heuristics (retired Argon, high-frequency heavy Carbon, extreme effort, unpinned Grok/Codex/Claude models, and home-session model drift) highlight the offending layer and offer a copyable `orca bot set` command. Rules use agent, model, effort, and 24h turn counts only.
+- **Bot Gauges sub-view**: `3-Layer & Tokens` and `Chat Size` in both Obsidian and Forged Carbon skins, in English and Simplified Chinese. Chat Size keeps the existing KB / zstd bars and the Show all toggle.
 
 #### Changed
-- **Fold overlapping disk cleanup on Orca v1.4.308+**: Generic worktree cleanup and stale-repo hiding stay in the allowlist, but on Orca v1.4.308+ they leave the one-click optimizer. Native Easier disk cleanup owns that work. Stuck external workers, stuck schedules, and orphan MCP sweeping stay.
-- **Positioning**: Doctor for Orca is the companion SRE bay for Orca v1.4.308+ multi-bot fleets. The Obsidian and Forged Carbon Gold sidebar skins stay.
+- Optional provider pool watermarks show provider, plan, and usage percents only. Account emails, user ids, tokens, and account names are never stored or shown.
+
+#### Fixed
+- Provider pool watermarks read nested session, weekly, and monthly `usedPercent` values, skip non-provider rate-limit keys, and count Antigravity accounts by list length only. A DeepSeek prepaid balance is shown as currency and total.
+- Bot session attribution compares workspace ids after stripping a `folder:` prefix, so child sessions stay on the owning bot instead of the unassigned worker rollup.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
@@ -154,6 +159,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 ### 最近更新
 
+- **`v1.6.0` 三层 Bot 配置与 24 小时上下文账本**：Bot 水位新增「三层 & Token」和「会话体积」两个子视图。三层视图显示每个 Bot 的 Agent、启动模型、启动力度，以及主会话当前模型与力度（含漂移）。只读汇总最近 24 小时每轮 `contextUsage`（已上报、估算，或只有轮次没有 token 时如实显示 N/A），并把未归属的子工作区 worker 按提供方合计。五条通用错配规则（已退出的 Argon、高频重型 Carbon、过高力度、未钉选模型、主会话漂移）高亮对应层并给出可复制的 `orca bot set` 命令。规则只看 agent、模型、力度和 24 小时轮次，不按 Bot 名字写死。引擎水位只显示提供方、套餐和用量百分比。
 - **`v1.5.0` 多 Bot 舰队伴生 SRE 舱**：在 Orca v1.4.308+ 上折叠通用工作区清理和闲置仓库隐藏，改由系统自带的 Easier disk cleanup 承接。新增群聊漏显找回（对照回复意图与已发布回复，侧栏只显示摘录体积和所属 Bot，可复制找回指令和直跳指令，体检结果不含原文）以及主聊天文本 / zstd 工具体积对照，并提供 `orca bot new-chat`（旧主聊天留在历史里）。僵尸外部 worker、卡死调度和孤儿 MCP 清理仍保留。侧栏继续使用黑曜与碳金两套皮肤。
 - **`v1.4.5` 商店与文档视觉焕新**：将 [cover.png](assets/cover.png)、[screenshot-zh.png](assets/screenshot-zh.png)、[screenshot-en.png](assets/screenshot-en.png)、[screenshot-light.png](assets/screenshot-light.png) 全部重制为最新 **A1 黑曜 ⇄ A3 锻造碳金** 实装界面（脱敏示范数据），同步更新 Orca 插件商店图注与双材质切换指引。
 - **`v1.4.4` 精密遥测 HUD 改版（双材质一键切换 + 原地 7 维快检 + 四时段定时视图 + 4 MiB 校准）**：重构右侧栏为精密遥测 HUD，支持顶栏一键切换并持久化 **A1 黑曜薄膜**（珠光描边 + 3D 珍珠游标尺）与 **A3 锻造碳金**（2×2 碳纤维斜纹 + 18K 黄金刻度与暗炮铜金边自愈按钮），新增只读人机工时与并行算力杠杆（如 `5.2天 → 30.6天 · 5.9×`）；顶栏升级为 **7 维明文微键 + 原地可开关快检卡**；定时面板补齐 RFC 5545 iCal `RRULE` 解析并按 **早/中/晚/夜** 轻量四时段展示忙闲峰区；对照 Orca `v1.4.305` 真实 4 MiB（4096 KB）上限校准群聊快照检测，跳过已取消自动化 run 防止假重跑告警，支持单条/全部忽略与 1.5 倍增长自动复出。

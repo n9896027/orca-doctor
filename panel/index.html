@@ -13,7 +13,7 @@
           <div class="title-group">
             <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
             <h1>Doctor</h1>
-            <span class="ver-pill" id="versionPill">v1.5.0</span>
+            <span class="ver-pill" id="versionPill">v1.6.0</span>
           </div>
           <div class="top-actions">
             <span class="badge" id="statusBadge" data-state="neutral">--</span>
@@ -97,12 +97,19 @@
           </div>
 
           <div class="deck-pane" id="deckPaneBots" data-deck-pane="bots" hidden>
-            <div class="pane-meta-row">
+            <div class="pane-meta-row bots-meta">
+              <div class="subview-pills" id="botSubviewPills" role="tablist">
+                <button type="button" class="subview-pill is-active" id="botViewLayersBtn" data-bot-view="layers" role="tab" aria-selected="true">三层 &amp; Token</button>
+                <button type="button" class="subview-pill" id="botViewSizeBtn" data-bot-view="size" role="tab" aria-selected="false">会话体积</button>
+              </div>
               <span class="count-meta mono" id="botChatsMeta">--</span>
             </div>
+            <div class="bot-ledger-summary" id="botLedgerSummary" hidden></div>
+            <div class="bot-pool-row" id="botPoolRow" hidden></div>
             <div class="bot-bars" id="botChatsList">
               <p class="empty-inline">Waiting for bot sessions…</p>
             </div>
+            <div class="bot-unassigned" id="botUnassignedFoot" hidden></div>
             <div class="tele-foot" id="botChatsFoot" hidden>
               <button type="button" class="btn-link" id="toggleAllBotsBtn">Show all</button>
             </div>

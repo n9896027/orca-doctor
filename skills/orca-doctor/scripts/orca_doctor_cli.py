@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -194,7 +195,7 @@ def get_paths() -> DoctorPaths:
     )
 
 
-def _run_cmd(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+def _run_cmd(cmd: list[str], timeout: float = 10) -> tuple[int, str, str]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
         return p.returncode, p.stdout, p.stderr
@@ -202,7 +203,7 @@ def _run_cmd(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
         return 1, "", str(exc)
 
 
-def _run_orca_envelope(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tuple[bool, Any, str | None, str]:
+def _run_orca_envelope(paths: DoctorPaths, args: list[str], timeout: float = 12) -> tuple[bool, Any, str | None, str]:
     rc, out, err = _run_cmd([paths.orca_bin, *args], timeout=timeout)
     if rc != 0 or not out.strip():
         return False, None, None, redact_text((err or out or f"exit={rc}").strip())[:300]
@@ -226,7 +227,7 @@ def _run_orca_envelope(paths: DoctorPaths, args: list[str], timeout: int = 12) -
     return True, parsed.get("result", parsed), rt_id, ""
 
 
-def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: int = 12) -> tuple[bool, Any, str]:
+def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: float = 12) -> tuple[bool, Any, str]:
     ok, res, _, err = _run_orca_envelope(paths, args, timeout=timeout)
     return ok, res, err
 
@@ -781,16 +782,55 @@ def _extract_unified_tabs(profile_conn: sqlite3.Connection, folder_ws_id: str) -
 
 
 def _load_profile_bots(profile_conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Load bots from profile documents, then document parts, deduped by id.
+
+    Document order is unchanged. A part is added only when its id was not already
+    loaded, so ``bots`` / ``botsNewerAgents`` stay backward compatible.
+    """
     bots: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _extend(data: Any, *, dedup: bool) -> None:
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = [data]
+        else:
+            return
+        for bot in items:
+            if not isinstance(bot, dict):
+                continue
+            bid = str(bot.get("id") or "").strip()
+            if dedup and bid and bid in seen_ids:
+                continue
+            if bid:
+                seen_ids.add(bid)
+            bots.append(bot)
+
     for dom in ("bots", "botsNewerAgents"):
         row = profile_conn.execute(
             "SELECT payload FROM profile_state_documents WHERE domain=?", (dom,)
         ).fetchone()
-        if row:
+        if not row or not isinstance(row[0], str):
+            continue
+        try:
+            _extend(json.loads(row[0]), dedup=False)
+        except ValueError:
+            pass
+
+    part_cols = _sqlite_table_columns(profile_conn, "profile_state_document_parts")
+    if "domain" in part_cols and "payload" in part_cols:
+        try:
+            part_rows = profile_conn.execute(
+                "SELECT payload FROM profile_state_document_parts WHERE domain IN ('bots', 'botsNewerAgents')"
+            ).fetchall()
+        except sqlite3.Error:
+            part_rows = []
+        for (payload,) in part_rows:
+            if not isinstance(payload, str):
+                continue
             try:
-                data = json.loads(row[0])
-                if isinstance(data, list):
-                    bots.extend(b for b in data if isinstance(b, dict))
+                _extend(json.loads(payload), dedup=True)
             except ValueError:
                 pass
     return bots
@@ -2060,6 +2100,779 @@ def _check_active_group_member_bloat(
     return findings, details, group_chats, len(active_entries), max_kb
 
 
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_PRIVATE_LABEL_RE = re.compile(
+    r"(token|bearer|sk-|api[_-]?key|authProvenance|storage_state|/Users/|\\Users\\)",
+    re.IGNORECASE,
+)
+_MODEL_LABELS = {
+    "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+    "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+    "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
+}
+_HEAVY_CARBON_MODELS = {
+    "gemini-pro-orchestrator",
+    "gemini-4-carbon",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+}
+_EXTREME_EFFORTS = {"max", "ultra", "xhigh"}
+_UNPINNED_AGENTS = {"grok", "codex", "claude"}
+_EFFORT_OVERKILL_AGENTS = {"opencode", "pi"}
+_LAYER_REASONS = {
+    "deprecated_argon": ("Argon 已退出，建议改钉 Neon", "Argon is retired; pin Neon instead"),
+    "high_freq_heavy_carbon": (
+        "高频 Antigravity 仍使用 Carbon 重模型",
+        "High-frequency Antigravity is still on a heavy Carbon model",
+    ),
+    "extreme_effort_overkill": (
+        "轮次偏高或本地引擎不宜使用极高 effort",
+        "Extreme effort is costly at this turn rate",
+    ),
+    "unlocked_model": ("该引擎未钉住启动模型", "This agent has no pinned launch model"),
+    "home_model_drift": ("主会话模型已偏离启动配置", "Home session model drifted from launch config"),
+}
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def _nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _public_label(value: Any, limit: int = 40) -> str:
+    """Keep a short provider/plan label. Drop emails, paths, and secrets."""
+    text = str(value or "").strip()
+    if not text or len(text) > 80:
+        return ""
+    if _EMAIL_RE.search(text) or _PRIVATE_LABEL_RE.search(text):
+        return ""
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        return ""
+    return text[:limit]
+
+
+def _usage_pct(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num < 0 or num > 1000:
+        return None
+    return round(num, 2)
+
+
+def _concrete_model(raw: str) -> str:
+    """Last concrete model id from a raw launch string or a JSON provider/model array."""
+    text = str(raw or "").strip()
+    if len(text) >= 2 and text[0] == "[" and text[-1] == "]":
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            for item in reversed(parsed):
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+    return text
+
+
+def _model_label(raw: str) -> str:
+    concrete = _concrete_model(raw)
+    if not concrete:
+        return ""
+    mapped = _MODEL_LABELS.get(concrete)
+    if mapped:
+        return mapped
+    lowered = concrete.lower()
+    stem = concrete.rstrip("/").split("/")[-1] or concrete
+    if "qwen4" in lowered and "35b" in lowered:
+        return "Qwen4-35B-mtp" if "mtp" in lowered else stem[:24]
+    return stem[:24]
+
+
+def _read_launch_model(bot: dict[str, Any]) -> str:
+    launch = bot.get("launch") if isinstance(bot.get("launch"), dict) else {}
+    options = launch.get("options") if isinstance(launch.get("options"), dict) else {}
+    for raw in (options.get("model"), launch.get("model"), bot.get("model")):
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, list):
+            return json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+        text = str(raw).strip()
+        if text:
+            return text
+    return ""
+
+
+def _read_launch_effort(bot: dict[str, Any]) -> str:
+    launch = bot.get("launch") if isinstance(bot.get("launch"), dict) else {}
+    options = launch.get("options") if isinstance(launch.get("options"), dict) else {}
+    return str(options.get("effort") or "")
+
+
+def _record_option(rec: dict[str, Any] | None, key: str) -> str:
+    if not isinstance(rec, dict):
+        return ""
+    options = rec.get("options")
+    if not isinstance(options, dict):
+        return ""
+    raw = options.get(key)
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, list):
+        return json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+    return str(raw).strip()
+
+
+def _parse_turn_context_usage(payload: Any) -> tuple[int, str]:
+    """Read body.contextUsage.used only. Message text is never returned."""
+    if isinstance(payload, bytes):
+        try:
+            payload = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            return 0, "none"
+    if not isinstance(payload, str) or not payload.strip():
+        return 0, "none"
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return 0, "none"
+    if not isinstance(data, dict):
+        return 0, "none"
+    body = data.get("body")
+    if not isinstance(body, dict):
+        return 0, "none"
+    ctx = body.get("contextUsage")
+    if not isinstance(ctx, dict):
+        return 0, "none"
+    used = ctx.get("used")
+    if not isinstance(used, dict):
+        return 0, "none"
+    kind = str(used.get("kind") or "").strip().lower()
+    if kind == "report":
+        return _nonneg_int(used.get("usedTokens")), "report"
+    if kind == "estimate":
+        usage = used.get("usage") if isinstance(used.get("usage"), dict) else {}
+        return _nonneg_int(usage.get("inputTokens")) + _nonneg_int(usage.get("outputTokens")), "estimate"
+    return 0, "none"
+
+
+def _token_report_kind(turns: int, tokens: int, saw_report: bool, saw_estimate: bool) -> str:
+    if turns <= 0:
+        return "idle"
+    if tokens <= 0:
+        return "turns_only"
+    if saw_report:
+        return "reported"
+    if saw_estimate:
+        return "estimated"
+    return "reported"
+
+
+def _load_agent_session_records(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    try:
+        cols = _sqlite_table_columns(conn, "agent_session_records")
+        if "session_id" not in cols or "record_json" not in cols:
+            return {}
+        rows = conn.execute("SELECT session_id, record_json FROM agent_session_records").fetchall()
+    except sqlite3.Error:
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for sid, raw in rows:
+        if isinstance(raw, bytes):
+            try:
+                raw = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        if not isinstance(raw, str):
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            found[str(sid)] = rec
+    return found
+
+
+def _load_turn_usage_24h(conn: sqlite3.Connection, now_ms: int) -> dict[str, dict[str, Any]]:
+    """Per-session 24h turn counts. Missing turn_completed_at yields an empty map."""
+    cols = _sqlite_table_columns(conn, "journal_items")
+    if "turn_completed_at" not in cols or "kind" not in cols or "session_id" not in cols:
+        return {}
+    payload_expr = "payload_json" if "payload_json" in cols else "''"
+    cutoff = int(now_ms) - 86_400_000
+    try:
+        rows = conn.execute(
+            f"SELECT session_id, {payload_expr} FROM journal_items WHERE kind = 'turn' AND turn_completed_at >= ?",
+            (cutoff,),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    usage: dict[str, dict[str, Any]] = {}
+    for sid, payload in rows:
+        key = str(sid or "").strip()
+        if not key:
+            continue
+        tokens, kind = _parse_turn_context_usage(payload)
+        bucket = usage.get(key)
+        if bucket is None:
+            bucket = {"turns": 0, "tokens": 0, "peak": 0, "saw_report": False, "saw_estimate": False}
+            usage[key] = bucket
+        bucket["turns"] += 1
+        bucket["tokens"] += tokens
+        if tokens > int(bucket["peak"]):
+            bucket["peak"] = tokens
+        if kind == "report":
+            bucket["saw_report"] = True
+        elif kind == "estimate":
+            bucket["saw_estimate"] = True
+    return usage
+
+
+def _walk_match_text(value: Any, parts: list[str]) -> None:
+    if isinstance(value, str):
+        parts.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _walk_match_text(item, parts)
+    elif isinstance(value, list):
+        for item in value:
+            _walk_match_text(item, parts)
+
+
+def _session_match_text(rec: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("location", "lastRunPlacement", "instructionsKey"):
+        if key in rec:
+            _walk_match_text(rec.get(key), parts)
+    return "\n".join(parts)
+
+
+def _normalize_workspace_id(value: Any) -> str:
+    """Compare bare workspace ids with session ids stored as ``folder:<uuid>``."""
+    text = str(value or "").strip()
+    if text.startswith("folder:"):
+        text = text[7:].strip()
+    return text
+
+
+def _session_workspace_ids(rec: dict[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for key in ("location", "lastRunPlacement"):
+        blob = rec.get(key)
+        if isinstance(blob, dict):
+            ws = _normalize_workspace_id(blob.get("workspaceId"))
+            if ws:
+                found.add(ws)
+    return found
+
+
+def _haystack_has_bot_id(bid: str, haystack: str) -> bool:
+    """Match a bot id on identifier boundaries so `orca` does not claim `orca-doctor`."""
+    if len(bid) < 4:
+        return False
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bid)}(?![A-Za-z0-9_-])", haystack) is not None
+
+
+def _haystack_has_bot_folder(folder: str, haystack: str) -> bool:
+    """Match `/.orca/bots/<folder>` on a path segment, for both slash styles."""
+    if not folder:
+        return False
+    tail = "(?:[/\\\\\\n\\r\"'\\s]|$)"
+    pattern = rf"[/\\]\.orca[/\\]bots[/\\]{re.escape(folder)}{tail}"
+    return re.search(pattern, haystack) is not None
+
+
+def _attribute_bot_sessions(
+    bots: list[dict[str, Any]],
+    records: dict[str, dict[str, Any]],
+) -> dict[str, int]:
+    """Map session id -> bot index. Home id, then path/id, then workspace id."""
+    owner: dict[str, int] = {}
+    for index, bot in enumerate(bots):
+        sid = str(bot.get("chatSessionId") or "").strip()
+        if sid and sid not in owner:
+            owner[sid] = index
+    for sid, rec in records.items():
+        if sid in owner or not isinstance(rec, dict):
+            continue
+        haystack = _session_match_text(rec)
+        if not haystack:
+            continue
+        for index, bot in enumerate(bots):
+            bid = str(bot.get("id") or "").strip()
+            folder = str(bot.get("folder") or "").strip()
+            if _haystack_has_bot_id(bid, haystack) or _haystack_has_bot_folder(folder, haystack):
+                owner[sid] = index
+                break
+    for sid, rec in records.items():
+        if sid in owner or not isinstance(rec, dict):
+            continue
+        workspaces = _session_workspace_ids(rec)
+        if not workspaces:
+            continue
+        for index, bot in enumerate(bots):
+            folder_ws = _normalize_workspace_id(bot.get("folderWorkspaceId"))
+            if folder_ws and folder_ws in workspaces:
+                owner[sid] = index
+                break
+    return owner
+
+
+def _sum_session_usage(session_ids: list[str], usage: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    turns = 0
+    tokens = 0
+    peak = 0
+    saw_report = False
+    saw_estimate = False
+    for sid in session_ids:
+        row = usage.get(sid)
+        if not row:
+            continue
+        turns += int(row["turns"])
+        tokens += int(row["tokens"])
+        peak = max(peak, int(row["peak"]))
+        saw_report = saw_report or bool(row["saw_report"])
+        saw_estimate = saw_estimate or bool(row["saw_estimate"])
+    return {
+        "turns": turns,
+        "tokens": tokens,
+        "peak": peak,
+        "kind": _token_report_kind(turns, tokens, saw_report, saw_estimate),
+    }
+
+
+def _session_provider(rec: dict[str, Any] | None) -> str:
+    if not isinstance(rec, dict):
+        return "unknown"
+    options = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+    for source in (options, rec):
+        if not isinstance(source, dict):
+            continue
+        for key in ("provider", "agent"):
+            raw = source.get(key)
+            if isinstance(raw, str) and raw.strip():
+                label = _public_label(raw, 40)
+                if label:
+                    return label
+    return "unknown"
+
+
+def _shell_single_quote(value: str) -> str:
+    """Always emit a single-quoted shell token, including names that need no escapes."""
+    quoted = shlex.quote(value)
+    if quoted.startswith("'") and quoted.endswith("'"):
+        return quoted
+    return f"'{quoted}'"
+
+
+def _model_set_command(name: str, model: str) -> str:
+    quoted_model = model if _SAFE_MODEL_RE.fullmatch(model) else shlex.quote(model)
+    return f"orca bot set --bot {_shell_single_quote(name)} --model {quoted_model}"
+
+
+def _effort_set_command(name: str, effort: str = "medium") -> str:
+    safe_effort = effort if _SAFE_MODEL_RE.fullmatch(effort) else shlex.quote(effort)
+    return f"orca bot set --bot {_shell_single_quote(name)} --effort {safe_effort}"
+
+
+def _unlocked_model_command(name: str) -> str:
+    return f"orca bot set --bot {_shell_single_quote(name)} --model <pinned-model>"
+
+
+def _layer_mismatch(
+    rule_id: str,
+    layer: str,
+    command: str | None,
+    lang: str,
+) -> dict[str, Any]:
+    zh, en = _LAYER_REASONS[rule_id]
+    return {
+        "id": rule_id,
+        "severity": "warning",
+        "layer": layer,
+        "reason": en if lang == "en" else zh,
+        "suggestedCommand": command,
+    }
+
+
+def _bot_layer_mismatches(
+    bot: dict[str, Any],
+    *,
+    launch_model: str,
+    launch_effort: str,
+    active_model: str,
+    active_effort: str,
+    turns: int,
+    lang: str,
+) -> list[dict[str, Any]]:
+    """Five generic fleet heuristics. Never keyed by bot name."""
+    name = str(bot.get("name") or bot.get("folder") or bot.get("id") or "bot")
+    agent = str(bot.get("agent") or "").strip().lower()
+    launch_concrete = _concrete_model(launch_model)
+    active_concrete = _concrete_model(active_model)
+    effective_model = active_concrete or launch_concrete
+    effective_effort = active_effort.strip().lower() or launch_effort.strip().lower()
+    found: list[dict[str, Any]] = []
+    if "argon" in f"{launch_model}\n{active_model}".lower():
+        found.append(
+            _layer_mismatch(
+                "deprecated_argon",
+                "model",
+                _model_set_command(name, "gemini-pro-orchestrator-neon"),
+                lang,
+            )
+        )
+    if agent == "antigravity" and effective_model in _HEAVY_CARBON_MODELS and turns >= 20:
+        found.append(
+            _layer_mismatch(
+                "high_freq_heavy_carbon",
+                "model",
+                _model_set_command(name, "gemini-pro-orchestrator-neon"),
+                lang,
+            )
+        )
+    if effective_effort in _EXTREME_EFFORTS and (turns >= 15 or agent in _EFFORT_OVERKILL_AGENTS):
+        found.append(
+            _layer_mismatch("extreme_effort_overkill", "effort", _effort_set_command(name, "medium"), lang)
+        )
+    if agent in _UNPINNED_AGENTS and not launch_model.strip():
+        found.append(_layer_mismatch("unlocked_model", "model", _unlocked_model_command(name), lang))
+    if launch_concrete and active_concrete and launch_concrete != active_concrete:
+        found.append(
+            _layer_mismatch("home_model_drift", "drift", _model_set_command(name, launch_concrete), lang)
+        )
+    return found
+
+
+def _bot_layer_payload(
+    bot: dict[str, Any],
+    home_rec: dict[str, Any] | None,
+    stats: dict[str, Any],
+    lang: str,
+) -> dict[str, Any]:
+    launch_model = _read_launch_model(bot)
+    launch_effort = _read_launch_effort(bot)
+    active_model = _record_option(home_rec, "model")
+    active_effort = _record_option(home_rec, "effort")
+    display_model = launch_model or active_model
+    return {
+        "botId": str(bot.get("id") or ""),
+        "launchModel": launch_model,
+        "modelLabel": _model_label(display_model),
+        "launchEffort": launch_effort,
+        "activeModel": active_model,
+        "activeEffort": active_effort,
+        "turns24h": int(stats["turns"]),
+        "contextTokens24h": int(stats["tokens"]),
+        "peakContextTokens24h": int(stats["peak"]),
+        "tokenReportKind": str(stats["kind"]),
+        "mismatches": _bot_layer_mismatches(
+            bot,
+            launch_model=launch_model,
+            launch_effort=launch_effort,
+            active_model=active_model,
+            active_effort=active_effort,
+            turns=int(stats["turns"]),
+            lang=lang,
+        ),
+    }
+
+
+def _unassigned_worker_rollup(
+    usage: dict[str, dict[str, Any]],
+    owner: dict[str, int],
+    records: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    buckets: dict[str, dict[str, Any]] = {}
+    for sid, stats in usage.items():
+        if sid in owner or int(stats.get("turns") or 0) <= 0:
+            continue
+        provider = _session_provider(records.get(sid))
+        bucket = buckets.get(provider)
+        if bucket is None:
+            bucket = {"sessions": 0, "turns": 0, "tokens": 0, "saw_report": False, "saw_estimate": False}
+            buckets[provider] = bucket
+        bucket["sessions"] += 1
+        bucket["turns"] += int(stats["turns"])
+        bucket["tokens"] += int(stats["tokens"])
+        bucket["saw_report"] = bool(bucket["saw_report"]) or bool(stats["saw_report"])
+        bucket["saw_estimate"] = bool(bucket["saw_estimate"]) or bool(stats["saw_estimate"])
+    rows: list[dict[str, Any]] = []
+    for provider, bucket in buckets.items():
+        rows.append(
+            {
+                "provider": provider,
+                "sessions24h": int(bucket["sessions"]),
+                "turns24h": int(bucket["turns"]),
+                "contextTokens24h": int(bucket["tokens"]),
+                "tokenReportKind": _token_report_kind(
+                    int(bucket["turns"]),
+                    int(bucket["tokens"]),
+                    bool(bucket["saw_report"]),
+                    bool(bucket["saw_estimate"]),
+                ),
+            }
+        )
+    rows.sort(key=lambda row: (-int(row["turns24h"]), -int(row["contextTokens24h"]), str(row["provider"])))
+    return rows
+
+
+def _empty_token_ledger() -> dict[str, Any]:
+    return {
+        "windowHours": 24,
+        "totalBotTurns24h": 0,
+        "totalBotContextTokens24h": 0,
+        "totalWorkerTurns24h": 0,
+        "totalWorkerContextTokens24h": 0,
+        "mismatchBotCount": 0,
+        "mismatchTotalCount": 0,
+    }
+
+
+def _token_ledger_summary(bot_chats: list[dict[str, Any]], unassigned: list[dict[str, Any]]) -> dict[str, Any]:
+    bot_turns = 0
+    bot_tokens = 0
+    mismatch_bots = 0
+    mismatch_total = 0
+    for chat in bot_chats:
+        bot_turns += _nonneg_int(chat.get("turns24h"))
+        bot_tokens += _nonneg_int(chat.get("contextTokens24h"))
+        found = chat.get("mismatches") or []
+        if isinstance(found, list) and found:
+            mismatch_bots += 1
+            mismatch_total += len(found)
+    return {
+        "windowHours": 24,
+        "totalBotTurns24h": bot_turns,
+        "totalBotContextTokens24h": bot_tokens,
+        "totalWorkerTurns24h": sum(_nonneg_int(row.get("turns24h")) for row in unassigned),
+        "totalWorkerContextTokens24h": sum(_nonneg_int(row.get("contextTokens24h")) for row in unassigned),
+        "mismatchBotCount": mismatch_bots,
+        "mismatchTotalCount": mismatch_total,
+    }
+
+
+def _layer_mismatch_finding(bot_chats: list[dict[str, Any]], lang: str) -> dict[str, Any] | None:
+    rows: list[str] = []
+    commands: list[str] = []
+    seen: set[str] = set()
+    bot_n = 0
+    total = 0
+    for chat in bot_chats:
+        mismatches = chat.get("mismatches") or []
+        if not isinstance(mismatches, list) or not mismatches:
+            continue
+        bot_n += 1
+        total += len(mismatches)
+        name = str(chat.get("name") or "")
+        ids = ",".join(str(item.get("id") or "") for item in mismatches if isinstance(item, dict))
+        rows.append(f"{name}: {ids}")
+        for item in mismatches:
+            if not isinstance(item, dict):
+                continue
+            cmd = item.get("suggestedCommand")
+            if isinstance(cmd, str) and cmd and cmd not in seen:
+                seen.add(cmd)
+                commands.append(cmd)
+    if total <= 0:
+        return None
+    evidence = "; ".join(rows)
+    if len(evidence) > 480:
+        evidence = evidence[:477] + "..."
+    return {
+        "id": "bot-3layer-mismatch",
+        "dimension": "home_chat_bloat",
+        "severity": "warning",
+        "title": tr(
+            lang,
+            f"3 层配置错配（{total} 项 / {bot_n} 个 Bot）",
+            f"3-layer config mismatch ({total} across {bot_n} bots)",
+        ),
+        "groupKey": "bot-3layer-mismatch",
+        "groupTitle": tr(lang, "3 层配置错配", "3-layer config mismatch"),
+        "summary": tr(
+            lang,
+            f"{bot_n} 个 Bot 有 {total} 项 Agent / 模型 / effort 错配",
+            f"{total} agent, model, or effort mismatch(es) across {bot_n} bots",
+        ),
+        "hint": tr(
+            lang,
+            "复制 orca bot set 命令可钉住模型或 effort",
+            "Copy an orca bot set command to pin the model or effort",
+        ),
+        "evidence": evidence,
+        "copyCommands": [
+            {
+                "id": f"bot-set-{idx}",
+                "label": tr(lang, "复制调优命令", "Copy Fix"),
+                "text": cmd,
+            }
+            for idx, cmd in enumerate(commands[:12], start=1)
+        ],
+        "fixable": False,
+        "fixAction": None,
+        "fixLabel": None,
+    }
+
+
+def _orca_bin_available(orca_bin: str) -> bool:
+    binary = str(orca_bin or "").strip()
+    if not binary or binary.startswith("/nonexistent"):
+        return False
+    if os.path.isabs(binary):
+        return os.path.isfile(binary) and os.access(binary, os.X_OK)
+    return shutil.which(binary) is not None
+
+
+def _pool_used_percent(entry: dict[str, Any], bucket: str, flat_key: str) -> float | None:
+    """Read usedPercent from a nested window, then a flat percent field."""
+    nested = entry.get(bucket)
+    if isinstance(nested, dict):
+        pct = _usage_pct(nested.get("usedPercent"))
+        if pct is not None:
+            return pct
+    return _usage_pct(entry.get(flat_key))
+
+
+def _pool_balance_text(entry: dict[str, Any]) -> str:
+    """Currency and total only. Never copy account identity from prepaid entries."""
+    balance = entry.get("prepaidBalance")
+    if not isinstance(balance, dict) or balance.get("available") is not True:
+        return ""
+    entries = balance.get("entries")
+    if not isinstance(entries, list) or not entries:
+        return ""
+    parts: list[str] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        code = item.get("currencyCode", balance.get("currencyCode"))
+        code_text = str(code or "").strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", code_text):
+            code_text = ""
+        total = item.get("total", balance.get("total"))
+        if isinstance(total, bool) or not isinstance(total, (int, float)):
+            continue
+        if isinstance(total, float) and total.is_integer():
+            total_text = str(int(total))
+        elif isinstance(total, float):
+            total_text = f"{total:.2f}".rstrip("0").rstrip(".")
+        else:
+            total_text = str(total)
+        label = f"{code_text} {total_text}".strip()
+        if label and label not in parts:
+            parts.append(label)
+        if len(parts) >= 3:
+            break
+    return _public_label(" · ".join(parts), 40)
+
+
+def _pool_active_percent(entry: dict[str, Any], provider: str, session_pct: float | None, weekly_pct: float | None) -> float | None:
+    active = _usage_pct(entry.get("activePoolPct"))
+    if active is not None or provider.lower() != "antigravity":
+        return active
+    if session_pct is not None:
+        return session_pct
+    if weekly_pct is not None:
+        return weekly_pct
+    buckets = entry.get("buckets")
+    if isinstance(buckets, list):
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            pct = _usage_pct(bucket.get("usedPercent"))
+            if pct is not None:
+                return pct
+    return None
+
+
+def _iter_provider_limit_rows(limits: Any) -> tuple[list[dict[str, Any]], int | None]:
+    """Provider dicts only. Control keys and account lists are not providers."""
+    rows: list[dict[str, Any]] = []
+    account_count: int | None = None
+    if isinstance(limits, list):
+        for item in limits:
+            if isinstance(item, dict) and isinstance(item.get("provider"), str) and item.get("provider").strip():
+                rows.append(item)
+    elif isinstance(limits, dict):
+        accounts = limits.get("antigravityAccounts")
+        if isinstance(accounts, list):
+            account_count = len(accounts)
+        for item in limits.values():
+            if not isinstance(item, dict):
+                continue
+            provider = item.get("provider")
+            if isinstance(provider, str) and provider.strip():
+                rows.append(item)
+    return rows, account_count
+
+
+def _sanitize_provider_pools(result: Any) -> list[dict[str, Any]]:
+    """Copy only pool watermarks. Emails, ids, tokens, and account names are dropped."""
+    if not isinstance(result, dict):
+        return []
+    raw_rows, antigravity_accounts = _iter_provider_limit_rows(result.get("rateLimits"))
+    cleaned: list[dict[str, Any]] = []
+    for row in raw_rows:
+        provider = _public_label(row.get("provider"), 32)
+        if not provider:
+            continue
+        session_pct = _pool_used_percent(row, "session", "sessionUsedPct")
+        weekly_pct = _pool_used_percent(row, "weekly", "weeklyUsedPct")
+        monthly_pct = _pool_used_percent(row, "monthly", "monthlyUsedPct")
+        balance_text = _pool_balance_text(row)
+        if provider.lower() == "antigravity" and antigravity_accounts is not None:
+            account_count = antigravity_accounts
+        else:
+            account_count = _nonneg_int(row.get("accountCount"))
+        status = _public_label(row.get("status"), 24)
+        item = {
+            "provider": provider,
+            "planType": _public_label(row.get("planType"), 32),
+            "sessionUsedPct": session_pct,
+            "weeklyUsedPct": weekly_pct,
+            "monthlyUsedPct": monthly_pct,
+            "accountCount": account_count,
+            "activePoolPct": _pool_active_percent(row, provider, session_pct, weekly_pct),
+            "status": status,
+        }
+        if balance_text:
+            item["balanceText"] = balance_text
+        empty = (
+            session_pct is None
+            and weekly_pct is None
+            and monthly_pct is None
+            and not balance_text
+            and account_count <= 0
+        )
+        if status == "unavailable" and empty:
+            continue
+        cleaned.append(item)
+    return cleaned
+
+
+def _collect_provider_pools(paths: DoctorPaths) -> list[dict[str, Any]]:
+    """Best-effort read of orca account rate limits. Never blocks the audit."""
+    try:
+        if not _orca_bin_available(paths.orca_bin):
+            return []
+        ok, res, _err = _run_orca_json(paths, ["account", "list", "--json"], timeout=4.5)
+        if not ok:
+            return []
+        return _sanitize_provider_pools(res)
+    except Exception:
+        return []
+
+
 def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     profile_db = _resolve_support_file(paths, "profiles", "local-default", "profile-state.db")
     session_db = _resolve_support_file(paths, "agent-session-domain.db")
@@ -2075,6 +2888,9 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
     group_max_kb = 0.0
     doctor_bot_name: str | None = None
     fallback_bot_name: str | None = None
+    token_ledger = _empty_token_ledger()
+    unassigned_workers: list[dict[str, Any]] = []
+    provider_pools: list[dict[str, Any]] = []
 
     if p_conn is None or s_conn is None:
         if p_conn:
@@ -2097,6 +2913,9 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                 "fallbackBotName": None,
                 "botChats": [],
                 "groupChats": [],
+                "tokenLedgerSummary": token_ledger,
+                "unassignedWorkers24h": unassigned_workers,
+                "providerPools": provider_pools,
             },
         )
 
@@ -2107,7 +2926,14 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         first_regular_name: str | None = None
         max_kb = 0.0
         journal_cols = _sqlite_table_columns(s_conn, "journal_items")
-        for b in bots:
+        now_ms = int(time.time() * 1000)
+        session_records = _load_agent_session_records(s_conn)
+        turn_usage = _load_turn_usage_24h(s_conn, now_ms)
+        session_owner = _attribute_bot_sessions(bots, session_records)
+        sessions_by_bot: dict[int, list[str]] = {}
+        for sid, owner in session_owner.items():
+            sessions_by_bot.setdefault(owner, []).append(sid)
+        for bot_index, b in enumerate(bots):
             bid = str(b.get("id") or "").strip()
             bname = str(b.get("name") or b.get("folder") or bid or "")
             bfolder = str(b.get("folder") or "")
@@ -2128,7 +2954,34 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
 
             home_sid = str(b.get("chatSessionId") or "")
             folder_ws_id = str(b.get("folderWorkspaceId") or "")
+            home_rec = session_records.get(home_sid) if home_sid else None
+            layer = _bot_layer_payload(
+                b,
+                home_rec,
+                _sum_session_usage(sessions_by_bot.get(bot_index, []), turn_usage),
+                lang,
+            )
             if not home_sid:
+                warn_kb = 350.0 if agent == "pi" else 450.0
+                err_kb = 700.0 if agent == "pi" else 900.0
+                bot_chats.append(
+                    {
+                        "name": bname,
+                        "agent": agent or "unknown",
+                        "items": 0,
+                        "kb": 0.0,
+                        "payloadKb": 0.0,
+                        "blobKb": 0.0,
+                        "zstdKb": 0.0,
+                        "textBlobKb": 0.0,
+                        "blobShare": 0.0,
+                        "warnKb": warn_kb,
+                        "errKb": err_kb,
+                        "status": "ok",
+                        "forkCount": 0,
+                        **layer,
+                    }
+                )
                 continue
 
             sizes = _session_journal_sizes(s_conn, home_sid, journal_cols)
@@ -2310,11 +3163,18 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                     "errKb": err_kb,
                     "status": chat_status,
                     "forkCount": len(fork_homes),
+                    **layer,
                 }
             )
         bot_chats.sort(key=lambda x: (-float(x["kb"]), -int(x["items"]), str(x["name"])))
         if fallback_bot_name is None:
             fallback_bot_name = first_regular_name
+        mismatch_finding = _layer_mismatch_finding(bot_chats, lang)
+        if mismatch_finding:
+            findings.append(mismatch_finding)
+        unassigned_workers = _unassigned_worker_rollup(turn_usage, session_owner, session_records)
+        token_ledger = _token_ledger_summary(bot_chats, unassigned_workers)
+        provider_pools = _collect_provider_pools(paths)
 
         grp_findings, grp_details, group_chats, group_member_count, group_max_kb = (
             _check_active_group_member_bloat(paths, s_conn, bot_by_id, lang=lang)
@@ -2345,6 +3205,9 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
                 "fallbackBotName": fallback_bot_name,
                 "botChats": bot_chats,
                 "groupChats": group_chats,
+                "tokenLedgerSummary": token_ledger,
+                "unassignedWorkers24h": unassigned_workers,
+                "providerPools": provider_pools,
             },
         )
     finally:
@@ -2356,7 +3219,10 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
         dim_status = "error"
     elif findings:
         dim_status = "warning"
-    if dim_status == "ok":
+    only_layer = bool(findings) and all(str(f.get("id") or "") == "bot-3layer-mismatch" for f in findings)
+    if only_layer:
+        summary = str(findings[0].get("summary") or "")
+    elif dim_status == "ok":
         if group_member_count > 0:
             summary = tr(
                 lang,
@@ -2397,6 +3263,9 @@ def _check_home_chat_bloat(paths: DoctorPaths, lang: str = "zh") -> tuple[dict[s
             "fallbackBotName": fallback_bot_name,
             "botChats": bot_chats,
             "groupChats": group_chats,
+            "tokenLedgerSummary": token_ledger,
+            "unassignedWorkers24h": unassigned_workers,
+            "providerPools": provider_pools,
         },
     )
 
@@ -5312,6 +6181,9 @@ def run_audit(
 
     bot_chats = bot_vitals.pop("botChats", [])
     group_chats = bot_vitals.pop("groupChats", [])
+    token_ledger = bot_vitals.pop("tokenLedgerSummary", None) or _empty_token_ledger()
+    unassigned_workers = bot_vitals.pop("unassignedWorkers24h", [])
+    provider_pools = bot_vitals.pop("providerPools", [])
     mac_history = mac_vitals.pop("history30m", [])
     memory_buckets = mac_vitals.pop("memoryBuckets", [])
 
@@ -5359,6 +6231,9 @@ def run_audit(
             "memoryBuckets": memory_buckets,
             "botChats": bot_chats,
             "groupChats": group_chats,
+            "tokenLedgerSummary": token_ledger,
+            "unassignedWorkers24h": unassigned_workers,
+            "providerPools": provider_pools,
             "automations": auto_telemetry,
             "orcaProcess": orca_process,
             "busiestWorkspaces": busiest_workspaces,

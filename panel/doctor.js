@@ -199,6 +199,28 @@ const I18N = {
     botLimitTip: (kb) => `膨胀阈值 ${kb} KB`,
     showAllBots: (n) => `查看全部 ${n} 个 Bot`,
     showTopBots: '收起至前 6 项',
+    botViewLayers: '三层 & Token',
+    botViewSize: '会话体积',
+    ledgerTip: '24h 累计每轮上下文窗口读数（不是账单 token）',
+    ledgerLine: (turns, tok) => `24h · ${turns} 轮 · ${tok} tok`,
+    ledgerTurnsOnly: (turns) => `24h · ${turns} 轮 · tok N/A`,
+    ledgerIdle: '24h · 0 轮 · 空闲',
+    mismatchClear: '0 错配',
+    mismatchHot: (n) => `${n} 错配`,
+    layerIdle: '0 轮 · 空闲',
+    layerTurnsOnly: (n) => `${n} 轮 · tok N/A`,
+    layerTurnsTokens: (n, tok) => `${n} 轮 · ${tok} tok`,
+    layerEffortDefault: 'default',
+    layerModelEmpty: '未钉模型',
+    layerCopy: '复制调优命令',
+    layerReasons: {
+      deprecated_argon: 'Argon 已退出，建议改钉 Neon',
+      high_freq_heavy_carbon: '高频 Antigravity 仍使用 Carbon 重模型',
+      extreme_effort_overkill: '轮次偏高或本地引擎不宜使用极高 effort',
+      unlocked_model: '该引擎未钉住启动模型',
+      home_model_drift: '主会话模型已偏离启动配置',
+    },
+    unassignedWorkers: (turns, tok) => `独立子工作区 Workers · ${turns} 轮 · ${tok}`,
     autoMeta: (e, c, ev, o) => `${e}启用 · ${c}定时 · ${ev}事件 · ${o}单次`,
     autoEmpty: '暂无自动化调度数据',
     extraCron: (n) => `另有 ${n} 条后台周期任务`,
@@ -387,6 +409,28 @@ const I18N = {
     botLimitTip: (kb) => `Limit ${kb} KB`,
     showAllBots: (n) => `Show all ${n} bots`,
     showTopBots: 'Show top 6',
+    botViewLayers: '3-Layer & Tokens',
+    botViewSize: 'Chat Size',
+    ledgerTip: '24h cumulative per-turn context tokens (window reads, not billed usage)',
+    ledgerLine: (turns, tok) => `24h · ${turns} turns · ${tok} tok`,
+    ledgerTurnsOnly: (turns) => `24h · ${turns} turns · tok N/A`,
+    ledgerIdle: '24h · 0 turns · Idle',
+    mismatchClear: '0 mismatches',
+    mismatchHot: (n) => `${n} mismatches`,
+    layerIdle: '0 turns · Idle',
+    layerTurnsOnly: (n) => `${n} turns · tok N/A`,
+    layerTurnsTokens: (n, tok) => `${n} turns · ${tok} tok`,
+    layerEffortDefault: 'default',
+    layerModelEmpty: 'unpinned',
+    layerCopy: 'Copy Fix',
+    layerReasons: {
+      deprecated_argon: 'Argon is retired; pin Neon instead',
+      high_freq_heavy_carbon: 'High-frequency Antigravity is still on a heavy Carbon model',
+      extreme_effort_overkill: 'Extreme effort is costly at this turn rate',
+      unlocked_model: 'This agent has no pinned launch model',
+      home_model_drift: 'Home session model drifted from launch config',
+    },
+    unassignedWorkers: (turns, tok) => `Independent child-worktree workers · ${turns} turns · ${tok}`,
     autoMeta: (e, c, ev, o) => `${e} on · ${c} cron · ${ev} evt · ${o} 1x`,
     autoEmpty: 'No automation telemetry',
     extraCron: (n) => `+${n} background schedule(s)`,
@@ -1355,6 +1399,276 @@ function renderFleetAndWorkspaces(snap) {
   listEl.innerHTML = rows.length ? rows.join('') : `<p class="empty-inline">${escapeHtml(dict.wsEmpty)}</p>`
 }
 
+let botSubview = ''
+
+function setBotSubview(view) {
+  botSubview = view === 'size' ? 'size' : 'layers'
+  if (snapshot) renderBotChatsChart(snapshot)
+}
+
+function botsHaveLayerData(snap, bots) {
+  if (snap?.telemetry?.tokenLedgerSummary) return true
+  return bots.some((b) => b && (b.botId || b.tokenReportKind || b.launchModel || b.modelLabel || b.mismatches))
+}
+
+function resolveBotSubview(snap, bots) {
+  if (botSubview === 'layers' || botSubview === 'size') return botSubview
+  return botsHaveLayerData(snap, bots) ? 'layers' : 'size'
+}
+
+function formatTok(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0))
+  if (v >= 1000000) {
+    const m = v / 1000000
+    const digits = m >= 10 ? 1 : 2
+    return `${m.toFixed(digits).replace(/\.0+$/, '').replace(/(\.\d)0$/, '$1')}M`
+  }
+  if (v >= 1000) {
+    const k = v / 1000
+    const digits = k >= 10 ? 0 : 1
+    return `${k.toFixed(digits).replace(/\.0$/, '')}k`
+  }
+  return String(v)
+}
+
+function formatLayerMetric(b, dict) {
+  const turns = Number(b.turns24h) || 0
+  const kind = b.tokenReportKind || (turns > 0 ? 'turns_only' : 'idle')
+  if (kind === 'idle' || turns <= 0) return dict.layerIdle
+  if (kind === 'turns_only') return dict.layerTurnsOnly(turns)
+  return dict.layerTurnsTokens(turns, formatTok(b.contextTokens24h))
+}
+
+function sortLayerBots(bots) {
+  return bots.slice().sort((a, b) => {
+    const am = Array.isArray(a.mismatches) && a.mismatches.length ? 1 : 0
+    const bm = Array.isArray(b.mismatches) && b.mismatches.length ? 1 : 0
+    if (am !== bm) return bm - am
+    const at = Number(a.contextTokens24h) || 0
+    const bt = Number(b.contextTokens24h) || 0
+    if (at !== bt) return bt - at
+    const au = Number(a.turns24h) || 0
+    const bu = Number(b.turns24h) || 0
+    if (au !== bu) return bu - au
+    return String(a.name || '').localeCompare(String(b.name || ''))
+  })
+}
+
+function poolDisplayName(provider) {
+  const raw = String(provider || '').trim()
+  if (!raw || raw.includes('@') || raw.includes('/Users/') || raw.includes('\\Users\\')) return ''
+  const known = {
+    grok: 'Grok',
+    codex: 'Codex',
+    claude: 'Claude',
+    opencode: 'OpenCode',
+    'opencode-go': 'OpenCode',
+    gemini: 'Gemini',
+    antigravity: 'Antigravity',
+    deepseek: 'DeepSeek',
+  }
+  return known[raw.toLowerCase()] || raw.slice(0, 18)
+}
+
+function formatPoolPct(value) {
+  if (value == null || !Number.isFinite(Number(value))) return null
+  const n = Number(value)
+  if (Math.abs(n - Math.round(n)) < 0.05) return String(Math.round(n))
+  return n.toFixed(1)
+}
+
+function renderBotSubviewChrome(dict, view) {
+  const layersBtn = $('botViewLayersBtn')
+  const sizeBtn = $('botViewSizeBtn')
+  if (layersBtn) {
+    layersBtn.textContent = dict.botViewLayers
+    layersBtn.classList.toggle('is-active', view === 'layers')
+    layersBtn.setAttribute('aria-selected', view === 'layers' ? 'true' : 'false')
+  }
+  if (sizeBtn) {
+    sizeBtn.textContent = dict.botViewSize
+    sizeBtn.classList.toggle('is-active', view === 'size')
+    sizeBtn.setAttribute('aria-selected', view === 'size' ? 'true' : 'false')
+  }
+}
+
+function renderBotLedger(snap, dict, view) {
+  const el = $('botLedgerSummary')
+  if (!el) return
+  const sum = snap.telemetry?.tokenLedgerSummary
+  if (view !== 'layers' || !sum) {
+    el.hidden = true
+    el.innerHTML = ''
+    return
+  }
+  const turns = (Number(sum.totalBotTurns24h) || 0) + (Number(sum.totalWorkerTurns24h) || 0)
+  const tokens = (Number(sum.totalBotContextTokens24h) || 0) + (Number(sum.totalWorkerContextTokens24h) || 0)
+  const n = Number(sum.mismatchTotalCount) || 0
+  const line = turns <= 0 ? dict.ledgerIdle : tokens <= 0 ? dict.ledgerTurnsOnly(turns) : dict.ledgerLine(turns, formatTok(tokens))
+  const pill =
+    n > 0
+      ? `<span class="mismatch-pill is-hot">${escapeHtml(dict.mismatchHot(n))}</span>`
+      : `<span class="mismatch-pill is-ok">${escapeHtml(dict.mismatchClear)}</span>`
+  el.hidden = false
+  el.title = dict.ledgerTip
+  el.innerHTML = `<span class="ledger-line">${escapeHtml(line)}</span>${pill}`
+}
+
+function poolBalanceText(value) {
+  const text = String(value || '').trim()
+  if (!text || text.includes('@') || text.includes('/Users/') || text.includes('\\Users\\')) return ''
+  return text.slice(0, 40)
+}
+
+function poolHasSignal(p) {
+  if (!p || typeof p !== 'object') return false
+  if (p.sessionUsedPct != null || p.weeklyUsedPct != null || p.monthlyUsedPct != null) return true
+  if (poolBalanceText(p.balanceText)) return true
+  return Number(p.accountCount) > 0
+}
+
+function formatPoolChip(p) {
+  const name = poolDisplayName(p?.provider)
+  if (!name || !poolHasSignal(p)) return ''
+  const weekly = formatPoolPct(p.weeklyUsedPct)
+  const session = formatPoolPct(p.sessionUsedPct)
+  const monthly = formatPoolPct(p.monthlyUsedPct)
+  const balance = poolBalanceText(p.balanceText)
+  let detail = ''
+  if (weekly != null) detail = `${weekly}%/w`
+  else if (session != null) detail = `${session}%/s`
+  else if (monthly != null) detail = `${monthly}%/m`
+  else if (balance) detail = balance
+  const text = detail ? `${name} ${detail}` : name
+  return `<span class="bot-pool-chip">${escapeHtml(text)}</span>`
+}
+
+function renderBotPools(snap, view) {
+  const el = $('botPoolRow')
+  if (!el) return
+  const pools = view === 'layers' && Array.isArray(snap.telemetry?.providerPools) ? snap.telemetry.providerPools : []
+  const chips = pools.map((p) => formatPoolChip(p)).filter(Boolean)
+  el.hidden = chips.length === 0
+  el.innerHTML = chips.join('')
+}
+
+function renderUnassignedWorkers(snap, dict, view) {
+  const el = $('botUnassignedFoot')
+  if (!el) return
+  const rows = view === 'layers' && Array.isArray(snap.telemetry?.unassignedWorkers24h) ? snap.telemetry.unassignedWorkers24h : []
+  const turns = rows.reduce((sum, row) => sum + (Number(row?.turns24h) || 0), 0)
+  const tokens = rows.reduce((sum, row) => sum + (Number(row?.contextTokens24h) || 0), 0)
+  if (turns <= 0) {
+    el.hidden = true
+    el.textContent = ''
+    return
+  }
+  const tok = tokens <= 0 ? 'tok N/A' : `${formatTok(tokens)} tok`
+  el.hidden = false
+  el.textContent = dict.unassignedWorkers(turns, tok)
+}
+
+function renderSizeBotRow(b, dict, scaleMax) {
+  const fillPct = Math.min(100, Math.max(1.5, Number((((b.kb || 0) / scaleMax) * 100).toFixed(1))))
+  const tickPct = Math.min(98, Number((((b.errKb || 900) / scaleMax) * 100).toFixed(1)))
+  const forkTag = b.forkCount > 0 ? `<span class="bot-fork-tag">${escapeHtml(dict.botFork(b.forkCount))}</span>` : ''
+  const split =
+    Number(b.zstdKb) > 0 || Number(b.textBlobKb) > 0
+      ? `<div class="bot-split">${escapeHtml(dict.botBlobSplit(Number(b.payloadKb || 0).toFixed(1), Number(b.zstdKb || 0).toFixed(1), Number(b.textBlobKb || 0).toFixed(1)))}</div>`
+      : ''
+  return `
+    <div class="bot-row is-${escapeHtml(b.status)}">
+      <div class="bot-row-top">
+        <span class="bot-ident">
+          <span class="bot-name">${escapeHtml(b.name)}</span>
+          <span class="bot-agent-tag">${escapeHtml(b.agent)}</span>
+          ${forkTag}
+        </span>
+        <span class="bot-metric">${escapeHtml(dict.botMetric(Number(b.kb || 0).toFixed(1), b.items))}</span>
+      </div>
+      ${split}
+      <div class="bot-track">
+        <div class="bot-fill" style="width:${fillPct}%"></div>
+        <div class="bot-thresh-tick" style="left:${tickPct}%" title="${escapeHtml(dict.botLimitTip(b.errKb))}"></div>
+      </div>
+    </div>`
+}
+
+function compactModelId(raw) {
+  const text = String(raw || '').trim()
+  if (!text || text.includes('@') || text.includes('/Users/') || text.includes('\\Users\\')) return ''
+  let concrete = text
+  if (text.startsWith('[') && text.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(text)
+      if (Array.isArray(parsed)) {
+        for (let i = parsed.length - 1; i >= 0; i -= 1) {
+          if (typeof parsed[i] === 'string' && parsed[i].trim()) {
+            concrete = parsed[i].trim()
+            break
+          }
+        }
+      }
+    } catch {
+      concrete = text
+    }
+  }
+  if (concrete.includes('@') || concrete.includes('/Users/') || concrete.includes('\\Users\\')) return ''
+  const labels = {
+    'gemini-pro-orchestrator': 'Orchestrator (Carbon)',
+    'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+    'gemini-pro-orchestrator-argon': 'Orchestrator (Argon)',
+  }
+  if (labels[concrete]) return labels[concrete]
+  const lowered = concrete.toLowerCase()
+  const stem = concrete.replace(/\/+$/, '').split('/').pop() || concrete
+  if (lowered.includes('qwen4') && lowered.includes('35b')) return lowered.includes('mtp') ? 'Qwen4-35B-mtp' : stem.slice(0, 24)
+  return stem.slice(0, 32)
+}
+
+function renderLayerBotRow(b, dict, scaleMax) {
+  const mismatches = Array.isArray(b.mismatches) ? b.mismatches : []
+  const layers = new Set(mismatches.map((m) => m && m.layer).filter(Boolean))
+  const modelHot = layers.has('model') || layers.has('drift')
+  const effortHot = layers.has('effort')
+  const launchEffort = String(b.launchEffort || '').trim()
+  const activeEffort = String(b.activeEffort || '').trim()
+  const effortDrifted = effortHot && launchEffort && activeEffort && launchEffort !== activeEffort
+  const effort = effortDrifted ? `${launchEffort} -> ${activeEffort}` : activeEffort || launchEffort || dict.layerEffortDefault
+  const modelLabel = b.modelLabel || b.launchModel || b.activeModel || dict.layerModelEmpty
+  const launchModel = String(b.launchModel || '').trim()
+  const activeModel = String(b.activeModel || '').trim()
+  const modelDrifted = mismatches.some((m) => m && m.id === 'home_model_drift') && launchModel && activeModel && activeModel !== launchModel
+  const activeCompact = modelDrifted ? compactModelId(activeModel) : ''
+  const modelText = modelDrifted && activeCompact ? `${modelLabel} -> ${activeCompact}` : modelLabel
+  const tipModel = modelDrifted ? `${launchModel} -> ${activeModel}` : launchModel || activeModel || modelLabel
+  const metric = formatLayerMetric(b, dict)
+  const kind = b.tokenReportKind || 'idle'
+  const magnitude = kind === 'turns_only' ? Number(b.turns24h) || 0 : Number(b.contextTokens24h) || 0
+  const fillPct = scaleMax > 0 ? Math.min(100, Math.max(magnitude > 0 ? 4 : 0, (magnitude / scaleMax) * 100)) : 0
+  const reason = mismatches.length ? dict.layerReasons[mismatches[0].id] || mismatches[0].reason || mismatches[0].id : ''
+  const cmd = mismatches.map((m) => m && m.suggestedCommand).find(Boolean) || ''
+  const copyBtn = cmd
+    ? `<button type="button" class="btn-layer-copy" data-copy-cmd="${escapeHtml(cmd)}">${escapeHtml(dict.layerCopy)}</button>`
+    : ''
+  return `
+    <div class="bot-row is-layer${mismatches.length ? ' is-mismatch' : ''}" data-bot-name="${escapeHtml(b.name)}">
+      <div class="bot-row-top">
+        <span class="bot-ident">
+          <span class="bot-name">${escapeHtml(b.name)}</span>
+        </span>
+        <span class="bot-metric">${escapeHtml(metric)}</span>
+      </div>
+      <div class="layer-badges">
+        <span class="layer-badge" title="Agent">${escapeHtml(b.agent || 'agent')}</span>
+        <span class="layer-badge${modelHot ? ' badge-mismatch' : ''}${modelDrifted && activeCompact ? ' is-drift-badge' : ''}" title="${escapeHtml(tipModel)}">${escapeHtml(modelText)}</span>
+        <span class="layer-badge${effortHot ? ' badge-mismatch' : ''}" title="${escapeHtml(effortDrifted ? effort : 'Effort')}">${escapeHtml(effort || dict.layerEffortDefault)}</span>
+      </div>
+      <div class="bot-track bot-token-track"><div class="bot-fill" style="width:${fillPct}%"></div></div>
+      ${reason ? `<div class="layer-reason-row"><span class="layer-reason">${escapeHtml(reason)}</span>${copyBtn}</div>` : ''}
+    </div>`
+}
+
 function renderBotChatsChart(snap) {
   const dict = t()
   const wk = snap.vitals?.workers || {}
@@ -1365,48 +1679,36 @@ function renderBotChatsChart(snap) {
   const toggleBtn = $('toggleAllBotsBtn')
   if (!metaEl || !listEl || !footEl || !toggleBtn) return
 
+  const view = resolveBotSubview(snap, bots)
+  renderBotSubviewChrome(dict, view)
   metaEl.textContent = dict.botChatsMeta(wk.activeWorktreeCount ?? 0, wk.botCount ?? 0)
+  renderBotLedger(snap, dict, view)
+  renderBotPools(snap, view)
+  renderUnassignedWorkers(snap, dict, view)
+
   if (!bots.length) {
     footEl.hidden = true
     listEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.botChatsEmpty)}</p>`
     return
   }
 
-  const maxKb = Math.max(...bots.map((b) => Number(b.kb) || 0))
-  const scaleMax = Math.max(960, maxKb * 1.08)
-  const visible = showAllBots ? bots : bots.slice(0, 6)
+  const ordered = view === 'layers' ? sortLayerBots(bots) : bots
+  const visible = showAllBots ? ordered : ordered.slice(0, 6)
+  if (view === 'layers') {
+    const scaleMax = Math.max(1, ...ordered.map((b) => {
+      const kind = b.tokenReportKind || 'idle'
+      return kind === 'turns_only' ? Number(b.turns24h) || 0 : Number(b.contextTokens24h) || 0
+    }))
+    listEl.innerHTML = visible.map((b) => renderLayerBotRow(b, dict, scaleMax)).join('')
+  } else {
+    const maxKb = Math.max(...bots.map((b) => Number(b.kb) || 0))
+    const scaleMax = Math.max(960, maxKb * 1.08)
+    listEl.innerHTML = visible.map((b) => renderSizeBotRow(b, dict, scaleMax)).join('')
+  }
 
-  listEl.innerHTML = visible
-    .map((b) => {
-      const fillPct = Math.min(100, Math.max(1.5, Number((((b.kb || 0) / scaleMax) * 100).toFixed(1))))
-      const tickPct = Math.min(98, Number((((b.errKb || 900) / scaleMax) * 100).toFixed(1)))
-      const forkTag = b.forkCount > 0 ? `<span class="bot-fork-tag">${escapeHtml(dict.botFork(b.forkCount))}</span>` : ''
-      return `
-        <div class="bot-row is-${escapeHtml(b.status)}">
-          <div class="bot-row-top">
-            <span class="bot-ident">
-              <span class="bot-name">${escapeHtml(b.name)}</span>
-              <span class="bot-agent-tag">${escapeHtml(b.agent)}</span>
-              ${forkTag}
-            </span>
-            <span class="bot-metric">${escapeHtml(dict.botMetric(Number(b.kb || 0).toFixed(1), b.items))}</span>
-          </div>
-          ${
-            Number(b.zstdKb) > 0 || Number(b.textBlobKb) > 0
-              ? `<div class="bot-split">${escapeHtml(dict.botBlobSplit(Number(b.payloadKb || 0).toFixed(1), Number(b.zstdKb || 0).toFixed(1), Number(b.textBlobKb || 0).toFixed(1)))}</div>`
-              : ''
-          }
-          <div class="bot-track">
-            <div class="bot-fill" style="width:${fillPct}%"></div>
-            <div class="bot-thresh-tick" style="left:${tickPct}%" title="${escapeHtml(dict.botLimitTip(b.errKb))}"></div>
-          </div>
-        </div>`
-    })
-    .join('')
-
-  if (bots.length > 6) {
+  if (ordered.length > 6) {
     footEl.hidden = false
-    toggleBtn.textContent = showAllBots ? dict.showTopBots : dict.showAllBots(bots.length)
+    toggleBtn.textContent = showAllBots ? dict.showTopBots : dict.showAllBots(ordered.length)
   } else {
     footEl.hidden = true
   }
@@ -1839,7 +2141,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.5.0'
+    const ver = snap.pluginVersion || '1.6.0'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -2277,6 +2579,16 @@ $('consultForm')?.addEventListener('submit', (e) => {
 $('toggleAllBotsBtn')?.addEventListener('click', () => {
   showAllBots = !showAllBots
   if (snapshot) renderBotChatsChart(snapshot)
+})
+
+$('botViewLayersBtn')?.addEventListener('click', () => setBotSubview('layers'))
+$('botViewSizeBtn')?.addEventListener('click', () => setBotSubview('size'))
+
+$('botChatsList')?.addEventListener('click', (e) => {
+  const btn = e.target?.closest?.('[data-copy-cmd]')
+  if (!btn) return
+  const cmd = btn.getAttribute('data-copy-cmd') || ''
+  if (cmd) void copyTextWithFeedback(cmd, t().cmdCopied, t().copyFallback)
 })
 
 $('matrixStrip')?.addEventListener('click', (e) => {
