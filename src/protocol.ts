@@ -9,6 +9,12 @@ export interface DoctorIssueDraft {
   body: string
 }
 
+export interface DoctorCopyCommand {
+  id: string
+  label: string
+  text: string
+}
+
 export interface DoctorFindingMetric {
   currentKb: number
   limitKb: number
@@ -35,6 +41,12 @@ export interface DoctorFinding {
   metric?: DoctorFindingMetric
   /** Anonymized upstream issue draft for Orca-side bugs. */
   issueDraft?: DoctorIssueDraft | null
+  /** Safe one-line summary with no message text. */
+  safeSummary?: string
+  /** Owning bot display name when the finding is about one bot. */
+  botName?: string
+  /** Commands the sidebar can copy. Text is a command, never message contents. */
+  copyCommands?: DoctorCopyCommand[]
   /**
    * Group member bloat only: projected effect on the room's Mobile first screen if the member
    * were removed (Orca freezes its turn items into group messages). `unsafe` means Doctor will

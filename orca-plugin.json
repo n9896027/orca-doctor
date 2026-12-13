@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.4.5",
-  "description": "Zero-token 7-dimension clinical diagnostics, dual-skin Precision HUD (Obsidian ⇄ Forged Carbon Gold), human-vs-AI worktime leverage, 1-click safe optimizer, paired fleet & workspace vitals, and CleanNest telemetry for Orca (EN/简体中文). 零 Token 7 维只读体检、黑曜/锻造碳金双皮肤 HUD、人机算力杠杆、一键安全优化与 CleanNest 遥测。",
+  "version": "1.5.0",
+  "description": "Companion SRE bay for Orca v1.4.308+ multi-bot fleets: zero-token diagnostics, lost group-reply recovery, Home Chat text-vs-zstd sizing, dual-skin HUD, and allowlisted self-healing (EN/简体中文). Orca v1.4.308+ 多 Bot 舰队伴生 SRE 舱：零 Token 只读体检、群聊漏显找回、主聊天文本与 zstd 体积、双皮肤与白名单自愈。",
   "author": {
     "name": "n9896027",
     "url": "https://github.com/n9896027"
@@ -15,7 +15,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Doctor for Orca v1.4.5: Dual-skin Precision Telemetry HUD (Obsidian & Forged Carbon), worktime leverage, 7-dim inspector & 1-click fixes"
+    "alt": "Doctor for Orca v1.5.0: companion SRE bay for Orca v1.4.308+ multi-bot fleets, dual-skin HUD, lost reply recovery"
   },
   "screenshots": [
     {

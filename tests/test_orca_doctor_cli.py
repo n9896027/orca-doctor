@@ -521,6 +521,57 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(len(hide_calls), 1)
             self.assertIn("id:id-stale-clean", hide_calls[0])
 
+    def test_native_disk_cleanup_folds_stale_repos_and_workspace_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            stale = [{"id": "id-old", "displayName": "old-repo", "inactiveDays": 30, "path": "/tmp/old"}]
+            cleanup = {"count": 2, "reclaimMb": 4.0, "names": ["demo/wt"]}
+
+            def collect(ver: str) -> dict:
+                with mock.patch.object(cli, "_read_orca_app_version", return_value=ver), mock.patch.object(
+                    cli, "_collect_stale_git_repos", return_value=stale
+                ), mock.patch.object(
+                    cli, "_collect_cleanup_candidates", return_value=cleanup
+                ), mock.patch.object(cli, "_collect_reclaimable_files", return_value=[]), mock.patch.object(
+                    cli, "_collect_releasable_workers", return_value=[]
+                ), mock.patch.object(cli, "_collect_reapable_orphan_pids", return_value=[]):
+                    return cli._collect_performance_optimizer(paths, lang="en")
+
+            folded = collect("1.4.308")
+            folded_ids = {a["id"] for a in folded["autoActions"]}
+            self.assertNotIn("hide_stale_repos", folded_ids)
+            self.assertNotIn("run_workspace_cleanup", folded_ids)
+            note = folded["metrics"]["nativeDiskCleanup"]
+            self.assertTrue(note["active"])
+            self.assertEqual(note["foldedStaleRepos"], 1)
+            self.assertEqual(note["foldedCleanupCount"], 2)
+            self.assertIn("1.4.308", note["note"])
+
+            legacy = collect("1.4.307")
+            legacy_ids = {a["id"] for a in legacy["autoActions"]}
+            self.assertIn("hide_stale_repos", legacy_ids)
+            self.assertIn("run_workspace_cleanup", legacy_ids)
+            self.assertFalse(legacy["metrics"]["nativeDiskCleanup"]["active"])
+
+            with mock.patch.object(cli, "_orca_native_disk_cleanup_active", return_value=True), mock.patch.object(
+                cli, "_collect_stale_git_repos", return_value=stale
+            ), mock.patch.object(cli, "_collect_cleanup_candidates", return_value=cleanup), mock.patch.object(
+                cli, "_collect_reclaimable_files", return_value=[]
+            ), mock.patch.object(cli, "_collect_releasable_workers", return_value=[]), mock.patch.object(
+                cli, "_collect_reapable_orphan_pids", return_value=[]
+            ), mock.patch.object(cli, "_run_orca_json", return_value=(True, {"worktrees": []}, "")):
+                skipped = cli.run_fix(paths, "optimize_all:safe", lang="en")
+            self.assertTrue(skipped["ok"])
+            self.assertEqual(skipped["steps"], [])
+
     def test_optimize_all_safe_aggregates_and_rejects_invalid_target(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -835,7 +886,8 @@ class TestOrcaDoctorCli(unittest.TestCase):
                     ("sid-mail", 1, f"legacy:{recent_ts + 1015}-bbbbbbbbbbbbbbbb", prose_long),
                     ("sid-noreply", 1, f"legacy:{recent_ts + 2010}-cccccccccccccccc", prose_noreply),
                     ("sid-stale", 1, f"legacy:{stale_ts + 20}-dddddddddddddddd", prose_long),
-                    ("sid-same-uuid", 1, f"legacy:{op_same_uuid}", prose_long),
+                    # Same operation id with short prose stays quiet. Long same-op text is covered separately.
+                    ("sid-same-uuid", 1, f"legacy:{op_same_uuid}", prose_short),
                     ("sid-too-late", 1, f"legacy:{recent_ts + 4000 + 5001}-eeeeeeeeeeeeeeee", prose_long),
                     ("sid-short", 1, f"legacy:{recent_ts + 5015}-ffffffffffffffff", prose_short),
                     ("sid-err", 1, f"legacy:{recent_ts + 6015}-1111111111111111", prose_long),
@@ -1005,6 +1057,63 @@ class TestOrcaDoctorCli(unittest.TestCase):
             snap = cli.run_audit(paths, lang="en", include_fleet=False)
             self.assertEqual(len(snap["dimensions"]), 7)
             self.assertFalse(any(f["id"].startswith("group-reply-swallowed-") for f in snap["findings"]))
+
+    def test_group_reply_lost_same_operation_offers_commands_without_leaking_prose(self) -> None:
+        now_ms = int(time.time() * 1000)
+        created = now_ms - 15 * 60 * 1000
+        op = f"{created}-abcdefabcdefabcd"
+        secret = "PRIVATE_LOST_REPLY_SENTINEL_SHOULD_NOT_ENTER_THE_AUDIT"
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_swallowed_fixture(
+                Path(td),
+                profile_bots=[{"id": "bot-9", "name": "Fleet Bot", "folder": "fleet-bot"}],
+                groups=[("grp-9", {"name": "Fleet Room", "replyMode": "coordinator", "members": []})],
+                messages=[
+                    (
+                        30,
+                        "msg-9",
+                        "grp-9",
+                        {
+                            "groupId": "grp-9",
+                            "createdAt": created,
+                            "turns": [
+                                {
+                                    "botId": "bot-9",
+                                    "botName": "Fleet Bot",
+                                    "sessionId": "sid-fleet",
+                                    "operationId": op,
+                                    "outcome": "success",
+                                }
+                            ],
+                        },
+                    )
+                ],
+                journal_rows=[
+                    (
+                        "sid-fleet",
+                        1,
+                        f"legacy:{op}",
+                        json.dumps({"body": {"text": secret}}),
+                    )
+                ],
+            )
+            _dim, findings = cli._check_soul_and_groups(paths, lang="en")
+            self.assertEqual(len(findings), 1)
+            found = findings[0]
+            self.assertEqual(found["botName"], "Fleet Bot")
+            self.assertIn("Fleet Bot", found["safeSummary"])
+            self.assertIn("missing room reply", found["safeSummary"])
+            self.assertNotIn(secret, found["safeSummary"])
+            cmds = {c["id"]: c["text"] for c in found["copyCommands"]}
+            self.assertIn("recover-reply", cmds["recover"])
+            self.assertIn("--session sid-fleet", cmds["recover"])
+            self.assertIn(f"--operation {op}", cmds["recover"])
+            self.assertEqual(cmds["jump"], "orca bot chats open sid-fleet --bot fleet-bot --focus")
+            serialized = json.dumps(findings, ensure_ascii=False)
+            self.assertNotIn(secret, serialized)
+            recovered = cli.run_recover_reply(paths, "sid-fleet", [op])
+            self.assertTrue(recovered["ok"])
+            self.assertEqual(recovered["items"][0]["text"], secret)
 
     def _setup_group_bloat_fixture(
         self,
@@ -1224,6 +1333,68 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(gchats[0]["blobKb"], 1200.0)
             self.assertEqual(gchats[-1]["kb"], 500.0)
             self.assertEqual(gchats[-1]["status"], "ok")
+
+    def test_home_chat_bloat_ranks_text_against_zstd_and_copies_new_chat(self) -> None:
+        secret = "HOME_BLOB_SECRET_MUST_NOT_LEAK"
+        payload = json.dumps({"text": secret + ("x" * 40)})
+        zstd_blob = b"\x28\xb5\x2f\xfd" + (b"z" * (500 * 1024))
+        plain_blob = b"tool-plain" + (b"p" * (30 * 1024))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prof = root / "profiles" / "local-default"
+            prof.mkdir(parents=True)
+            (root / "bots").mkdir()
+            (root / "logs").mkdir()
+            p_conn = sqlite3.connect(prof / "profile-state.db")
+            p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+            p_conn.execute(
+                "INSERT INTO profile_state_documents VALUES ('bots', ?)",
+                (
+                    json.dumps(
+                        [
+                            {
+                                "id": "bot-home",
+                                "name": "Home Bot",
+                                "folder": "home-bot",
+                                "agent": "codex",
+                                "chatSessionId": "home-sid-1",
+                            }
+                        ]
+                    ),
+                ),
+            )
+            p_conn.commit()
+            p_conn.close()
+            s_conn = sqlite3.connect(root / "agent-session-domain.db")
+            s_conn.execute("CREATE TABLE journal_items (session_id TEXT, payload_json TEXT, output_blob BLOB)")
+            s_conn.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
+            s_conn.execute("INSERT INTO journal_items VALUES (?, ?, ?)", ("home-sid-1", payload, zstd_blob))
+            s_conn.execute("INSERT INTO journal_items VALUES (?, ?, ?)", ("home-sid-1", payload, plain_blob))
+            s_conn.commit()
+            s_conn.close()
+            paths = cli.DoctorPaths(
+                orca_bin="/nonexistent-orca-bin",
+                cleannest_bin="/nonexistent-cleannest-bin",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            dim, findings, vitals = cli._check_home_chat_bloat(paths, lang="en")
+            home_findings = [f for f in findings if str(f["id"]).startswith("chat-bloat-")]
+            self.assertEqual(dim["status"], "warning")
+            self.assertEqual(len(home_findings), 1)
+            found = home_findings[0]
+            self.assertIn("zstd=", found["evidence"])
+            self.assertIn("textBlob=", found["evidence"])
+            self.assertIn("stays in history", found["steps"][0])
+            self.assertIn("orca bot new-chat --bot home-bot", found["copyCommands"][0]["text"])
+            chat = vitals["botChats"][0]
+            self.assertGreater(chat["kb"], chat["payloadKb"])
+            self.assertGreater(chat["zstdKb"], chat["textBlobKb"])
+            self.assertGreater(chat["blobShare"], 0.3)
+            serialized = json.dumps({"dim": dim, "findings": findings, "vitals": vitals}, ensure_ascii=False)
+            self.assertNotIn(secret, serialized)
 
     def test_rerun_automation_validates_id_guards_active_runs_and_reruns(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1555,7 +1726,9 @@ class TestOrcaDoctorCli(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_frozen_group_fixture(Path(td), group_name="SecretWatermelonRoom", msg_records=records)
-            findings, details = cli._check_group_frozen_payload_bloat(paths, lang="zh")
+            # Pin the verified release so this case stays an error on hosts running a newer Orca.
+            with mock.patch.object(cli, "_read_orca_app_version", return_value="1.4.305"):
+                findings, details = cli._check_group_frozen_payload_bloat(paths, lang="zh")
             self.assertEqual(len(findings), 1)
             f = findings[0]
             self.assertEqual(f["severity"], "error")
