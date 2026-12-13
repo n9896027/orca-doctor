@@ -1020,7 +1020,7 @@ function renderYouCard(g, snap) {
         ${dismissBtnHtml(g)}
       </div>
       ${g.lead.hint || metricLine ? `<p class="tri-hint">${escapeHtml(g.lead.hint || '')}${metricLine}</p>` : ''}
-      ${lostReplyHtml(g)}
+      ${g.items.length === 1 ? lostReplyHtml(g) : ''}
       ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
       ${detailsHtml(g, snap, dict.more, isOpen)}
     </article>`
@@ -1050,6 +1050,7 @@ function renderLaterTier(tri, snap) {
             <span class="tri-later-actions">${fixHtml}${dismissBtnHtml(g)}</span>
           </div>
           ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
+          ${g.items.length === 1 ? lostReplyHtml(g) : ''}
           ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
           ${detailsHtml(g, snap, dict.more, isOpen)}
         </div>`

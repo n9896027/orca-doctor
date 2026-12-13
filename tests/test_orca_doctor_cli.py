@@ -21,6 +21,144 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import orca_doctor_cli as cli  # noqa: E402
 
+PANEL_DIR = Path(__file__).resolve().parents[1] / "panel"
+
+# Node harness that loads the real panel/doctor.js in a bare vm context (no
+# browser, no orca API) so its pure triage/render helpers can be exercised.
+# It reports rendered HTML plus hit counts instead of asserting, keeping all
+# expectations in the Python test.
+_PANEL_RENDER_PROBE = r"""
+'use strict'
+const fs = require('node:fs')
+const vm = require('node:vm')
+
+const doctorPath = process.argv[2]
+if (!doctorPath) {
+  console.error('usage: node probe.cjs <panel/doctor.js>')
+  process.exit(2)
+}
+const source = fs.readFileSync(doctorPath, 'utf8')
+const PROSE = 'PRIVATE_PROSE_SENTINEL_DO_NOT_RENDER'
+const noop = () => {}
+const classList = { contains: () => false, toggle: noop, add: noop, remove: noop }
+
+function makeContext(language) {
+  const sandbox = {
+    document: {
+      documentElement: { classList, dataset: {}, lang: '' },
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      addEventListener: noop,
+      removeEventListener: noop,
+      visibilityState: 'visible',
+    },
+    navigator: { language },
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    console,
+    setInterval: () => 0,
+    clearInterval: noop,
+    setTimeout: noop,
+    clearTimeout: noop,
+  }
+  vm.createContext(sandbox)
+  vm.runInContext(source, sandbox, { filename: doctorPath })
+  return sandbox
+}
+
+// Mirrors the shape of a group-reply-unposted finding; `prose`/`text`/
+// `excerptText` are deliberate leak probes the panel must never print.
+function finding(id, bot, excerptKb, severity) {
+  return {
+    id,
+    dimension: 'soul_and_group_hygiene',
+    severity: severity || 'warning',
+    title: 'Group reply never landed',
+    evidence: 'Journal has finished text and the room has no posted reply row.',
+    fixable: false,
+    fixAction: null,
+    groupKey: 'group-reply-unposted',
+    groupTitle: 'Lost group replies',
+    hint: 'Copy a recover or jump command; the audit keeps the size and the owning bot only',
+    summary: bot + ' · 1 unposted · excerpt ' + excerptKb + ' KB',
+    safeSummary: bot + ' · 1 unposted · excerpt ' + excerptKb + ' KB',
+    botName: bot,
+    copyCommands: [],
+    lostReply: {
+      groupId: 'group-fixture',
+      groupName: 'Fleet Room',
+      missingReplyCount: 1,
+      latest: { sessionId: 'session-fixture', turnId: '1', excerptKb, endedAt: 1, copyCommand: '', botName: bot },
+    },
+    steps: ['The member chat has the finished text, and the room has no posted reply for it.'],
+    prose: PROSE,
+    text: PROSE,
+    excerptText: PROSE,
+  }
+}
+
+function countOf(haystack, needle) {
+  if (!needle) return 0
+  let n = 0
+  let i = haystack.indexOf(needle)
+  while (i !== -1) {
+    n += 1
+    i = haystack.indexOf(needle, i + needle.length)
+  }
+  return n
+}
+
+const out = {}
+for (const language of ['en-US', 'zh-CN']) {
+  const ctx = makeContext(language)
+  const singleTri = ctx.triageFindings({ findings: [finding('single-a', 'Fleet Bot A', 12.3)] })
+  const multiTri = ctx.triageFindings({
+    findings: [finding('multi-b', 'Fleet Bot B', 5.1), finding('multi-c', 'Fleet Bot C', 7.5)],
+  })
+  const singleLine = ctx.lostReplyHtml(singleTri.later[0])
+  const multiLines = multiTri.later.map((g) => ctx.lostReplyHtml(g))
+  const singleHtml = ctx.renderLaterTier(singleTri, {})
+  const multiHtml = ctx.renderLaterTier(multiTri, {})
+
+  const youSingleTri = ctx.triageFindings({ findings: [finding('you-single', 'Fleet Bot D', 3.2, 'error')] })
+  const youMultiTri = ctx.triageFindings({
+    findings: [finding('you-multi-e', 'Fleet Bot E', 2.5, 'error'), finding('you-multi-f', 'Fleet Bot F', 4.8, 'error')],
+  })
+  const youSingleLine = ctx.lostReplyHtml(youSingleTri.you[0])
+  const youMultiLines = youMultiTri.you.map((g) => ctx.lostReplyHtml(g))
+  const youSingleHtml = ctx.renderYouCard(youSingleTri.you[0], {})
+  const youMultiHtml = ctx.renderYouCard(youMultiTri.you[0], {})
+
+  out[language] = {
+    single: {
+      severity: singleTri.later[0] ? singleTri.later[0].severity : null,
+      youCount: singleTri.you.length,
+      laterCount: singleTri.later.length,
+      itemCount: singleTri.later[0] ? singleTri.later[0].items.length : 0,
+      line: singleLine,
+      lineHits: countOf(singleHtml, singleLine),
+      rowHits: countOf(singleHtml, 'class="tri-row-text"'),
+      html: singleHtml,
+    },
+    multi: {
+      laterCount: multiTri.later.length,
+      itemCount: multiTri.later.reduce((s, g) => s + g.items.length, 0),
+      lines: multiLines,
+      lineHits: multiLines.map((line) => countOf(multiHtml, line)),
+      rowHits: countOf(multiHtml, 'class="tri-row-text"'),
+      html: multiHtml,
+    },
+    youSingle: { line: youSingleLine, lineHits: countOf(youSingleHtml, youSingleLine), html: youSingleHtml },
+    youMulti: {
+      lines: youMultiLines,
+      lineHits: youMultiLines.map((line) => countOf(youMultiHtml, line)),
+      html: youMultiHtml,
+    },
+    proseSentinel: PROSE,
+  }
+}
+process.stdout.write(JSON.stringify(out))
+"""
+
 
 class TestOrcaDoctorCli(unittest.TestCase):
     def test_privacy_path_guard_and_redaction(self) -> None:
@@ -2252,6 +2390,79 @@ class TestOrcaDoctorCli(unittest.TestCase):
             dumped = json.dumps(res)
             self.assertNotIn("secret-repo", dumped)
             self.assertNotIn("countedPRs", dumped)
+
+    def test_panel_doctor_surfaces_lost_reply_summary_in_warning_tier(self) -> None:
+        """panel/doctor.js must show the lost-reply excerpt on the card face.
+
+        Regression for the v1.5.0 release-gate P1: ``lostReplyHtml(g)`` was only
+        mounted in ``renderYouCard`` (the error tier) while every
+        ``group-reply-unposted`` finding is emitted with ``severity: "warning"``
+        and therefore renders through ``renderLaterTier``.  A single-item card
+        must show the summary line once, a merged card must not repeat it on top
+        of ``rowsHtml``, and no message prose may reach the rendered HTML.
+        """
+        doctor_js = PANEL_DIR / "doctor.js"
+        self.assertTrue(doctor_js.is_file(), f"missing {doctor_js}")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required to execute panel/doctor.js")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "panel_render_probe.cjs"
+            probe.write_text(_PANEL_RENDER_PROBE, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(probe), str(doctor_js)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(proc.returncode, 0, f"panel render probe failed: {proc.stderr}")
+        report = json.loads(proc.stdout)
+        self.assertEqual(sorted(report), ["en-US", "zh-CN"])
+
+        sentinel = report["en-US"]["proseSentinel"]
+        self.assertEqual(report["zh-CN"]["proseSentinel"], sentinel)
+
+        for language, checks in report.items():
+            with self.subTest(language=language):
+                single = checks["single"]
+                # `group-reply-unposted` is a warning: triage routes it to the
+                # later tier and never to the error card.
+                self.assertEqual(single["severity"], "warning")
+                self.assertEqual(single["youCount"], 0)
+                self.assertEqual(single["laterCount"], 1)
+                self.assertEqual(single["itemCount"], 1)
+                # The expected line is the real renderer output, so the zh/en
+                # wording can never drift away from the assertion.
+                self.assertTrue(single["line"].startswith('<p class="tri-hint">'))
+                self.assertTrue(single["line"].endswith("12.3 KB</p>"))
+                self.assertEqual(single["lineHits"], 1)
+                self.assertEqual(single["rowHits"], 0)
+                self.assertNotIn("tri-rows", single["html"])
+                self.assertIn("finding-evidence-fold", single["html"])
+
+                multi = checks["multi"]
+                self.assertEqual(multi["laterCount"], 1)
+                self.assertEqual(multi["itemCount"], 2)
+                self.assertEqual(len(multi["lines"]), 1)
+                # The line still renders in isolation, so the item-count guard
+                # is what keeps a merged card from double-reporting the lead.
+                self.assertTrue(multi["lines"][0].startswith('<p class="tri-hint">'))
+                self.assertEqual(multi["lineHits"], [0])
+                self.assertEqual(multi["rowHits"], 2)
+                self.assertIn("finding-evidence-fold", multi["html"])
+
+                you_single = checks["youSingle"]
+                self.assertTrue(you_single["line"].startswith('<p class="tri-hint">'))
+                self.assertEqual(you_single["lineHits"], 1)
+
+                you_multi = checks["youMulti"]
+                self.assertEqual(len(you_multi["lines"]), 1)
+                self.assertTrue(you_multi["lines"][0].startswith('<p class="tri-hint">'))
+                self.assertEqual(you_multi["lineHits"], [0])
+
+                for surface in ("single", "multi", "youSingle", "youMulti"):
+                    self.assertNotIn(sentinel, checks[surface]["html"], f"{language} {surface} leaked prose")
 
 
 if __name__ == "__main__":
