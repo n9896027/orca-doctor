@@ -157,6 +157,59 @@ export interface DoctorBotChatLoad {
   errKb: number
   status: DimensionStatus
   forkCount: number
+  botId?: string
+  /** Raw launch model. A JSON provider/model array is kept as stored. */
+  launchModel?: string
+  /** Compact label for the 366px badge. Full launchModel stays on the tooltip. */
+  modelLabel?: string
+  launchEffort?: string
+  /** Home-session options.model. Empty when the session record has no model. */
+  activeModel?: string
+  activeEffort?: string
+  turns24h?: number
+  /** Sum of per-turn context window reads over 24h, not billed tokens. */
+  contextTokens24h?: number
+  peakContextTokens24h?: number
+  tokenReportKind?: 'reported' | 'estimated' | 'turns_only' | 'idle'
+  mismatches?: DoctorBotLayerMismatch[]
+}
+
+export interface DoctorBotLayerMismatch {
+  id: string
+  severity: FindingSeverity
+  layer: 'model' | 'effort' | 'drift'
+  reason?: string
+  suggestedCommand?: string | null
+}
+
+export interface DoctorUnassignedWorkerLoad {
+  provider: string
+  sessions24h: number
+  turns24h: number
+  contextTokens24h: number
+  tokenReportKind: 'reported' | 'estimated' | 'turns_only' | 'idle'
+}
+
+export interface DoctorTokenLedgerSummary {
+  windowHours: number
+  totalBotTurns24h: number
+  totalBotContextTokens24h: number
+  totalWorkerTurns24h: number
+  totalWorkerContextTokens24h: number
+  mismatchBotCount: number
+  mismatchTotalCount: number
+}
+
+export interface DoctorProviderPoolSummary {
+  provider: string
+  planType?: string
+  sessionUsedPct?: number | null
+  weeklyUsedPct?: number | null
+  monthlyUsedPct?: number | null
+  accountCount?: number
+  activePoolPct?: number | null
+  balanceText?: string
+  status?: string
 }
 
 export interface DoctorLostReplyLatest {
@@ -333,6 +386,9 @@ export interface DoctorTelemetry {
   optimizer?: DoctorOptimizerState | null
   trend?: DoctorTrendState | null
   usageStats?: DoctorUsageStats | null
+  tokenLedgerSummary?: DoctorTokenLedgerSummary | null
+  unassignedWorkers24h?: DoctorUnassignedWorkerLoad[]
+  providerPools?: DoctorProviderPoolSummary[]
 }
 
 export interface DoctorSnapshot {

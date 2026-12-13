@@ -2465,5 +2465,581 @@ class TestOrcaDoctorCli(unittest.TestCase):
                     self.assertNotIn(sentinel, checks[surface]["html"], f"{language} {surface} leaked prose")
 
 
+class BotLayerLedgerTests(unittest.TestCase):
+    """3-layer config, 24h context ledger, generic mismatches, and pool hygiene."""
+
+    def _paths(self, root: Path) -> cli.DoctorPaths:
+        return cli.DoctorPaths(
+            orca_bin="/nonexistent-orca-bin",
+            cleannest_bin="/nonexistent-cleannest-bin",
+            orca_support_dir=root,
+            orca_bots_dir=root / "bots",
+            codex_config_path=root / "missing.toml",
+            cleannest_metrics_db=root / "missing.sqlite3",
+        )
+
+    def _build(self, root: Path, *, turn_column: bool) -> tuple[cli.DoctorPaths, int, str]:
+        now_ms = 1_700_000_000_000
+        secret = "PRIVATE_TURN_PROSE_LEAK"
+        probe_email = "person" + "@" + "example.com"
+        probe_path = "/Users/example-user/private"
+        (root / "bots").mkdir()
+        (root / "logs").mkdir()
+        prof = root / "profiles" / "local-default"
+        prof.mkdir(parents=True)
+        bots = [
+            {
+                "id": "coord-bot-id",
+                "name": "coord-bot",
+                "folder": "coord-bot",
+                "agent": "antigravity",
+                "chatSessionId": "home-coord",
+                "launch": {"options": {"model": "gemini-pro-orchestrator-argon", "effort": "high"}},
+            },
+            {
+                "id": "review-guard-id",
+                "name": "review-guard",
+                "folder": "review-guard",
+                "agent": "antigravity",
+                "chatSessionId": "home-review",
+                "launch": {"options": {"model": "gemini-pro-orchestrator", "effort": "medium"}},
+            },
+            {
+                "id": "batch-runner-id",
+                "name": "batch runner",
+                "folder": "batch-runner",
+                "agent": "opencode",
+                "chatSessionId": "home-batch",
+                "launch": {"options": {"model": "opencode-local", "effort": "max"}},
+            },
+            {
+                "id": "local-scout-id",
+                "name": "local-scout",
+                "folder": "local-scout",
+                "agent": "grok",
+                "chatSessionId": "home-scout",
+                "launch": {"options": {"effort": "low"}},
+            },
+            {
+                "id": "drift-bot-id",
+                "name": "drift-bot",
+                "folder": "drift-bot",
+                "agent": "claude",
+                "chatSessionId": "home-drift",
+                "launch": {"options": {"model": "claude-sonnet-5", "effort": "high"}},
+            },
+            {
+                "id": "array-bot-id",
+                "name": "array-bot",
+                "folder": "array-bot",
+                "agent": "deepseek",
+                "chatSessionId": "home-array",
+                "launch": {"options": {"model": '["deepseek-official","deepseek-flash"]', "effort": "low"}},
+            },
+            {
+                "id": "qwen-bot-id",
+                "name": "qwen-bot",
+                "folder": "qwen-bot",
+                "agent": "pi",
+                "chatSessionId": "home-qwen",
+                "launch": {"options": {"model": "mlx-local/lab/Qwen4-35B-Instruct-Q4-mtp", "effort": "low"}},
+            },
+            {
+                "id": "path-owner-id",
+                "name": "path-owner",
+                "folder": "path-owner",
+                "agent": "pi",
+                "chatSessionId": "home-path",
+                "launch": {"options": {"model": "pi-local", "effort": "low"}},
+            },
+            {
+                "id": "ws-owner-id",
+                "name": "ws-owner",
+                "folder": "ws-owner",
+                "agent": "pi",
+                "folderWorkspaceId": "ws-42",
+                "chatSessionId": "home-ws",
+                "launch": {"options": {"model": "pi-ws", "effort": "low"}},
+            },
+        ]
+        newer = [
+            {
+                "id": "newer-agent-id",
+                "name": "newer-agent",
+                "folder": "newer-agent",
+                "agent": "kimi",
+                "launch": {"options": {"model": "kimi-k2", "effort": "low"}},
+            }
+        ]
+        p_conn = sqlite3.connect(prof / "profile-state.db")
+        p_conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+        p_conn.execute("CREATE TABLE profile_state_document_parts (domain TEXT, part_key TEXT, payload TEXT)")
+        p_conn.execute("INSERT INTO profile_state_documents VALUES ('bots', ?)", (json.dumps(bots),))
+        p_conn.execute("INSERT INTO profile_state_documents VALUES ('botsNewerAgents', ?)", (json.dumps(newer),))
+        p_conn.execute(
+            "INSERT INTO profile_state_document_parts VALUES ('bots', 'dup', ?)",
+            (json.dumps({"id": "coord-bot-id", "name": "SHOULD_NOT_REPLACE", "agent": "grok"}),),
+        )
+        p_conn.execute(
+            "INSERT INTO profile_state_document_parts VALUES ('botsNewerAgents', 'parts-only', ?)",
+            (
+                json.dumps(
+                    {
+                        "id": "parts-only-id",
+                        "name": "parts-only",
+                        "folder": "parts-only",
+                        "agent": "kimi",
+                        "launch": {"options": {"model": "kimi-k2", "effort": "low"}},
+                    }
+                ),
+            ),
+        )
+        p_conn.commit()
+        p_conn.close()
+
+        s_conn = sqlite3.connect(root / "agent-session-domain.db")
+        if turn_column:
+            s_conn.execute(
+                "CREATE TABLE journal_items (session_id TEXT, payload_json TEXT, output_blob BLOB, kind TEXT, turn_completed_at INTEGER)"
+            )
+        else:
+            s_conn.execute("CREATE TABLE journal_items (session_id TEXT, payload_json TEXT, output_blob BLOB)")
+        s_conn.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
+
+        def rec(model: str = "", effort: str = "", provider: str = "", **extra: object) -> str:
+            options: dict[str, object] = {}
+            if model:
+                options["model"] = model
+            if effort:
+                options["effort"] = effort
+            if provider:
+                options["provider"] = provider
+            payload: dict[str, object] = {"options": options}
+            payload.update(extra)
+            return json.dumps(payload)
+
+        records = {
+            "home-coord": rec("gemini-pro-orchestrator-argon", "high"),
+            "home-review": rec("gemini-pro-orchestrator", "medium"),
+            "home-batch": rec("opencode-local", "max"),
+            "home-drift": rec("claude-opus-5", "high"),
+            "home-array": rec("deepseek-flash", "low"),
+            "home-qwen": rec("mlx-local/lab/Qwen4-35B-Instruct-Q4-mtp", "low"),
+            "home-path": rec(
+                "pi-local",
+                "low",
+                location={"workspaceId": "ws-42"},
+                instructionsKey="not-a-bot-path",
+            ),
+            "sess-path": rec(instructionsKey="/.orca/bots/path-owner"),
+            "sess-ws": rec(location={"workspaceId": "ws-42"}),
+            "sess-free": rec(provider="pi"),
+            "sess-mail": rec(provider=probe_email, location={"path": probe_path}),
+        }
+        for sid, raw in records.items():
+            s_conn.execute("INSERT INTO agent_session_records VALUES (?, ?)", (sid, raw))
+
+        def report(tokens: int) -> str:
+            return json.dumps(
+                {"body": {"text": f"{secret} {probe_path}", "contextUsage": {"used": {"kind": "report", "usedTokens": tokens}}}}
+            )
+
+        def estimate(inp: int, out: int) -> str:
+            return json.dumps(
+                {
+                    "body": {
+                        "text": f"{secret} {probe_path}",
+                        "contextUsage": {"used": {"kind": "estimate", "usage": {"inputTokens": inp, "outputTokens": out}}},
+                    }
+                }
+            )
+
+        recent = now_ms - 60_000
+        stale = now_ms - 86_400_000 - 5_000
+        rows: list[tuple[str, str, str, int]] = [
+            ("home-coord", report(1000), "turn", recent),
+            ("home-coord", report(5000), "turn", recent),
+            ("home-coord", "{not-json", "turn", recent),
+            ("home-coord", report(99999), "turn", stale),
+            ("home-coord", report(88888), "message", recent),
+            ("home-batch", estimate(30, 12), "turn", recent),
+            ("home-drift", estimate(0, 0), "turn", recent),
+            ("home-drift", estimate(0, 0), "turn", recent),
+            ("home-drift", estimate(0, 0), "turn", recent),
+            ("home-path", report(7), "turn", recent),
+            ("sess-path", report(10), "turn", recent),
+            ("sess-path", report(10), "turn", recent),
+            ("sess-ws", estimate(5, 5), "turn", recent),
+            ("sess-free", estimate(20, 0), "turn", recent),
+            ("sess-free", estimate(20, 0), "turn", recent),
+            ("sess-free", estimate(20, 0), "turn", recent),
+            ("sess-free", estimate(20, 0), "turn", recent),
+            ("sess-mail", report(3), "turn", recent),
+        ]
+        for _ in range(20):
+            rows.append(("home-review", report(100), "turn", recent))
+        if turn_column:
+            s_conn.executemany(
+                "INSERT INTO journal_items (session_id, payload_json, kind, turn_completed_at) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+        else:
+            s_conn.executemany(
+                "INSERT INTO journal_items (session_id, payload_json) VALUES (?, ?)",
+                [(sid, payload) for sid, payload, _kind, _ts in rows],
+            )
+        s_conn.commit()
+        s_conn.close()
+        return self._paths(root), now_ms, secret
+
+    def _audit(self, root: Path, *, turn_column: bool):
+        paths, now_ms, secret = self._build(root, turn_column=turn_column)
+        with mock.patch.object(cli.time, "time", return_value=now_ms / 1000.0):
+            dim, findings, vitals = cli._check_home_chat_bloat(paths, lang="en")
+        return dim, findings, vitals, secret
+
+    def test_three_layer_extraction_tokens_and_generic_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dim, findings, vitals, secret = self._audit(Path(td), turn_column=True)
+        self.assertEqual(dim["id"], "home_chat_bloat")
+        self.assertEqual(dim["status"], "warning")
+        chats = {row["name"]: row for row in vitals["botChats"]}
+        self.assertNotIn("SHOULD_NOT_REPLACE", chats)
+        self.assertEqual(sum(1 for row in vitals["botChats"] if row["botId"] == "coord-bot-id"), 1)
+        self.assertIn("newer-agent", chats)
+        self.assertIn("parts-only", chats)
+        self.assertEqual(chats["newer-agent"]["launchModel"], "kimi-k2")
+
+        coord = chats["coord-bot"]
+        self.assertEqual(coord["launchModel"], "gemini-pro-orchestrator-argon")
+        self.assertEqual(coord["modelLabel"], "Orchestrator (Argon)")
+        self.assertEqual(coord["launchEffort"], "high")
+        self.assertEqual(coord["activeModel"], "gemini-pro-orchestrator-argon")
+        self.assertEqual(coord["activeEffort"], "high")
+        self.assertEqual(coord["turns24h"], 3)
+        self.assertEqual(coord["contextTokens24h"], 6000)
+        self.assertEqual(coord["peakContextTokens24h"], 5000)
+        self.assertEqual(coord["tokenReportKind"], "reported")
+        self.assertEqual([m["id"] for m in coord["mismatches"]], ["deprecated_argon"])
+        self.assertIn("gemini-pro-orchestrator-neon", coord["mismatches"][0]["suggestedCommand"])
+        self.assertIn("--bot 'coord-bot'", coord["mismatches"][0]["suggestedCommand"])
+
+        review = chats["review-guard"]
+        self.assertEqual(review["modelLabel"], "Orchestrator (Carbon)")
+        self.assertEqual(review["turns24h"], 20)
+        self.assertEqual(review["contextTokens24h"], 2000)
+        self.assertEqual([m["id"] for m in review["mismatches"]], ["high_freq_heavy_carbon"])
+
+        batch = chats["batch runner"]
+        self.assertEqual(batch["turns24h"], 1)
+        self.assertEqual(batch["contextTokens24h"], 42)
+        self.assertEqual(batch["tokenReportKind"], "estimated")
+        self.assertEqual([m["id"] for m in batch["mismatches"]], ["extreme_effort_overkill"])
+        self.assertIn("--bot 'batch runner' --effort medium", batch["mismatches"][0]["suggestedCommand"])
+
+        scout = chats["local-scout"]
+        self.assertEqual(scout["turns24h"], 0)
+        self.assertEqual(scout["tokenReportKind"], "idle")
+        self.assertEqual(scout["launchModel"], "")
+        self.assertEqual([m["id"] for m in scout["mismatches"]], ["unlocked_model"])
+        self.assertIn("--model <pinned-model>", scout["mismatches"][0]["suggestedCommand"])
+
+        drift = chats["drift-bot"]
+        self.assertEqual(drift["turns24h"], 3)
+        self.assertEqual(drift["contextTokens24h"], 0)
+        self.assertEqual(drift["tokenReportKind"], "turns_only")
+        self.assertEqual(drift["activeModel"], "claude-opus-5")
+        self.assertEqual([m["id"] for m in drift["mismatches"]], ["home_model_drift"])
+        self.assertEqual(drift["mismatches"][0]["layer"], "drift")
+        self.assertIn("--model claude-sonnet-5", drift["mismatches"][0]["suggestedCommand"])
+
+        array = chats["array-bot"]
+        self.assertEqual(array["launchModel"], '["deepseek-official","deepseek-flash"]')
+        self.assertEqual(array["modelLabel"], "deepseek-flash")
+        self.assertEqual(array["mismatches"], [])
+
+        self.assertEqual(chats["qwen-bot"]["modelLabel"], "Qwen4-35B-mtp")
+        self.assertEqual(chats["qwen-bot"]["mismatches"], [])
+
+        path = chats["path-owner"]
+        self.assertEqual(path["turns24h"], 3)
+        self.assertEqual(path["contextTokens24h"], 27)
+        self.assertEqual(path["tokenReportKind"], "reported")
+        self.assertEqual(path["mismatches"], [])
+
+        ws = chats["ws-owner"]
+        self.assertEqual(ws["turns24h"], 1)
+        self.assertEqual(ws["contextTokens24h"], 10)
+        self.assertEqual(ws["tokenReportKind"], "estimated")
+
+        workers = {row["provider"]: row for row in vitals["unassignedWorkers24h"]}
+        self.assertEqual(workers["pi"]["sessions24h"], 1)
+        self.assertEqual(workers["pi"]["turns24h"], 4)
+        self.assertEqual(workers["pi"]["contextTokens24h"], 80)
+        self.assertEqual(workers["pi"]["tokenReportKind"], "estimated")
+        self.assertEqual(workers["unknown"]["turns24h"], 1)
+        self.assertEqual(workers["unknown"]["contextTokens24h"], 3)
+        self.assertNotIn("person", json.dumps(workers))
+
+        ledger = vitals["tokenLedgerSummary"]
+        self.assertEqual(ledger["windowHours"], 24)
+        self.assertEqual(ledger["totalBotTurns24h"], 31)
+        self.assertEqual(ledger["totalBotContextTokens24h"], 8079)
+        self.assertEqual(ledger["totalWorkerTurns24h"], 5)
+        self.assertEqual(ledger["totalWorkerContextTokens24h"], 83)
+        self.assertEqual(ledger["mismatchBotCount"], 5)
+        self.assertEqual(ledger["mismatchTotalCount"], 5)
+
+        layer_findings = [f for f in findings if f.get("groupKey") == "bot-3layer-mismatch"]
+        self.assertEqual(len(layer_findings), 1)
+        found = layer_findings[0]
+        self.assertEqual(found["dimension"], "home_chat_bloat")
+        self.assertEqual(found["severity"], "warning")
+        self.assertFalse(found["fixable"])
+        joined = "\n".join(cmd["text"] for cmd in found["copyCommands"])
+        self.assertIn("orca bot set --bot 'coord-bot' --model gemini-pro-orchestrator-neon", joined)
+        self.assertIn("orca bot set --bot 'batch runner' --effort medium", joined)
+        self.assertIn("--model <pinned-model>", joined)
+        blob = json.dumps({"dim": dim, "findings": findings, "vitals": vitals}, ensure_ascii=False)
+        self.assertNotIn(secret, blob)
+        self.assertNotIn("/Users/", blob)
+
+    def test_missing_turn_completed_at_yields_zero_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dim, findings, vitals, secret = self._audit(Path(td), turn_column=False)
+        self.assertNotIn("unreadable", dim["summary"].lower())
+        chats = {row["name"]: row for row in vitals["botChats"]}
+        self.assertEqual(chats["review-guard"]["turns24h"], 0)
+        self.assertEqual(chats["coord-bot"]["contextTokens24h"], 0)
+        self.assertNotIn("high_freq_heavy_carbon", [m["id"] for m in chats["review-guard"]["mismatches"]])
+        self.assertIn("deprecated_argon", [m["id"] for m in chats["coord-bot"]["mismatches"]])
+        self.assertIn("extreme_effort_overkill", [m["id"] for m in chats["batch runner"]["mismatches"]])
+        self.assertIn("unlocked_model", [m["id"] for m in chats["local-scout"]["mismatches"]])
+        self.assertIn("home_model_drift", [m["id"] for m in chats["drift-bot"]["mismatches"]])
+        self.assertEqual(vitals["unassignedWorkers24h"], [])
+        self.assertEqual(vitals["tokenLedgerSummary"]["totalBotTurns24h"], 0)
+        self.assertTrue(any(f.get("groupKey") == "bot-3layer-mismatch" for f in findings))
+        self.assertNotIn(secret, json.dumps(vitals))
+
+    def test_provider_pools_strip_private_fields_and_skip_missing_bin(self) -> None:
+        probe_email = "person" + "@" + "example.com"
+        probe_token = "sk-" + "live-secret"
+        probe_user = "oauth-" + "user-999"
+        raw = {
+            "rateLimits": [
+                {
+                    "provider": "grok",
+                    "planType": "pro",
+                    "sessionUsedPct": 0,
+                    "weeklyUsedPct": 1.9,
+                    "monthlyUsedPct": 4,
+                    "accountCount": 2,
+                    "activePoolPct": 10,
+                    "status": "ok",
+                    "email": probe_email,
+                    "userId": probe_user,
+                    "authProvenance": "storage_state:secret",
+                    "accountName": "Owner Name",
+                    "token": probe_token,
+                    "accounts": [{"email": probe_email, "name": "Owner Name"}],
+                },
+                {"provider": probe_email, "weeklyUsedPct": 9, "token": probe_token},
+            ],
+            "accounts": [{"email": probe_email, "token": probe_token}],
+        }
+        cleaned = cli._sanitize_provider_pools(raw)
+        blob = json.dumps(cleaned)
+        self.assertEqual(len(cleaned), 1)
+        self.assertEqual(cleaned[0]["provider"], "grok")
+        self.assertEqual(cleaned[0]["weeklyUsedPct"], 1.9)
+        self.assertEqual(cleaned[0]["accountCount"], 2)
+        self.assertNotIn("email", cleaned[0])
+        self.assertNotIn(probe_email, blob)
+        self.assertNotIn(probe_token, blob)
+        self.assertNotIn(probe_user, blob)
+        self.assertNotIn("Owner Name", blob)
+        self.assertNotIn("storage_state", blob)
+        self.assertNotIn("authProvenance", blob)
+
+        paths = self._paths(Path("."))
+        self.assertEqual(cli._collect_provider_pools(paths), [])
+        with mock.patch.object(cli, "_orca_bin_available", return_value=True), mock.patch.object(
+            cli, "_run_orca_json", return_value=(True, raw, "")
+        ) as called:
+            again = cli._collect_provider_pools(paths)
+        self.assertEqual(again[0]["provider"], "grok")
+        self.assertEqual(called.call_args.args[1], ["account", "list", "--json"])
+        self.assertEqual(called.call_args.kwargs["timeout"], 4.5)
+        self.assertNotIn(probe_email, json.dumps(again))
+
+    def test_nested_rate_limits_skip_targets_and_keep_balance(self) -> None:
+        probe_email = "person" + "@" + "example.com"
+        probe_account = "acct-" + "hidden"
+        raw = {
+            "rateLimits": {
+                "grok": {
+                    "provider": "grok",
+                    "planType": "pro",
+                    "status": "ok",
+                    "session": {"usedPercent": 0, "resetsAt": 1},
+                    "weekly": {"usedPercent": 2.5},
+                    "email": probe_email,
+                },
+                "deepseek": {
+                    "provider": "deepseek",
+                    "status": "ok",
+                    "prepaidBalance": {
+                        "available": True,
+                        "entries": [
+                            {
+                                "currencyCode": "CNY",
+                                "total": 12.5,
+                                "granted": 1,
+                                "email": probe_email,
+                            }
+                        ],
+                    },
+                },
+                "antigravity": {
+                    "provider": "antigravity",
+                    "status": "ok",
+                    "session": {"usedPercent": 11},
+                    "weekly": {"usedPercent": 8},
+                    "buckets": [{"name": "weekly", "usedPercent": 8, "email": probe_email}],
+                },
+                "gemini": {"provider": "gemini", "status": "unavailable", "session": None, "weekly": None},
+                "kimi": {"provider": "kimi", "status": "unavailable", "weekly": {"usedPercent": 3}},
+                "claudeTarget": {"runtime": "local", "wslDistro": ""},
+                "codexTarget": {"runtime": "local"},
+                "antigravityTarget": {"runtime": "local"},
+                "inactiveClaudeAccounts": [],
+                "minimaxCookieConfigured": True,
+                "antigravityAccounts": [
+                    {"email": probe_email, "accountId": probe_account, "authProvenance": "storage_state:secret", "active": True},
+                    {"email": probe_email, "accountId": probe_account, "active": False},
+                ],
+            }
+        }
+        cleaned = {row["provider"]: row for row in cli._sanitize_provider_pools(raw)}
+        self.assertEqual(set(cleaned), {"grok", "deepseek", "antigravity", "kimi"})
+        self.assertEqual(cleaned["grok"]["sessionUsedPct"], 0)
+        self.assertEqual(cleaned["grok"]["weeklyUsedPct"], 2.5)
+        self.assertNotIn("balanceText", cleaned["grok"])
+        self.assertEqual(cleaned["deepseek"]["balanceText"], "CNY 12.5")
+        self.assertIsNone(cleaned["deepseek"]["weeklyUsedPct"])
+        self.assertEqual(cleaned["antigravity"]["accountCount"], 2)
+        self.assertEqual(cleaned["antigravity"]["sessionUsedPct"], 11)
+        self.assertEqual(cleaned["antigravity"]["activePoolPct"], 11)
+        self.assertEqual(cleaned["kimi"]["weeklyUsedPct"], 3)
+        blob = json.dumps(cleaned)
+        self.assertNotIn(probe_email, blob)
+        self.assertNotIn(probe_account, blob)
+        self.assertNotIn("authProvenance", blob)
+        self.assertNotIn("storage_state", blob)
+        self.assertNotIn("claudeTarget", blob)
+        self.assertNotIn("wslDistro", blob)
+
+    def test_folder_prefix_workspace_id_attributes_child_session(self) -> None:
+        bare = "11111111-2222-3333-4444-555555555555"
+        other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        bots = [
+            {
+                "id": "batch-runner-id",
+                "name": "batch-runner",
+                "folder": "batch-runner",
+                "agent": "opencode",
+                "chatSessionId": "home-batch",
+                "folderWorkspaceId": bare,
+            },
+            {
+                "id": "review-guard-id",
+                "name": "review-guard",
+                "folder": "review-guard",
+                "agent": "codex",
+                "chatSessionId": "home-review",
+                "folderWorkspaceId": "folder:" + other,
+            },
+        ]
+        records = {
+            "home-batch": {"options": {"model": "opencode-local"}, "location": {"workspaceId": "folder:" + other}},
+            "child-batch": {
+                "location": {"workspaceId": "folder:" + bare},
+                "lastRunPlacement": {"workspaceId": "folder:" + bare},
+            },
+            "child-review": {"lastRunPlacement": {"workspaceId": other}},
+            "stranger": {"location": {"workspaceId": "folder:bbbbbbbb-cccc-dddd-eeee-ffffffffffff"}},
+        }
+        owner = cli._attribute_bot_sessions(bots, records)
+        self.assertEqual(owner["home-batch"], 0)
+        self.assertEqual(owner["child-batch"], 0)
+        self.assertEqual(owner["child-review"], 1)
+        self.assertNotIn("stranger", owner)
+        self.assertEqual(cli._normalize_workspace_id("folder:" + bare), bare)
+        self.assertEqual(cli._normalize_workspace_id(bare), bare)
+
+    def test_short_folder_does_not_steal_longer_bot_path(self) -> None:
+        bots = [
+            {
+                "id": "bot",
+                "name": "bot",
+                "folder": "bot",
+                "agent": "pi",
+                "chatSessionId": "home-bot",
+            },
+            {
+                "id": "bot-helper-id",
+                "name": "bot-helper",
+                "folder": "bot-helper",
+                "agent": "pi",
+                "chatSessionId": "home-helper",
+            },
+        ]
+        helper_note = "/.orca/bots/bot-helper/memory/note.md"
+        records = {
+            "home-bot": {"options": {"model": "pi-local"}},
+            "home-helper": {"options": {"model": "pi-local"}},
+            "child-helper": {"instructionsKey": helper_note},
+            "child-win": {"location": {"path": "C:\\.orca\\bots\\bot-helper\\memory\\note.md"}},
+            "child-short": {"instructionsKey": "/.orca/bots/bot/memory/note.md"},
+        }
+        owner = cli._attribute_bot_sessions(bots, records)
+        self.assertEqual(owner["child-helper"], 1)
+        self.assertEqual(owner["child-win"], 1)
+        self.assertEqual(owner["child-short"], 0)
+        self.assertNotEqual(owner.get("child-helper"), 0)
+        named = [
+            {"id": "orca", "folder": "orca", "chatSessionId": "home-orca"},
+            {"id": "orca-doctor", "folder": "orca-doctor", "chatSessionId": "home-doc"},
+        ]
+        named_owner = cli._attribute_bot_sessions(named, {"mention": {"instructionsKey": "pinned orca-doctor"}})
+        self.assertEqual(named_owner["mention"], 1)
+
+    def test_audit_stays_on_seven_dimensions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths, now_ms, secret = self._build(Path(td), turn_column=True)
+            with mock.patch.object(cli.time, "time", return_value=now_ms / 1000.0):
+                snap = cli.run_audit(paths, lang="en", include_fleet=False)
+        self.assertEqual(snap["summary"]["totalDimensions"], 7)
+        self.assertEqual(
+            [d["id"] for d in snap["dimensions"]],
+            [
+                "runtime_watchdog",
+                "home_chat_bloat",
+                "automation_health",
+                "plugin_health",
+                "soul_and_group_hygiene",
+                "mcp_privilege_boundary",
+                "mac_vitals_and_orphans",
+            ],
+        )
+        self.assertTrue(any(f.get("groupKey") == "bot-3layer-mismatch" for f in snap["findings"]))
+        self.assertIn("tokenLedgerSummary", snap["telemetry"])
+        self.assertEqual(snap["telemetry"]["tokenLedgerSummary"]["windowHours"], 24)
+        rendered = json.dumps(snap)
+        self.assertNotIn(secret, json.dumps(snap["telemetry"]["botChats"]))
+        self.assertNotIn(str(Path.home()), rendered)
+        self.assertNotIn("/Users/", rendered)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

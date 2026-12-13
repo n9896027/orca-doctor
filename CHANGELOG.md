@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.6.0] - 2026-12-13
+
+### Added
+- **3-Layer Bot Configuration (`Agent × Model × Effort`)**: Bot Gauges show each bot's launch model, launch effort, and the home-session active model and effort, including drift when the live home session no longer matches the pinned launch model.
+- **24h context token ledger**: Read-only rollup of per-turn `journal_items` `body.contextUsage.used` over the last 24 hours (reported, estimated, or turns-only when a provider returns zero token estimates), plus unassigned child-worktree workers grouped by provider. Counts are cumulative context-window reads, not billed tokens. Message text is never read into the ledger.
+- **Generic 3-layer mismatch alerts**: Five fleet heuristics (retired Argon, high-frequency heavy Carbon, extreme effort, unpinned Grok/Codex/Claude models, and home-session model drift) highlight the offending layer and offer a copyable `orca bot set` command. Rules use agent, model, effort, and 24h turn counts only.
+- **Bot Gauges sub-view**: `3-Layer & Tokens` and `Chat Size` in both Obsidian and Forged Carbon skins, in English and Simplified Chinese. Chat Size keeps the existing KB / zstd bars and the Show all toggle.
+
+### Changed
+- Optional provider pool watermarks show provider, plan, and usage percents only. Account emails, user ids, tokens, and account names are never stored or shown.
+
+### Fixed
+- Provider pool watermarks read nested session, weekly, and monthly `usedPercent` values, skip non-provider rate-limit keys, and count Antigravity accounts by list length only. A DeepSeek prepaid balance is shown as currency and total.
+- Bot session attribution compares workspace ids after stripping a `folder:` prefix, so child sessions stay on the owning bot instead of the unassigned worker rollup.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

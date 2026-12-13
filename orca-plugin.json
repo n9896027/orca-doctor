@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Companion SRE bay for Orca v1.4.308+ multi-bot fleets: zero-token diagnostics, lost group-reply recovery, Home Chat text-vs-zstd sizing, dual-skin HUD, and allowlisted self-healing (EN/简体中文). Orca v1.4.308+ 多 Bot 舰队伴生 SRE 舱：零 Token 只读体检、群聊漏显找回、主聊天文本与 zstd 体积、双皮肤与白名单自愈。",
   "author": {
     "name": "n9896027",
@@ -15,7 +15,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Doctor for Orca v1.5.0: companion SRE bay for Orca v1.4.308+ multi-bot fleets, dual-skin HUD, lost reply recovery"
+    "alt": "Doctor for Orca v1.6.0: companion SRE bay for Orca v1.4.308+ multi-bot fleets, 3-layer bot config, dual-skin HUD"
   },
   "screenshots": [
     {
