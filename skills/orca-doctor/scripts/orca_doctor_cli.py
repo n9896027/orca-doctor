@@ -5567,7 +5567,10 @@ def _collect_releasable_workers(paths: DoctorPaths) -> list[dict[str, Any]]:
 BUILD_CACHE_DIRS = ("node_modules", ".next", "target", ".venv", ".build", "dist")
 EXCLUSIVE_CACHE_WARN_BYTES = 64 * 1024 * 1024
 _MAX_IDLE_WORKTREES = 40
+_CACHE_SCAN_MAX_FILES = 50_000
+_CACHE_SCAN_BUDGET_SECONDS = 2.0
 _WORKTREE_BUSY_STATES = {"working", "running", "active", "in-progress"}
+_RECLAIM_SELECTOR_DENY = {"current", "active"}
 _PROTECTED_BRANCHES = {"main", "master", "trunk", "head"}
 _CLEANNEST_SITE = "https://cleannest.si"
 _GIT_SUBCOMMANDS = {"status", "rev-parse", "merge-base"}
@@ -5604,6 +5607,17 @@ def _is_main_worktree(entry: dict[str, Any]) -> bool:
 
 def _live_is_zero(entry: dict[str, Any]) -> bool:
     """True only when every present live counter is exactly zero. A missing counter fails closed."""
+    # Attached PTY and an unverifiable terminal mean we cannot prove the worktree is idle.
+    if entry.get("hasAttachedPty") is True:
+        return False
+    if entry.get("unverifiableTerminalCount") is not None:
+        val = entry.get("unverifiableTerminalCount")
+        if not (not isinstance(val, bool) and isinstance(val, int) and val == 0):
+            return False
+    verdict = entry.get("terminalVerdict")
+    if verdict is not None:
+        if not isinstance(verdict, str) or verdict.strip().lower() != "none":
+            return False
     seen: list[int] = []
     for key in ("live", "liveTerminalCount", "liveCount"):
         if key not in entry or entry.get(key) is None:
@@ -5622,14 +5636,22 @@ def _live_is_zero(entry: dict[str, Any]) -> bool:
 
 
 def _worktree_is_busy(entry: dict[str, Any]) -> bool:
-    status = str(entry.get("status") or entry.get("workspaceStatus") or "").strip().lower()
-    if status in _WORKTREE_BUSY_STATES:
-        return True
+    # workspaceStatus is the board column and defaults to in-progress, so it is not a busy signal.
+    for key in ("status", "sidebarStatus"):
+        if str(entry.get(key) or "").strip().lower() in _WORKTREE_BUSY_STATES:
+            return True
     agents = entry.get("agents") or entry.get("agentSessions") or []
     if not isinstance(agents, list):
         return False
     for agent in agents:
-        if isinstance(agent, dict) and str(agent.get("status") or "").strip().lower() in _WORKTREE_BUSY_STATES:
+        if not isinstance(agent, dict):
+            continue
+        if str(agent.get("state") or "").strip().lower() in _WORKTREE_BUSY_STATES:
+            return True
+        if str(agent.get("status") or "").strip().lower() in _WORKTREE_BUSY_STATES:
+            return True
+        activity = agent.get("activity")
+        if isinstance(activity, dict) and str(activity.get("status") or "").strip().lower() in _WORKTREE_BUSY_STATES:
             return True
     return False
 
@@ -5643,20 +5665,22 @@ def _worktree_selector(entry: dict[str, Any]) -> str:
 
 
 def _reclaim_command(selector: str) -> str | None:
-    """Official managed remove. The only flag is --delete-branch."""
+    """Official managed remove. The selector is passed only via --worktree."""
     sel = selector.strip()
     if not sel or len(sel) > 200 or sel.startswith("-"):
+        return None
+    if sel.lower() in _RECLAIM_SELECTOR_DENY:
         return None
     if any(ch in sel for ch in "\n\r\x00"):
         return None
     if "--force" in sel.lower():
         return None
-    command = f"orca worktree rm {shlex.quote(sel)} --delete-branch"
+    command = f"orca worktree rm --worktree {shlex.quote(sel)} --delete-branch"
     try:
         parts = shlex.split(command)
     except ValueError:
         return None
-    if parts != ["orca", "worktree", "rm", sel, "--delete-branch"]:
+    if parts != ["orca", "worktree", "rm", "--worktree", sel, "--delete-branch"]:
         return None
     if "--force" in command.lower():
         return None
@@ -5698,20 +5722,110 @@ def _resolve_trunk_sha(path: Path, entry: dict[str, Any], pr: dict[str, Any]) ->
         seen.add(name)
         if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", name):
             continue
-        rc, out, _ = _git_ro(path, ["rev-parse", "--verify", "--quiet", name])
-        sha = out.strip().lower()
-        if rc == 0 and re.fullmatch(r"[0-9a-f]{7,64}", sha):
-            return sha
+        # Prefer the remote trunk. A local base can lag behind the squash commit on origin.
+        refs = [name]
+        if not name.startswith("refs/") and not name.startswith("origin/"):
+            refs.insert(0, f"refs/remotes/origin/{name}")
+        for ref in refs:
+            rc, out, _ = _git_ro(path, ["rev-parse", "--verify", "--quiet", ref])
+            sha = out.strip().lower()
+            if rc == 0 and re.fullmatch(r"[0-9a-f]{7,64}", sha):
+                return sha
     return ""
 
 
-def _classify_merged_head(path: Path, head: str, trunk: str) -> str:
+def _normalize_sha(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{7,64}", text):
+        return text
+    return ""
+
+
+def _sha_agrees(left: str, right: str) -> bool:
+    """Case-insensitive full SHA match, including a shorter abbreviation of the same commit."""
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    short, full = (left, right) if len(left) <= len(right) else (right, left)
+    return len(short) >= 7 and full.startswith(short)
+
+
+def _carried_head_matches(entry: dict[str, Any], pr: dict[str, Any], head: str) -> bool:
+    """Fail closed when a recorded merge head is not the worktree HEAD."""
+    carried: list[str] = []
+    for source in (entry, pr):
+        if not isinstance(source, dict):
+            continue
+        for key in ("headSha", "headRefOid"):
+            if key not in source or source.get(key) in (None, ""):
+                continue
+            sha = _normalize_sha(source.get(key))
+            if not sha:
+                return False
+            carried.append(sha)
+    if not carried:
+        return True
+    if not head:
+        return False
+    head_norm = head.lower()
+    return all(_sha_agrees(sha, head_norm) for sha in carried)
+
+
+def _resolved_sha(path: Path, rev: str) -> str:
+    rc, out, _ = _git_ro(path, ["rev-parse", "--verify", "--quiet", rev])
+    sha = out.strip().lower()
+    if rc == 0 and re.fullmatch(r"[0-9a-f]{7,64}", sha):
+        return sha
+    return ""
+
+
+def _safe_branch_ref(branch: str) -> str:
+    text = branch.strip()
+    if not text or text.startswith("-") or ".." in text.split("/"):
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", text):
+        return ""
+    return text
+
+
+def _upstream_contains_head(path: Path, branch: str) -> bool:
+    """True when no upstream exists, or HEAD is an ancestor of that upstream.
+
+    A non-zero result means the local branch has commits the upstream does not,
+    so the worktree must not be reclaimed.
+    """
+    upstream = _resolved_sha(path, "@{upstream}")
+    if not upstream:
+        token = _safe_branch_ref(branch)
+        if token:
+            upstream = _resolved_sha(path, f"refs/remotes/origin/{token}")
+    if not upstream:
+        return True
+    rc, _, _ = _git_ro(path, ["merge-base", "--is-ancestor", "HEAD", upstream])
+    return rc == 0
+
+
+def _classify_merged_head(
+    path: Path,
+    head: str,
+    trunk: str,
+    entry: dict[str, Any] | None = None,
+    pr: dict[str, Any] | None = None,
+    branch: str = "",
+) -> str:
     """Return squash when HEAD is not in the trunk history, else merged.
 
     A squash merge writes a new trunk commit, so the worktree SHA differs from
     the trunk tip and `git branch --merged` does not see it. A normal merge
     leaves HEAD as an ancestor of the trunk tip.
     """
+    if entry is not None and not _carried_head_matches(entry, pr or {}, head):
+        return ""
+    if branch and not _upstream_contains_head(path, branch):
+        return ""
     if not head or not trunk or head == trunk:
         return ""
     rc, _, _ = _git_ro(path, ["merge-base", "--is-ancestor", head, trunk])
@@ -5743,11 +5857,27 @@ def _load_worktree_rows(paths: DoctorPaths, wt_res: Any | None) -> list[dict[str
             continue
         seen.add(key)
         deduped.append(row)
-    return deduped[:_MAX_IDLE_WORKTREES]
+    # Drop the main checkout, folder workspaces, and bot home before the cap so they
+    # cannot crowd real child worktrees out of the scan.
+    candidates = [row for row in deduped if not _is_main_worktree(row) and not _is_folder_or_bot_home(row)]
+    return candidates[:_MAX_IDLE_WORKTREES]
+
+
+def _is_folder_or_bot_home(entry: dict[str, Any]) -> bool:
+    if entry.get("workspaceKind") == "folder-workspace" or entry.get("botHome") is True:
+        return True
+    selector = _worktree_selector(entry)
+    if selector.startswith("folder:"):
+        return True
+    if str(entry.get("repoId") or "").startswith("folder-workspace:"):
+        return True
+    return False
 
 
 def _idle_child_path(entry: dict[str, Any]) -> Path | None:
-    if _is_main_worktree(entry) or not _live_is_zero(entry) or _worktree_is_busy(entry):
+    if _is_main_worktree(entry) or _is_folder_or_bot_home(entry):
+        return None
+    if not _live_is_zero(entry) or _worktree_is_busy(entry):
         return None
     raw = str(entry.get("path") or "").strip()
     if not raw:
@@ -5763,9 +5893,31 @@ def _idle_child_path(entry: dict[str, Any]) -> Path | None:
     return path
 
 
+def _worktree_short_name(entry: dict[str, Any], path: Path | None = None) -> str:
+    """Prefer a human label. Skip repoUuid::/path selectors that are not names."""
+    for key in ("displayName", "worktreeName", "name"):
+        value = entry.get(key)
+        if not isinstance(value, str):
+            continue
+        text = value.strip()
+        if not text or "::" in text:
+            continue
+        return text
+    if path is not None and path.name:
+        return path.name
+    raw = str(entry.get("path") or "").strip()
+    if raw:
+        leaf = Path(raw).name
+        if leaf and "::" not in leaf:
+            return leaf
+    return "worktree"
+
+
 def _classify_reclaimable(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     reclaimable: list[dict[str, Any]] = []
     for entry in entries:
+        if entry.get("defaultBranch") is True:
+            continue
         path = _idle_child_path(entry)
         if path is None:
             continue
@@ -5774,19 +5926,20 @@ def _classify_reclaimable(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
             continue
         if not _git_worktree_clean(path):
             continue
-        branch = _git_branch_name(path).lower()
+        branch_raw = _git_branch_name(path)
+        branch = branch_raw.lower()
         if not branch or branch in _PROTECTED_BRANCHES:
             continue
         head = _git_head_sha(path)
         trunk = _resolve_trunk_sha(path, entry, pr)
-        kind = _classify_merged_head(path, head, trunk)
+        kind = _classify_merged_head(path, head, trunk, entry, pr, branch_raw)
         if not kind:
             continue
         selector = _worktree_selector(entry)
         command = _reclaim_command(selector)
         if command is None:
             continue
-        name = str(entry.get("worktreeName") or entry.get("name") or selector)
+        name = _worktree_short_name(entry, path)
         reclaimable.append(
             {
                 "selector": selector,
@@ -5810,33 +5963,77 @@ def _collect_squash_reclaimable_worktrees(paths: DoctorPaths, wt_res: Any | None
     return _classify_reclaimable(_load_worktree_rows(paths, wt_res))
 
 
-def _exclusive_dir_bytes(root: Path, seen: set[tuple[int, int]]) -> tuple[int, int]:
+class _CacheScanBudget:
+    """Stop a cache walk before it can approach the worker time limit."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.visited = 0
+        self.truncated = False
+
+    def note(self) -> bool:
+        """Count one directory entry. Return True when the caller must stop."""
+        if self.truncated:
+            return True
+        elapsed = time.monotonic() - self.started
+        if self.visited >= _CACHE_SCAN_MAX_FILES or elapsed >= _CACHE_SCAN_BUDGET_SECONDS:
+            self.truncated = True
+            return True
+        self.visited += 1
+        return False
+
+
+def _exclusive_dir_bytes(root: Path, seen: set[tuple[int, int]], budget: _CacheScanBudget) -> tuple[int, int]:
+    """Sum regular-file bytes with one stat per directory entry.
+
+    Symlinks are not followed. Hard links (st_nlink > 1) are excluded.
+    Protected directories are skipped without being entered.
+    """
     size = 0
     files = 0
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        kept: list[str] = []
-        for name in dirnames:
-            full = os.path.join(dirpath, name)
-            if name in PROTECTED_DIR_NAMES or os.path.islink(full):
-                continue
-            kept.append(name)
-        dirnames[:] = kept
-        for name in filenames:
-            full = os.path.join(dirpath, name)
-            if os.path.islink(full) or is_protected_path(full):
-                continue
-            try:
-                st = os.lstat(full)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-                continue
-            key = (st.st_dev, st.st_ino)
-            if key in seen:
-                continue
-            seen.add(key)
-            size += st.st_size
-            files += 1
+    if is_protected_path(root):
+        return size, files
+    try:
+        root_stat = os.lstat(root)
+    except OSError:
+        return size, files
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        return size, files
+    stack: list[str] = [os.fspath(root)]
+    while stack:
+        if budget.truncated:
+            break
+        current = stack.pop()
+        try:
+            scanned = os.scandir(current)
+        except OSError:
+            continue
+        with scanned:
+            for entry in scanned:
+                if budget.note():
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                mode = st.st_mode
+                if stat.S_ISLNK(mode):
+                    continue
+                if stat.S_ISDIR(mode):
+                    if entry.name in PROTECTED_DIR_NAMES or is_protected_path(entry.path):
+                        continue
+                    stack.append(entry.path)
+                    continue
+                if not stat.S_ISREG(mode) or st.st_nlink > 1:
+                    continue
+                if is_protected_path(entry.path):
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                size += int(st.st_size)
+                files += 1
     return size, files
 
 
@@ -5845,13 +6042,15 @@ def _scan_exclusive_build_caches(worktrees: list[dict[str, Any]]) -> dict[str, A
 
     st_nlink > 1 files are shared (pnpm and other hardlink stores) and are not
     counted. Remaining files are counted once per (st_dev, st_ino). Symlinks
-    are not followed. This function only stats files.
+    are not followed. A file-count or time budget stops the walk early and
+    marks the result truncated. This function only stats files.
     """
     seen: set[tuple[int, int]] = set()
+    budget = _CacheScanBudget()
     rows: list[dict[str, Any]] = []
     total = 0
     for entry in worktrees:
-        if not isinstance(entry, dict):
+        if budget.truncated or not isinstance(entry, dict):
             continue
         root = Path(str(entry.get("path") or ""))
         try:
@@ -5860,20 +6059,24 @@ def _scan_exclusive_build_caches(worktrees: list[dict[str, Any]]) -> dict[str, A
         except OSError:
             continue
         label = entry.get("worktreeId") or entry.get("selector") or ""
+        short_name = _worktree_short_name(entry, root)
         for name in BUILD_CACHE_DIRS:
+            if budget.truncated:
+                break
             candidate = root / name
             try:
                 if candidate.is_symlink() or not candidate.is_dir():
                     continue
             except OSError:
                 continue
-            size, files = _exclusive_dir_bytes(candidate, seen)
+            size, files = _exclusive_dir_bytes(candidate, seen, budget)
             if size <= 0:
                 continue
             total += size
             rows.append(
                 {
                     "worktreeId": redact_text(str(label))[:80],
+                    "worktreeName": redact_text(short_name)[:48],
                     "path": redact_text(str(candidate))[:240],
                     "kind": name,
                     "exclusiveBytes": size,
@@ -5885,6 +6088,7 @@ def _scan_exclusive_build_caches(worktrees: list[dict[str, Any]]) -> dict[str, A
         "totalExclusiveBytes": total,
         "totalExclusiveMb": round(total / 1048576, 2),
         "items": rows[:24],
+        "truncated": budget.truncated,
         "deletesFiles": False,
         "cleanNest": {
             "site": _CLEANNEST_SITE,
@@ -5903,7 +6107,14 @@ def _idle_cache_targets(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         path = _idle_child_path(entry)
         if path is None:
             continue
-        targets.append({"path": str(path), "worktreeId": _worktree_selector(entry) or path.name})
+        targets.append(
+            {
+                "path": str(path),
+                "worktreeId": _worktree_selector(entry) or path.name,
+                "displayName": _worktree_short_name(entry, path),
+                "worktreeName": _worktree_short_name(entry, path),
+            }
+        )
     return targets
 
 
@@ -6006,8 +6217,14 @@ def _worktree_hygiene_findings(
                 "groupTitle": tr(lang, "独占构建缓存", "Exclusive build cache"),
                 "summary": tr(
                     lang,
-                    "统计已按 inode 去重，并排除了硬链接共享文件。",
-                    "The total dedupes inodes and excludes hardlinked shared files.",
+                    "统计已按 inode 去重，并排除了硬链接共享文件。"
+                    + ("本次提前停止，数字只覆盖已扫描的部分。" if cache.get("truncated") else ""),
+                    "The total dedupes inodes and excludes hardlinked shared files."
+                    + (
+                        " The scan stopped early, so the number covers only the part already read."
+                        if cache.get("truncated")
+                        else ""
+                    ),
                 ),
                 "hint": tr(
                     lang,

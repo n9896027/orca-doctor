@@ -375,6 +375,7 @@ export interface DoctorSquashReclaimableWorktree {
 
 export interface DoctorExclusiveCacheItem {
   worktreeId: string
+  worktreeName: string
   path: string
   kind: string
   exclusiveBytes: number
@@ -385,6 +386,7 @@ export interface DoctorExclusiveBuildCache {
   totalExclusiveBytes: number
   totalExclusiveMb: number
   items: DoctorExclusiveCacheItem[]
+  truncated: boolean
   deletesFiles: boolean
   cleanNest: {
     site: string

@@ -186,6 +186,7 @@ const I18N = {
     wtHygieneNoDelete: '只读统计。Doctor 不删除文件；回收请复制官方命令，缓存请在 CleanNest（cleannest.si）中查看。',
     wtHygieneCopyRm: '复制回收命令',
     wtHygieneCleanNest: '复制 CleanNest 地址',
+    wtHygienePartial: '这次只统计了部分缓存文件，体积可能偏低。',
     deckTabWs: (n) => `工作区 ${n}`,
     deckTabBots: (n) => `Bot 水位 ${n}`,
     deckTabCron: (n) => `定时 ${n}`,
@@ -401,6 +402,7 @@ const I18N = {
     wtHygieneNoDelete: 'Read-only totals. Doctor does not delete files. Copy the official reclaim command, and review caches in CleanNest (cleannest.si).',
     wtHygieneCopyRm: 'Copy reclaim command',
     wtHygieneCleanNest: 'Copy CleanNest link',
+    wtHygienePartial: 'This pass counted only part of the cache, so the size can be low.',
     deckTabWs: (n) => `Workspaces ${n}`,
     deckTabBots: (n) => `Bots ${n}`,
     deckTabCron: (n) => `Cron ${n}`,
@@ -721,7 +723,7 @@ function renderWorktreeHygiene(snap) {
   }
   const safeRows = rows.filter((row) => {
     const cmd = String(row?.command || '')
-    return cmd && !cmd.includes('--force') && cmd.startsWith('orca worktree rm ') && cmd.endsWith(' --delete-branch')
+    return cmd && !cmd.includes('--force') && cmd.startsWith('orca worktree rm --worktree ') && cmd.endsWith(' --delete-branch')
   })
   const cmdHtml = safeRows
     .slice(0, 8)
@@ -733,16 +735,20 @@ function renderWorktreeHygiene(snap) {
     .join('')
   const itemHtml = items
     .slice(0, 8)
-    .map(
-      (item) =>
-        `<div class="wt-row"><span class="wt-row-name">${escapeHtml(item.kind || item.path || '')}</span><span class="mono wt-row-meta">${escapeHtml(fmtBytes(item.exclusiveBytes))}</span></div>`,
-    )
+    .map((item) => {
+      const wsName = String(item?.worktreeName || item?.displayName || item?.name || '').trim()
+      const kind = String(item?.kind || '').trim()
+      const cacheLabel = wsName && kind ? `${wsName}/${kind}` : wsName || kind || String(item?.path || '')
+      return `<div class="wt-row"><span class="wt-row-name">${escapeHtml(cacheLabel)}</span><span class="mono wt-row-meta">${escapeHtml(fmtBytes(item.exclusiveBytes))}</span></div>`
+    })
     .join('')
+  const partialHtml = cache.truncated ? `<p class="wt-note">${escapeHtml(dict.wtHygienePartial)}</p>` : ''
   const site = String(cache.cleanNest?.site || 'https://cleannest.si')
   body.innerHTML = `
     <p class="wt-note">${escapeHtml(dict.wtHygieneNoDelete)}</p>
     ${cmdHtml}
     ${itemHtml}
+    ${partialHtml}
     <div class="wt-row"><button type="button" class="btn btn-compact" data-copy-cmd="${escapeHtml(site)}">${escapeHtml(dict.wtHygieneCleanNest)}</button></div>`
 }
 

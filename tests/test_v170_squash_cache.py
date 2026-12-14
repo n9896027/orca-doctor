@@ -81,11 +81,25 @@ const snap = {
         worktreeId: 'wt_feature',
         name: 'feature',
         mergeKind: 'squash',
-        command: 'orca worktree rm wt_feature --delete-branch',
+        command: 'orca worktree rm --worktree wt_feature --delete-branch',
+      }, {
+        worktreeId: 'old',
+        name: 'old',
+        mergeKind: 'squash',
+        command: 'orca worktree rm old --delete-branch',
+      }, {
+        worktreeId: 'bad',
+        name: 'bad',
+        mergeKind: 'squash',
+        command: 'orca worktree rm --worktree bad --delete-branch --force',
       }],
       exclusiveBuildCache: {
-        totalExclusiveBytes: 7,
-        items: [{ kind: 'node_modules', exclusiveBytes: 7, path: '/tmp/example/node_modules' }],
+        totalExclusiveBytes: 16,
+        truncated: true,
+        items: [
+          { kind: 'node_modules', worktreeName: 'feature', exclusiveBytes: 7, path: '/tmp/example/node_modules' },
+          { kind: 'node_modules', worktreeName: '<b>other</b>', exclusiveBytes: 9, path: '/tmp/other/node_modules' },
+        ],
         cleanNest: { site: 'https://cleannest.si', deletesFiles: false, guidance: 'review only' },
       },
     },
@@ -211,6 +225,7 @@ class V170SquashCacheTests(unittest.TestCase):
             self.assertEqual(got["totalExclusiveBytes"], 11)
             self.assertEqual(sum(item["exclusiveBytes"] for item in got["items"]), 11)
             self.assertEqual(sum(item["fileCount"] for item in got["items"]), 2)
+            self.assertFalse(got["truncated"])
             self.assertFalse(got["deletesFiles"])
             self.assertEqual(got["cleanNest"]["site"], "https://cleannest.si")
             self.assertFalse(got["cleanNest"]["deletesFiles"])
@@ -252,7 +267,10 @@ class V170SquashCacheTests(unittest.TestCase):
             self.assertEqual(rows[0]["headSha"], head.lower())
             self.assertEqual(rows[0]["trunkSha"], trunk.lower())
             command = rows[0]["command"]
-            self.assertEqual(shlex_command(command), ["orca", "worktree", "rm", "wt_feature", "--delete-branch"])
+            self.assertEqual(
+                shlex_command(command),
+                ["orca", "worktree", "rm", "--worktree", "wt_feature", "--delete-branch"],
+            )
             self.assertNotIn("--force", command)
             self.assertNotIn("--force", json.dumps(rows))
             for cmd in calls:
@@ -326,7 +344,10 @@ class V170SquashCacheTests(unittest.TestCase):
             self.assertEqual(len(report["squashReclaimable"]), 1)
             self.assertEqual(report["squashReclaimable"][0]["mergeKind"], "squash")
             command = report["squashReclaimable"][0]["command"]
-            self.assertEqual(shlex_command(command), ["orca", "worktree", "rm", "wt_feature", "--delete-branch"])
+            self.assertEqual(
+                shlex_command(command),
+                ["orca", "worktree", "rm", "--worktree", "wt_feature", "--delete-branch"],
+            )
             self.assertNotIn("--force", json.dumps(report))
             finding = next(item for item in snap["findings"] if item["id"] == "squash-merged-idle-worktrees")
             self.assertFalse(finding["fixable"])
@@ -351,14 +372,216 @@ class V170SquashCacheTests(unittest.TestCase):
         report = json.loads(proc.stdout)
         html = report["html"]
         self.assertFalse(report["hidden"])
-        self.assertIn("orca worktree rm wt_feature --delete-branch", html)
+        self.assertIn("orca worktree rm --worktree wt_feature --delete-branch", html)
+        self.assertNotIn("orca worktree rm old --delete-branch", html)
         self.assertIn("https://cleannest.si", html)
         self.assertIn("squash", html)
+        self.assertIn("feature/node_modules", html)
+        self.assertIn("&lt;b&gt;other&lt;/b&gt;/node_modules", html)
+        self.assertNotIn("<b>other</b>", html)
         self.assertIn("7 B", html)
+        self.assertIn("This pass counted only part of the cache, so the size can be low.", html)
         self.assertNotIn("--force", html)
         self.assertNotIn("git worktree remove", html)
         self.assertTrue(report["emptyHidden"])
         self.assertEqual(report["emptyHtml"], "")
+
+    def test_reclaim_command_rejects_current_and_active(self) -> None:
+        self.assertEqual(
+            cli._reclaim_command("wt_feature"),
+            "orca worktree rm --worktree wt_feature --delete-branch",
+        )
+        self.assertEqual(
+            shlex_command(cli._reclaim_command("wt_feature") or ""),
+            ["orca", "worktree", "rm", "--worktree", "wt_feature", "--delete-branch"],
+        )
+        for selector in ("current", "active", "Current", "ACTIVE", " current "):
+            self.assertIsNone(cli._reclaim_command(selector))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, _head, _trunk = _init_feature_repo(root)
+            paths = _paths(root)
+            for selector in ("current", "active"):
+                self.assertEqual(
+                    cli._collect_squash_reclaimable_worktrees(
+                        paths, {"worktrees": [_entry(repo, worktreeId=selector)]}
+                    ),
+                    [],
+                )
+
+    def test_live_protocol_and_unpushed_head_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, head, trunk = _init_feature_repo(root)
+            paths = _paths(root)
+
+            def collect(entry: dict) -> list[dict]:
+                return cli._collect_squash_reclaimable_worktrees(paths, {"worktrees": [entry]})
+
+            _git(repo, "checkout", "-q", "main")
+            (repo / "remote-only.txt").write_text("remote\n", encoding="utf-8")
+            _git(repo, "add", "remote-only.txt")
+            _git(repo, "commit", "-qm", "origin main")
+            origin_main = _git(repo, "rev-parse", "HEAD").stdout.strip()
+            _git(repo, "update-ref", "refs/remotes/origin/main", origin_main)
+            _git(repo, "reset", "--hard", trunk)
+            _git(repo, "checkout", "-q", "feature")
+
+            rows = collect(_entry(repo, headSha=head.upper(), workspaceStatus="in-progress"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["trunkSha"], origin_main.lower())
+            self.assertNotEqual(rows[0]["trunkSha"], trunk.lower())
+            self.assertEqual(rows[0]["command"].split(), ["orca", "worktree", "rm", "--worktree", "wt_feature", "--delete-branch"])
+
+            idle = _entry(
+                repo,
+                workspaceStatus="in-progress",
+                hasAttachedPty=False,
+                unverifiableTerminalCount=0,
+                terminalVerdict=" None ",
+                headRefOid=head[:12],
+            )
+            self.assertEqual(len(collect(idle)), 1)
+
+            self.assertEqual(collect(_entry(repo, agents=[{"state": "working"}])), [])
+            self.assertEqual(collect(_entry(repo, agents=[{"activity": {"status": "working"}}])), [])
+            self.assertEqual(collect(_entry(repo, hasAttachedPty=True)), [])
+            self.assertEqual(collect(_entry(repo, unverifiableTerminalCount=1)), [])
+            self.assertEqual(collect(_entry(repo, unverifiableTerminalCount=True)), [])
+            self.assertEqual(collect(_entry(repo, terminalVerdict="unverifiable")), [])
+            self.assertEqual(collect(_entry(repo, sidebarStatus="running")), [])
+            self.assertEqual(collect(_entry(repo, defaultBranch=True)), [])
+            self.assertEqual(collect(_entry(repo, headSha="deadbeef" * 5)), [])
+            mismatch_pr = {"merged": True, "state": "merged", "number": 12, "headRefOid": "cafebabe" * 5}
+            self.assertEqual(collect(_entry(repo, linkedPR=mismatch_pr)), [])
+            self.assertEqual(collect(_entry(repo, headSha="not-a-sha")), [])
+
+            _git(repo, "update-ref", "refs/remotes/origin/feature", head)
+            self.assertEqual(len(collect(_entry(repo))), 1)
+            (repo / "README.md").write_text("local only\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "after merge")
+            self.assertEqual(collect(_entry(repo)), [])
+
+            new_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+            _git(repo, "update-ref", "refs/remotes/origin/feature", new_head)
+            _git(repo, "update-ref", "refs/remotes/origin/feature-merged", head)
+            _git(repo, "config", "remote.origin.url", "/nonexistent.git")
+            _git(repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+            _git(repo, "config", "branch.feature.remote", "origin")
+            _git(repo, "config", "branch.feature.merge", "refs/heads/feature-merged")
+            self.assertEqual(collect(_entry(repo, headSha=new_head)), [])
+
+    def test_folder_and_home_rows_do_not_crowd_out_children(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, _head, _trunk = _init_feature_repo(root)
+            paths = _paths(root)
+            fillers: list[dict] = []
+            for i in range(40):
+                row: dict = {
+                    "path": f"/tmp/not-a-child-{i}",
+                    "worktreeId": f"filler-{i}",
+                    "live": 0,
+                    "liveTerminalCount": 0,
+                    "prMerged": True,
+                    "linkedPR": {"merged": True, "state": "merged"},
+                    "baseBranch": "main",
+                }
+                kind = i % 4
+                if kind == 0:
+                    row["isMainWorktree"] = True
+                    row["path"] = str(repo)
+                elif kind == 1:
+                    row["workspaceKind"] = "folder-workspace"
+                elif kind == 2:
+                    row["botHome"] = True
+                else:
+                    row["worktreeId"] = f"folder:{i}"
+                fillers.append(row)
+            uuid_name = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee::/repos/child"
+            entry = _entry(repo, displayName="Pretty Feature", worktreeName=uuid_name)
+            rows = cli._collect_squash_reclaimable_worktrees(paths, {"worktrees": [*fillers, entry]})
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["name"], "Pretty Feature")
+            self.assertNotIn("::", rows[0]["name"])
+
+            self.assertEqual(
+                cli._collect_squash_reclaimable_worktrees(
+                    paths, {"worktrees": [_entry(repo, workspaceKind="folder-workspace")]}
+                ),
+                [],
+            )
+            self.assertEqual(
+                cli._collect_squash_reclaimable_worktrees(paths, {"worktrees": [_entry(repo, botHome=True)]}),
+                [],
+            )
+            self.assertEqual(
+                cli._collect_squash_reclaimable_worktrees(
+                    paths, {"worktrees": [_entry(repo, worktreeId="folder:child")]}
+                ),
+                [],
+            )
+            self.assertEqual(
+                cli._collect_squash_reclaimable_worktrees(
+                    paths, {"worktrees": [_entry(repo, repoId="folder-workspace:child")]}
+                ),
+                [],
+            )
+            fallback = _entry(repo, worktreeName=uuid_name, name=uuid_name)
+            named = cli._collect_squash_reclaimable_worktrees(paths, {"worktrees": [fallback]})
+            self.assertEqual(len(named), 1)
+            self.assertEqual(named[0]["name"], repo.name)
+
+    def test_scandir_budget_stops_without_walking_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "child"
+            modules = work / "node_modules"
+            modules.mkdir(parents=True)
+            (modules / "ok.bin").write_bytes(b"o" * 6)
+            secret = modules / ".secrets"
+            secret.mkdir()
+            (secret / "key.bin").write_bytes(b"s" * 50)
+            outside = root / "outside.bin"
+            outside.write_bytes(b"q" * 100)
+            (modules / "escape").symlink_to(outside)
+            shared = modules / "shared.dat"
+            shared.write_bytes(b"x" * 10)
+            os.link(shared, modules / "shared-link.dat")
+
+            with mock.patch.object(cli.os, "walk", side_effect=AssertionError("walk")):
+                got = cli._scan_exclusive_build_caches(
+                    [{"path": str(work), "worktreeId": "child", "worktreeName": "Pretty Feature"}]
+                )
+            self.assertEqual(got["totalExclusiveBytes"], 6)
+            self.assertEqual(got["items"][0]["fileCount"], 1)
+            self.assertEqual(got["items"][0]["worktreeName"], "Pretty Feature")
+            self.assertEqual(got["items"][0]["kind"], "node_modules")
+            self.assertFalse(got["truncated"])
+            self.assertFalse(got["deletesFiles"])
+            self.assertTrue(secret.joinpath("key.bin").is_file())
+
+            sized = root / "sized"
+            sized_modules = sized / "node_modules"
+            sized_modules.mkdir(parents=True)
+            payload = 0
+            for i, size in enumerate((1, 2, 4, 8, 16)):
+                (sized_modules / f"f{i}.bin").write_bytes(b"z" * size)
+                payload += size
+            with mock.patch.object(cli, "_CACHE_SCAN_MAX_FILES", 2):
+                capped = cli._scan_exclusive_build_caches([{"path": str(sized), "worktreeId": "sized"}])
+            self.assertTrue(capped["truncated"])
+            self.assertEqual(sum(item["fileCount"] for item in capped["items"]), 2)
+            self.assertGreater(capped["totalExclusiveBytes"], 0)
+            self.assertLess(capped["totalExclusiveBytes"], payload)
+            self.assertFalse(capped["deletesFiles"])
+
+            with mock.patch.object(cli, "_CACHE_SCAN_BUDGET_SECONDS", 0):
+                timed = cli._scan_exclusive_build_caches([{"path": str(sized), "worktreeId": "sized"}])
+            self.assertTrue(timed["truncated"])
+            self.assertEqual(timed["totalExclusiveBytes"], 0)
+            self.assertEqual(timed["items"], [])
+            self.assertTrue((sized_modules / "f0.bin").is_file())
 
 
 def shlex_command(command: str) -> list[str]:
