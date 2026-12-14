@@ -275,6 +275,65 @@ class TestReleasePipeline(unittest.TestCase):
             with self.assertRaises(rp.ReleaseError):
                 rp.reconcile_local_plugin(repo, plugin_root=plugin_root)
 
+    def test_latest_release_link_check_detects_drift_and_sync_keeps_chinese(self) -> None:
+        """A stale bilingual latest-release link fails --check and syncs exactly.
+
+        Minimal fixtures omit the line (see `_make_fixture_repo`). When the line
+        is present, both the label and the tag URL must follow the manifest
+        version, and Chinese sections outside that link stay byte-for-byte.
+        """
+        link_170 = (
+            "最新正式版 / Latest release: "
+            "[v1.7.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.7.0)"
+        )
+        link_160 = (
+            "最新正式版 / Latest release: "
+            "[v1.6.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.6.0)"
+        )
+        chinese = (
+            "## 简体中文说明\n\n"
+            "### 最近更新\n\n"
+            "- **`v1.6.0` 三层 Bot 配置与 24 小时上下文账本**：只读汇总最近 24 小时，不按 Bot 名字写死。\n"
+            "- 中文尾注保持原句：Doctor 不删文件，也不写 SQLite。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_fixture_repo(Path(tmp), version="1.7.0", changelog_ver="1.7.0")
+            (repo / "README.md").write_text(
+                "# Doctor for Orca\n\n"
+                f"{link_160}。所有 SQLite 检查严格只读，绝不写入。\n\n"
+                "[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.2.1-60a5fa.svg)]"
+                "(https://orca.dev/plugins/n9896027/orca-doctor)\n\n"
+                f"{rp.README_HIGHLIGHTS_START}\n"
+                "### What's New in v1.2.1 (2026-12-08)\n\n"
+                "- Old notes\n"
+                f"{rp.README_HIGHLIGHTS_END}\n\n"
+                f"{chinese}",
+                encoding="utf-8",
+            )
+
+            rp.sync_release_metadata(repo, check_only=False, dry_run=False)
+            synced = (repo / "README.md").read_text(encoding="utf-8")
+            self.assertIn(link_170, synced)
+            self.assertNotIn("releases/tag/v1.6.0", synced)
+            self.assertIn(chinese, synced)
+            self.assertIn("。所有 SQLite 检查严格只读，绝不写入。", synced)
+
+            stale = synced.replace(link_170, link_160, 1)
+            self.assertNotEqual(stale, synced)
+            (repo / "README.md").write_text(stale, encoding="utf-8")
+
+            with self.assertRaises(rp.ReleaseError) as ctx:
+                rp.sync_release_metadata(repo, check_only=True)
+            self.assertIn("README.md", str(ctx.exception))
+            self.assertNotIn("src/worker.ts", str(ctx.exception))
+
+            rp.sync_release_metadata(repo, check_only=False, dry_run=False)
+            restored = (repo / "README.md").read_text(encoding="utf-8")
+            self.assertEqual(restored, synced)
+            self.assertEqual(restored.count(link_170), 1)
+            self.assertNotIn(link_160, restored)
+            self.assertIn(chinese, restored)
+
 
 if __name__ == "__main__":
     unittest.main()

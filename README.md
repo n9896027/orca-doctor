@@ -1,7 +1,7 @@
 # Doctor for Orca
 
-**Companion SRE bay for [Orca](https://orca.dev) v1.4.308+ multi-bot fleets: zero-token diagnostics, lost group-reply recovery, Home Chat text-vs-zstd sizing, allowlisted self-healing, and a dual-skin telemetry sidebar.**  
-**Orca v1.4.308+ 多 Bot 舰队伴生 SRE 舱：零 Token 只读体检、群聊漏显找回、主聊天文本与 zstd 体积对照、白名单自愈，以及黑曜 / 碳金双皮肤遥测侧栏。**
+**Companion SRE bay for [Orca](https://orca.dev) v1.4.308+ multi-bot fleets: zero-token diagnostics, lost group-reply recovery, Home Chat text-vs-zstd sizing, read-only reclaim for merged idle worktrees, exclusive build-cache stats, allowlisted self-healing, and a dual-skin telemetry sidebar.**  
+**Orca v1.4.308+ 多 Bot 舰队伴生 SRE 舱：零 Token 只读体检、群聊漏显找回、主聊天文本与 zstd 体积对照、已合并闲置工作区只读回收引导、独占构建缓存统计、白名单自愈，以及黑曜 / 碳金双皮肤遥测侧栏。**
 
 ### 一句话安装 / One-sentence install
 
@@ -18,7 +18,7 @@ Install and enable the Orca plugin n9896027/orca-doctor
 orca plugin install n9896027/orca-doctor
 ```
 
-最新正式版 / Latest release: [v1.6.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.6.0)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
+最新正式版 / Latest release: [v1.7.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.7.0)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.7.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
@@ -50,6 +50,11 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
+
+#### Highlights in v1.5.0 – v1.6.0
+
+- **3-Layer Bot Inspector, 24h Context Ledger & Mismatch Alerts (`v1.6.0`)**: Bot Gauges show each bot's agent, launch model, launch effort, and the live home-session model and effort, including drift. A read-only 24-hour `contextUsage` ledger covers reported, estimated, and turns-only rows, and rolls unassigned child-worktree workers up by provider. Five generic mismatch rules highlight the offending layer and offer a copyable `orca bot set` command. Rules read agent, model, effort, and 24-hour turn counts only.
+- **Lost Group-Reply Inspector & Home Chat Text-vs-zstd Sizing (`v1.5.0`)**: Compares reply intent with replies already posted. The sidebar shows excerpt size and the owning bot, with copyable recover and open commands, and audit results omit message text. Home Chat size splits plain journal text from zstd tool blobs, and a bloated chat offers `orca bot new-chat` while the previous chat stays in history.
 
 #### Highlights in v1.4.3 – v1.4.4
 
@@ -93,7 +98,7 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 
 ### CleanNest Companion Integration (Optional, Highly Recommended)
 
-Doctor for Orca automatically detects **[CleanNest](https://github.com/n9896027/CleanNest)** ([cleannest.si](https://cleannest.si/)) on your Mac:
+Doctor for Orca automatically detects **[CleanNest](https://github.com/n9896027/CleanNest)** ([cleannest.si](https://cleannest.si/)) on your Mac. On v1.7.0, Doctor also reports a read-only exclusive build-cache total for idle worktrees, skips hard-linked blocks with `st_nlink > 1`, and sends cleanup review to [CleanNest](https://cleannest.si/) without deleting files.
 
 - **With CleanNest installed**: Unlocks a 30-minute thermal temperature spline, unified memory breakdown bar (Active / Wired / Local Model / Free Reclaimable), fan RPM, thermal state badge, and orphan MCP process counting right in your Orca sidebar.
 - **Without CleanNest**: Gracefully falls back to native POSIX/macOS baseline metrics (`os.getloadavg`, `vm_stat`, `shutil.disk_usage`) with zero errors, and displays a compact companion install card:
@@ -150,6 +155,9 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 ### 最近更新
 
+- **`v1.7.0` 已合并闲置工作区只读回收引导与独占构建缓存统计**：
+  - **已合并闲置子工作区只读回收**：只读识别关联 PR 已合并、工作树干净的闲置子工作区，包括传统 `git branch --merged` 认不出的 Squash 合并。活跃 PTY、不可核验的终端、运行中的 Agent、默认主干分支、合并头失配，以及合并后新增的未推送本地提交，一律 Fail-Closed，不给出回收命令。只提供可复制的官方受管命令 `orca worktree rm --worktree <selector> --delete-branch`（绝不带 `--force`），不直接删文件，也不写 SQLite。
+  - **闲置工作区独占构建缓存统计（联动 CleanNest）**：用 `os.scandir` 扫描闲置子工作区的 `node_modules`、`.next`、`target`、`.venv` 等缓存，每个条目只 `stat` 一次；按 `(st_dev, st_ino)` 去重，`st_nlink > 1` 的硬链接共享块不计入，避免 pnpm 等硬链接把体积报大。单次扫描最多 50,000 条、最长 2 秒。双语侧栏新增「闲置工作区 / Idle worktrees」抽屉，按 `<工作区名>/<缓存类型>` 列出，并引导到 [CleanNest](https://cleannest.si) 核对后再清理；Doctor 不删文件。
 - **`v1.6.0` 三层 Bot 配置与 24 小时上下文账本**：Bot 水位新增「三层 & Token」和「会话体积」两个子视图。三层视图显示每个 Bot 的 Agent、启动模型、启动力度，以及主会话当前模型与力度（含漂移）。只读汇总最近 24 小时每轮 `contextUsage`（已上报、估算，或只有轮次没有 token 时如实显示 N/A），并把未归属的子工作区 worker 按提供方合计。五条通用错配规则（已退出的 Argon、高频重型 Carbon、过高力度、未钉选模型、主会话漂移）高亮对应层并给出可复制的 `orca bot set` 命令。规则只看 agent、模型、力度和 24 小时轮次，不按 Bot 名字写死。引擎水位只显示提供方、套餐和用量百分比。
 - **`v1.5.0` 多 Bot 舰队伴生 SRE 舱**：在 Orca v1.4.308+ 上折叠通用工作区清理和闲置仓库隐藏，改由系统自带的 Easier disk cleanup 承接。新增群聊漏显找回（对照回复意图与已发布回复，侧栏只显示摘录体积和所属 Bot，可复制找回指令和直跳指令，体检结果不含原文）以及主聊天文本 / zstd 工具体积对照，并提供 `orca bot new-chat`（旧主聊天留在历史里）。僵尸外部 worker、卡死调度和孤儿 MCP 清理仍保留。侧栏继续使用黑曜与碳金两套皮肤。
 - **`v1.4.5` 商店与文档视觉焕新**：将 [cover.png](assets/cover.png)、[screenshot-zh.png](assets/screenshot-zh.png)、[screenshot-en.png](assets/screenshot-en.png)、[screenshot-light.png](assets/screenshot-light.png) 全部重制为最新 **A1 黑曜 ⇄ A3 锻造碳金** 实装界面（脱敏示范数据），同步更新 Orca 插件商店图注与双材质切换指引。
@@ -172,7 +180,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
    - 自动汇总本机 **Orca 三进程（Main / 渲染 / Helpers）**内存拆解与 Top 5 重度活跃工作区负载；
    - 通过 Orca 原生配对通道探测远程服务器（自动剔除本机自回环与重复 `runtimeId`），离线节点保留断连前最后一次 CPU/RAM 读数；
    - 内置 **发送测试通知（Test Alert）**、睡眠唤醒 45s 宽限期与每小时 6 条通知防打扰限流。
-4. **CleanNest 联动 & 统一内存光谱**：接入 [CleanNest](https://github.com/n9896027/CleanNest) 展示 30m 核心热力波形与统一内存分层；未安装时使用 POSIX 系统基线零报错运行，并提供 `brew install --cask n9896027/tap/cleannest` 快捷安装卡。
+4. **CleanNest 联动 & 统一内存光谱**：接入 [CleanNest](https://github.com/n9896027/CleanNest) 展示 30m 核心热力波形与统一内存分层；未安装时使用 POSIX 系统基线零报错运行，并提供 `brew install --cask n9896027/tap/cleannest` 快捷安装卡。自 `v1.7.0` 起另统计闲置工作区的独占构建缓存（只读，`st_nlink > 1` 的硬链接共享块不计入），清理请到 [CleanNest](https://cleannest.si) 核对；Doctor 不删文件。
 5. **全链路白名单原子自愈与双语主题**：重复触发器去重、一次性任务补 7 天 `--by` 截止期、Cron 错峰、清理僵尸 `dispatched` run、清理卡死 `external` 终端、停用故障插件、补全群成员 `SOUL.md` `NO_REPLY` 条款、原子收紧高权限全局 MCP（`.bak` 备份并用 `codex mcp list` 校验回滚）；顶栏 `EN / 中` 一键切换，适配深色/浅色主题。
 
 ### 外部命令行快捷操作
