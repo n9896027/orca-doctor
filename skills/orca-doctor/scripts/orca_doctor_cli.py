@@ -5564,6 +5564,497 @@ def _collect_releasable_workers(paths: DoctorPaths) -> list[dict[str, Any]]:
     return out
 
 
+BUILD_CACHE_DIRS = ("node_modules", ".next", "target", ".venv", ".build", "dist")
+EXCLUSIVE_CACHE_WARN_BYTES = 64 * 1024 * 1024
+_MAX_IDLE_WORKTREES = 40
+_WORKTREE_BUSY_STATES = {"working", "running", "active", "in-progress"}
+_PROTECTED_BRANCHES = {"main", "master", "trunk", "head"}
+_CLEANNEST_SITE = "https://cleannest.si"
+_GIT_SUBCOMMANDS = {"status", "rev-parse", "merge-base"}
+
+
+def _git_ro(path: Path, args: list[str], timeout: float = 5) -> tuple[int, str, str]:
+    """Read-only git. --no-optional-locks skips the optional index refresh write."""
+    if not args or args[0] not in _GIT_SUBCOMMANDS:
+        return 1, "", "refused git subcommand"
+    return _run_cmd(["git", "--no-optional-locks", "-C", str(path), *args], timeout=timeout)
+
+
+def _pr_record(entry: dict[str, Any]) -> dict[str, Any]:
+    for key in ("linkedPR", "linkedPr", "pullRequest", "pr"):
+        value = entry.get(key)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _pr_is_merged(entry: dict[str, Any], pr: dict[str, Any]) -> bool:
+    if entry.get("prMerged") is True or entry.get("merged") is True or pr.get("merged") is True:
+        return True
+    state = str(pr.get("state") or pr.get("status") or entry.get("prState") or "").strip().lower()
+    return state == "merged"
+
+
+def _is_main_worktree(entry: dict[str, Any]) -> bool:
+    if any(entry.get(key) is True for key in ("isMain", "isMainWorktree", "main", "isPrimary")):
+        return True
+    role = str(entry.get("role") or entry.get("worktreeRole") or "").strip().lower()
+    return role in {"main", "primary", "root"}
+
+
+def _live_is_zero(entry: dict[str, Any]) -> bool:
+    """True only when every present live counter is exactly zero. A missing counter fails closed."""
+    seen: list[int] = []
+    for key in ("live", "liveTerminalCount", "liveCount"):
+        if key not in entry or entry.get(key) is None:
+            continue
+        raw = entry.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            return False
+        if isinstance(raw, int):
+            seen.append(raw)
+            continue
+        text = raw.strip()
+        if not re.fullmatch(r"\d{1,6}", text):
+            return False
+        seen.append(int(text))
+    return bool(seen) and all(value == 0 for value in seen)
+
+
+def _worktree_is_busy(entry: dict[str, Any]) -> bool:
+    status = str(entry.get("status") or entry.get("workspaceStatus") or "").strip().lower()
+    if status in _WORKTREE_BUSY_STATES:
+        return True
+    agents = entry.get("agents") or entry.get("agentSessions") or []
+    if not isinstance(agents, list):
+        return False
+    for agent in agents:
+        if isinstance(agent, dict) and str(agent.get("status") or "").strip().lower() in _WORKTREE_BUSY_STATES:
+            return True
+    return False
+
+
+def _worktree_selector(entry: dict[str, Any]) -> str:
+    for key in ("worktreeId", "id", "selector"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _reclaim_command(selector: str) -> str | None:
+    """Official managed remove. The only flag is --delete-branch."""
+    sel = selector.strip()
+    if not sel or len(sel) > 200 or sel.startswith("-"):
+        return None
+    if any(ch in sel for ch in "\n\r\x00"):
+        return None
+    if "--force" in sel.lower():
+        return None
+    command = f"orca worktree rm {shlex.quote(sel)} --delete-branch"
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if parts != ["orca", "worktree", "rm", sel, "--delete-branch"]:
+        return None
+    if "--force" in command.lower():
+        return None
+    return command
+
+
+def _git_worktree_clean(path: Path) -> bool:
+    rc, out, _ = _git_ro(path, ["status", "--porcelain", "--untracked-files=all"])
+    return rc == 0 and not out.strip()
+
+
+def _git_head_sha(path: Path) -> str:
+    rc, out, _ = _git_ro(path, ["rev-parse", "HEAD"])
+    sha = out.strip().lower()
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{7,64}", sha):
+        return ""
+    return sha
+
+
+def _git_branch_name(path: Path) -> str:
+    rc, out, _ = _git_ro(path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if rc != 0:
+        return ""
+    return out.strip()
+
+
+def _resolve_trunk_sha(path: Path, entry: dict[str, Any], pr: dict[str, Any]) -> str:
+    names: list[str] = []
+    for source in (entry, pr):
+        for key in ("baseBranch", "baseRefName", "baseRef", "targetBranch"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                names.append(value.strip())
+    names.extend(["main", "master", "trunk"])
+    seen: set[str] = set()
+    for name in names:
+        if name in seen or name.startswith("-") or ".." in name.split("/"):
+            continue
+        seen.add(name)
+        if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", name):
+            continue
+        rc, out, _ = _git_ro(path, ["rev-parse", "--verify", "--quiet", name])
+        sha = out.strip().lower()
+        if rc == 0 and re.fullmatch(r"[0-9a-f]{7,64}", sha):
+            return sha
+    return ""
+
+
+def _classify_merged_head(path: Path, head: str, trunk: str) -> str:
+    """Return squash when HEAD is not in the trunk history, else merged.
+
+    A squash merge writes a new trunk commit, so the worktree SHA differs from
+    the trunk tip and `git branch --merged` does not see it. A normal merge
+    leaves HEAD as an ancestor of the trunk tip.
+    """
+    if not head or not trunk or head == trunk:
+        return ""
+    rc, _, _ = _git_ro(path, ["merge-base", "--is-ancestor", head, trunk])
+    if rc == 0:
+        return "merged"
+    # Exit 1 means "not an ancestor" (the squash case). Any other failure stays closed.
+    if rc == 1:
+        return "squash"
+    return ""
+
+
+def _load_worktree_rows(paths: DoctorPaths, wt_res: Any | None) -> list[dict[str, Any]]:
+    if wt_res is None:
+        ok, wt_res, _ = _run_orca_json(paths, ["worktree", "ps", "--since", "30d", "--json"], timeout=8)
+        if not ok:
+            return []
+    if not isinstance(wt_res, dict):
+        return []
+    rows = wt_res.get("worktrees")
+    if not isinstance(rows, list):
+        return []
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = (_worktree_selector(row), str(row.get("path") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    return deduped[:_MAX_IDLE_WORKTREES]
+
+
+def _idle_child_path(entry: dict[str, Any]) -> Path | None:
+    if _is_main_worktree(entry) or not _live_is_zero(entry) or _worktree_is_busy(entry):
+        return None
+    raw = str(entry.get("path") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    try:
+        if path.is_symlink() or not path.is_dir() or is_protected_path(path):
+            return None
+    except OSError:
+        return None
+    if not (path / ".git").exists():
+        return None
+    return path
+
+
+def _classify_reclaimable(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    reclaimable: list[dict[str, Any]] = []
+    for entry in entries:
+        path = _idle_child_path(entry)
+        if path is None:
+            continue
+        pr = _pr_record(entry)
+        if not _pr_is_merged(entry, pr):
+            continue
+        if not _git_worktree_clean(path):
+            continue
+        branch = _git_branch_name(path).lower()
+        if not branch or branch in _PROTECTED_BRANCHES:
+            continue
+        head = _git_head_sha(path)
+        trunk = _resolve_trunk_sha(path, entry, pr)
+        kind = _classify_merged_head(path, head, trunk)
+        if not kind:
+            continue
+        selector = _worktree_selector(entry)
+        command = _reclaim_command(selector)
+        if command is None:
+            continue
+        name = str(entry.get("worktreeName") or entry.get("name") or selector)
+        reclaimable.append(
+            {
+                "selector": selector,
+                "worktreeId": redact_text(selector)[:80],
+                "name": redact_text(name)[:48],
+                "path": redact_text(str(path))[:240],
+                "mergeKind": kind,
+                "headSha": head,
+                "trunkSha": trunk,
+                "command": command,
+            }
+        )
+    return reclaimable
+
+
+def _collect_squash_reclaimable_worktrees(paths: DoctorPaths, wt_res: Any | None = None) -> list[dict[str, Any]]:
+    """Read-only list of idle, clean, non-main worktrees whose linked PR is merged.
+
+    Includes squash merges. This function does not delete files or write SQLite.
+    """
+    return _classify_reclaimable(_load_worktree_rows(paths, wt_res))
+
+
+def _exclusive_dir_bytes(root: Path, seen: set[tuple[int, int]]) -> tuple[int, int]:
+    size = 0
+    files = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        kept: list[str] = []
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if name in PROTECTED_DIR_NAMES or os.path.islink(full):
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or is_protected_path(full):
+                continue
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            size += st.st_size
+            files += 1
+    return size, files
+
+
+def _scan_exclusive_build_caches(worktrees: list[dict[str, Any]]) -> dict[str, Any]:
+    """Sum regular-file bytes exclusive to the scanned cache directories.
+
+    st_nlink > 1 files are shared (pnpm and other hardlink stores) and are not
+    counted. Remaining files are counted once per (st_dev, st_ino). Symlinks
+    are not followed. This function only stats files.
+    """
+    seen: set[tuple[int, int]] = set()
+    rows: list[dict[str, Any]] = []
+    total = 0
+    for entry in worktrees:
+        if not isinstance(entry, dict):
+            continue
+        root = Path(str(entry.get("path") or ""))
+        try:
+            if root.is_symlink() or not root.is_dir():
+                continue
+        except OSError:
+            continue
+        label = entry.get("worktreeId") or entry.get("selector") or ""
+        for name in BUILD_CACHE_DIRS:
+            candidate = root / name
+            try:
+                if candidate.is_symlink() or not candidate.is_dir():
+                    continue
+            except OSError:
+                continue
+            size, files = _exclusive_dir_bytes(candidate, seen)
+            if size <= 0:
+                continue
+            total += size
+            rows.append(
+                {
+                    "worktreeId": redact_text(str(label))[:80],
+                    "path": redact_text(str(candidate))[:240],
+                    "kind": name,
+                    "exclusiveBytes": size,
+                    "fileCount": files,
+                }
+            )
+    rows.sort(key=lambda row: int(row["exclusiveBytes"]), reverse=True)
+    return {
+        "totalExclusiveBytes": total,
+        "totalExclusiveMb": round(total / 1048576, 2),
+        "items": rows[:24],
+        "deletesFiles": False,
+        "cleanNest": {
+            "site": _CLEANNEST_SITE,
+            "deletesFiles": False,
+            "guidance": (
+                "Open CleanNest at cleannest.si, or the local CleanNest app, and review these cache paths. "
+                "Doctor does not delete files."
+            ),
+        },
+    }
+
+
+def _idle_cache_targets(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    targets: list[dict[str, Any]] = []
+    for entry in entries:
+        path = _idle_child_path(entry)
+        if path is None:
+            continue
+        targets.append({"path": str(path), "worktreeId": _worktree_selector(entry) or path.name})
+    return targets
+
+
+def _localize_cache_guidance(cache: dict[str, Any], lang: str) -> dict[str, Any]:
+    localized = dict(cache)
+    clean = dict(cache.get("cleanNest") or {})
+    clean["guidance"] = tr(
+        lang,
+        "在 CleanNest（cleannest.si）或本机 CleanNest App 中查看这些缓存路径。Doctor 不删除文件。",
+        "Open CleanNest at cleannest.si, or the local CleanNest app, and review these cache paths. Doctor does not delete files.",
+    )
+    clean["site"] = _CLEANNEST_SITE
+    clean["deletesFiles"] = False
+    localized["cleanNest"] = clean
+    localized["deletesFiles"] = False
+    return localized
+
+
+def _empty_exclusive_cache() -> dict[str, Any]:
+    return _scan_exclusive_build_caches([])
+
+
+def _worktree_hygiene_findings(
+    reclaimable: list[dict[str, Any]], cache: dict[str, Any], lang: str
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    if reclaimable:
+        squash_n = sum(1 for row in reclaimable if row.get("mergeKind") == "squash")
+        commands = [str(row["command"]) for row in reclaimable if isinstance(row.get("command"), str)]
+        findings.append(
+            {
+                "id": "squash-merged-idle-worktrees",
+                "dimension": "mac_vitals_and_orphans",
+                "severity": "warning",
+                "title": tr(
+                    lang,
+                    f"可回收已合并闲置工作区（{len(reclaimable)}）",
+                    f"Idle merged worktrees can be reclaimed ({len(reclaimable)})",
+                ),
+                "groupKey": "squash-merged-idle-worktrees",
+                "groupTitle": tr(lang, "已合并闲置工作区", "Idle merged worktrees"),
+                "summary": tr(
+                    lang,
+                    f"{len(reclaimable)} 个干净且无活动终端的子工作区，其中 {squash_n} 个是 Squash 合并（提交不同于主干）",
+                    f"{len(reclaimable)} clean idle child worktree(s), {squash_n} squash-merged with a commit different from the trunk",
+                ),
+                "hint": tr(
+                    lang,
+                    "复制官方 orca worktree rm 命令。Doctor 只识别，不删除。",
+                    "Copy the official orca worktree rm command. Doctor only identifies; it does not delete.",
+                ),
+                "evidence": " ; ".join(
+                    f"{row['worktreeId']} {row['mergeKind']} {str(row['headSha'])[:12]}!={str(row['trunkSha'])[:12]}"
+                    for row in reclaimable[:6]
+                ),
+                "steps": [
+                    tr(
+                        lang,
+                        "再确认该工作区没有活动终端，并且没有未提交或未跟踪的改动。",
+                        "Confirm again that the worktree has no live terminal and no uncommitted or untracked changes.",
+                    ),
+                    tr(
+                        lang,
+                        "只运行复制出来的官方命令。工作区变脏或仍有活动终端时 Orca 会拒绝。",
+                        "Run only the copied official command. Orca refuses when the tree is dirty or a terminal is still live.",
+                    ),
+                ],
+                "copyCommands": [
+                    {
+                        "id": f"reclaim-{idx}",
+                        "label": tr(lang, "复制回收命令", "Copy reclaim command"),
+                        "text": cmd,
+                    }
+                    for idx, cmd in enumerate(commands[:8], start=1)
+                ],
+                "fixable": False,
+                "fixAction": None,
+                "fixLabel": None,
+            }
+        )
+    total = int(cache.get("totalExclusiveBytes") or 0)
+    if total >= EXCLUSIVE_CACHE_WARN_BYTES:
+        top = cache.get("items") if isinstance(cache.get("items"), list) else []
+        detail = ", ".join(
+            f"{item.get('kind')} {round(int(item.get('exclusiveBytes') or 0) / 1048576, 1)}MB"
+            for item in top[:4]
+            if isinstance(item, dict)
+        )
+        findings.append(
+            {
+                "id": "idle-worktree-exclusive-cache",
+                "dimension": "mac_vitals_and_orphans",
+                "severity": "warning",
+                "title": tr(
+                    lang,
+                    f"闲置工作区独占构建缓存约 {round(total / 1048576, 1)} MB",
+                    f"Idle worktrees hold about {round(total / 1048576, 1)} MB of exclusive build cache",
+                ),
+                "groupKey": "idle-worktree-exclusive-cache",
+                "groupTitle": tr(lang, "独占构建缓存", "Exclusive build cache"),
+                "summary": tr(
+                    lang,
+                    "统计已按 inode 去重，并排除了硬链接共享文件。",
+                    "The total dedupes inodes and excludes hardlinked shared files.",
+                ),
+                "hint": tr(
+                    lang,
+                    "用 CleanNest 查看这些路径。Doctor 不删除文件。",
+                    "Review these paths in CleanNest. Doctor does not delete files.",
+                ),
+                "evidence": detail or tr(lang, "无明细", "No breakdown"),
+                "steps": [
+                    tr(
+                        lang,
+                        "打开 cleannest.si 或本机 CleanNest，按列表核对缓存目录。",
+                        "Open cleannest.si or the local CleanNest app and check the listed cache directories.",
+                    )
+                ],
+                "copyCommands": [
+                    {
+                        "id": "cleannest-site",
+                        "label": tr(lang, "复制 CleanNest 地址", "Copy CleanNest link"),
+                        "text": _CLEANNEST_SITE,
+                    }
+                ],
+                "fixable": False,
+                "fixAction": None,
+                "fixLabel": None,
+            }
+        )
+    return findings
+
+
+def _build_worktree_hygiene(paths: DoctorPaths, wt_res: Any | None, lang: str) -> dict[str, Any]:
+    """Read-only squash inventory and exclusive cache stats. No deletes and no SQLite writes."""
+    try:
+        loaded = _load_worktree_rows(paths, wt_res)
+        reclaimable = _classify_reclaimable(loaded)
+        cache = _localize_cache_guidance(_scan_exclusive_build_caches(_idle_cache_targets(loaded)), lang)
+    except OSError:
+        reclaimable = []
+        cache = _localize_cache_guidance(_empty_exclusive_cache(), lang)
+    report = {
+        "readOnly": True,
+        "deletesFiles": False,
+        "writesSqlite": False,
+        "squashReclaimable": reclaimable,
+        "exclusiveBuildCache": cache,
+    }
+    return {"report": report, "findings": _worktree_hygiene_findings(reclaimable, cache, lang)}
+
 def _collect_cleanup_candidates(paths: DoctorPaths) -> dict[str, Any]:
     """Preview Orca workspace cleanup candidates strictly read-only."""
     ok_c, c_res, _ = _run_orca_json(paths, ["workspace", "cleanup", "preview", "--json"], timeout=8)
@@ -6166,6 +6657,22 @@ def run_audit(
         orca_process, busiest_workspaces, fleet_nodes, extra_findings = f_fleet.result()
         optimizer_state = _finalize_optimizer_with_process(f_opt.result(), orca_process, lang)
 
+    # Read-only inventory. The reclaim command is copyable guidance, not an auto-heal write.
+    ok_idle, idle_res, _ = _run_orca_json(paths, ["worktree", "ps", "--since", "30d", "--json"], timeout=8)
+    if ok_idle and isinstance(idle_res, dict):
+        idle_payload: Any = idle_res
+    elif ok_wt and isinstance(wt_res, dict):
+        idle_payload = wt_res
+    else:
+        idle_payload = {"worktrees": []}
+    hygiene = _build_worktree_hygiene(paths, idle_payload, lang)
+    for finding in hygiene["findings"]:
+        find_mac.append(finding)
+        if dim_mac.get("status") == "ok":
+            dim_mac["status"] = "warning"
+            dim_mac["summary"] = finding["title"]
+        dim_mac.setdefault("details", []).append(str(finding.get("evidence") or ""))
+
     for ef in extra_findings:
         if ef.get("dimension") == "runtime_watchdog":
             find_rt.append(ef)
@@ -6240,6 +6747,7 @@ def run_audit(
             "fleetNodes": fleet_nodes,
             "optimizer": optimizer_state,
             "usageStats": _collect_orca_usage_stats(paths, now_ms),
+            "worktreeHygiene": hygiene["report"],
         },
         "findings": findings,
         "dimensions": dimensions,
