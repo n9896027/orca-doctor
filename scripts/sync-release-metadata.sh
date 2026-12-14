@@ -11,8 +11,8 @@ usage() {
   cat <<'EOF'
 Usage: scripts/sync-release-metadata.sh [options]
 
-Synchronize version metadata and controlled README release highlights from
-orca-plugin.json ("version") and CHANGELOG.md.
+Synchronize version metadata, the README latest-release link, and controlled
+README release highlights from orca-plugin.json ("version") and CHANGELOG.md.
 
 Options:
   --check       Fail-closed drift check without writing any files

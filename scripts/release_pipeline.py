@@ -7,7 +7,7 @@ Step 1 (Release Metadata Sync + Verification + Release Bundle Prep):
       * src/worker.ts (manifest fallback constant)
       * panel/index.html (initial version pill)
       * panel/doctor.js (snapshot fallback version)
-      * README.md (version badge + controlled release-highlights block)
+      * README.md (version badge + bilingual latest-release link + controlled release-highlights block)
   - Runs validation gates (Python unit tests, manifest/hygiene checks, and
     Orca plugin types/validate/check/test when `orca` CLI is available)
   - Builds clean `.tar.gz` and `.zip` release bundles from an explicit runtime
@@ -233,6 +233,29 @@ def _replace_once(src: str, pattern: str, replacement: str, label: str) -> str:
     return out
 
 
+# Label and tag URL are both rewritten. Minimal fixtures omit the line; a present
+# marker that does not match this shape fails closed via `_replace_once`.
+_LATEST_RELEASE_LINK_RE = (
+    r"(最新正式版 / Latest release: \[v)"
+    r"\d+\.\d+\.\d+"
+    r"(\]\(https://github\.com/n9896027/orca-doctor/releases/tag/v)"
+    r"\d+\.\d+\.\d+"
+    r"(\))"
+)
+
+
+def _sync_latest_release_link(readme: str, version: str) -> str:
+    """Point the bilingual latest-release link at `version` when the line exists."""
+    if "Latest release:" not in readme:
+        return readme
+    return _replace_once(
+        readme,
+        _LATEST_RELEASE_LINK_RE,
+        rf"\g<1>{version}\g<2>{version}\g<3>",
+        "README.md latest release link",
+    )
+
+
 def compute_sync_plan(repo_root: Path) -> tuple[str, ChangelogSection, list[tuple[Path, str, str, str]]]:
     """Compute desired contents for every version-controlled file without writing."""
     version = read_single_version(repo_root)
@@ -278,7 +301,7 @@ def compute_sync_plan(repo_root: Path) -> tuple[str, ChangelogSection, list[tupl
     )
     plan.append((panel_js_path, panel_js_old, panel_js_new, f"pluginVersion fallback -> {version}"))
 
-    # 4. README.md version badge + controlled release-highlights block
+    # 4. README.md version badge + bilingual latest-release link + highlights block
     readme_path = repo_root / "README.md"
     if not readme_path.is_file():
         raise ReleaseError(f"Missing {readme_path}")
@@ -289,6 +312,7 @@ def compute_sync_plan(repo_root: Path) -> tuple[str, ChangelogSection, list[tupl
         rf"\g<1>{version}\g<2>",
         "README.md Orca Plugin version badge",
     )
+    readme_new = _sync_latest_release_link(readme_new, version)
     highlights_block = render_readme_highlights(section)
     marker_re = re.compile(
         re.escape(README_HIGHLIGHTS_START) + r"[\s\S]*?" + re.escape(README_HIGHLIGHTS_END)
@@ -301,7 +325,7 @@ def compute_sync_plan(repo_root: Path) -> tuple[str, ChangelogSection, list[tupl
         raise ReleaseError(
             f"README.md is missing controlled markers `{README_HIGHLIGHTS_START}` .. `{README_HIGHLIGHTS_END}`"
         )
-    plan.append((readme_path, readme_old, readme_new, f"badge + release highlights -> v{version}"))
+    plan.append((readme_path, readme_old, readme_new, f"badge + latest release link + release highlights -> v{version}"))
 
     return version, section, plan
 
