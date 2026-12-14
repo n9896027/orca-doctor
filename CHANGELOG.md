@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.7.0] - 2026-12-14
+
+### Added
+- **Idle Squash-Merged Worktree Reclaim (Read-Only)**: Detects clean, idle non-main Git child worktrees whose linked pull request is merged (including squash merges where `HEAD` is not a trunk ancestor), while fail-closed protecting attached PTYs, unverifiable terminals, active agents (`state`/`status`/`activity.status`), default branches, mismatched `headSha`/`headRefOid`, and branches ahead of their upstream. Generates copyable official commands (`orca worktree rm --worktree <selector> --delete-branch`, never `--force`) without deleting files or writing SQLite.
+- **Exclusive Build-Cache Telemetry & CleanNest Guidance**: Scans idle child worktrees for build caches (`node_modules`, `.next`, `target`, `.venv`, etc.) using single-stat `os.scandir` with `(st_dev, st_ino)` deduplication and `st_nlink > 1` hard-link exclusion, bounded by a 50,000-entry / 2-second scan budget (`truncated` flag). Surfaces `<workspace>/<kind>` breakdowns in the bilingual sidebar panel (`Idle worktrees` / `闲置工作区`) and directs review/cleanup to CleanNest (`https://cleannest.si`) without deleting files.
+
 ## [1.6.0] - 2026-12-13
 
 ### Added

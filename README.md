@@ -21,7 +21,7 @@ orca plugin install n9896027/orca-doctor
 最新正式版 / Latest release: [v1.6.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.6.0)。所有 SQLite 检查严格只读，绝不写入 Orca 私有数据库，也不调用 `osascript` 强退或重启；6 项客户端设置只读核查提供精确 `Settings` 菜单路径与复制清单。<br>Every SQLite inspection is strictly read-only, with no writes to Orca private databases and no `osascript` quit or relaunch. The six client-settings audits provide exact `Settings` menu paths and a copyable checklist.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.6.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.7.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![Language](https://img.shields.io/badge/UI-EN%20%2F%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-38bdf8.svg)](#material-skins--bilingual-switch--双材质皮肤与中英切换)
 
 ![Doctor for Orca](assets/cover.png)
@@ -42,20 +42,11 @@ When local AI workspaces, cron automations, paired remote Orca servers, and back
 </picture>
 
 <!-- release-highlights:start -->
-### What's New in v1.6.0 (2026-12-13)
+### What's New in v1.7.0 (2026-12-14)
 
 #### Added
-- **3-Layer Bot Configuration (`Agent × Model × Effort`)**: Bot Gauges show each bot's launch model, launch effort, and the home-session active model and effort, including drift when the live home session no longer matches the pinned launch model.
-- **24h context token ledger**: Read-only rollup of per-turn `journal_items` `body.contextUsage.used` over the last 24 hours (reported, estimated, or turns-only when a provider returns zero token estimates), plus unassigned child-worktree workers grouped by provider. Counts are cumulative context-window reads, not billed tokens. Message text is never read into the ledger.
-- **Generic 3-layer mismatch alerts**: Five fleet heuristics (retired Argon, high-frequency heavy Carbon, extreme effort, unpinned Grok/Codex/Claude models, and home-session model drift) highlight the offending layer and offer a copyable `orca bot set` command. Rules use agent, model, effort, and 24h turn counts only.
-- **Bot Gauges sub-view**: `3-Layer & Tokens` and `Chat Size` in both Obsidian and Forged Carbon skins, in English and Simplified Chinese. Chat Size keeps the existing KB / zstd bars and the Show all toggle.
-
-#### Changed
-- Optional provider pool watermarks show provider, plan, and usage percents only. Account emails, user ids, tokens, and account names are never stored or shown.
-
-#### Fixed
-- Provider pool watermarks read nested session, weekly, and monthly `usedPercent` values, skip non-provider rate-limit keys, and count Antigravity accounts by list length only. A DeepSeek prepaid balance is shown as currency and total.
-- Bot session attribution compares workspace ids after stripping a `folder:` prefix, so child sessions stay on the owning bot instead of the unassigned worker rollup.
+- **Idle Squash-Merged Worktree Reclaim (Read-Only)**: Detects clean, idle non-main Git child worktrees whose linked pull request is merged (including squash merges where `HEAD` is not a trunk ancestor), while fail-closed protecting attached PTYs, unverifiable terminals, active agents (`state`/`status`/`activity.status`), default branches, mismatched `headSha`/`headRefOid`, and branches ahead of their upstream. Generates copyable official commands (`orca worktree rm --worktree <selector> --delete-branch`, never `--force`) without deleting files or writing SQLite.
+- **Exclusive Build-Cache Telemetry & CleanNest Guidance**: Scans idle child worktrees for build caches (`node_modules`, `.next`, `target`, `.venv`, etc.) using single-stat `os.scandir` with `(st_dev, st_ino)` deduplication and `st_nlink > 1` hard-link exclusion, bounded by a 50,000-entry / 2-second scan budget (`truncated` flag). Surfaces `<workspace>/<kind>` breakdowns in the bilingual sidebar panel (`Idle worktrees` / `闲置工作区`) and directs review/cleanup to CleanNest (`https://cleannest.si`) without deleting files.
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->
