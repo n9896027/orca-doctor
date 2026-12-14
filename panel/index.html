@@ -13,7 +13,7 @@
           <div class="title-group">
             <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
             <h1>Doctor</h1>
-            <span class="ver-pill" id="versionPill">v1.6.0</span>
+            <span class="ver-pill" id="versionPill">v1.7.0</span>
           </div>
           <div class="top-actions">
             <span class="badge" id="statusBadge" data-state="neutral">--</span>
@@ -127,6 +127,14 @@
 
         <!-- 折叠工具抽屉组（流畅度设置 / 深度会诊 / 7 维凭单） -->
         <section class="utility-drawers" aria-label="Clinical Utilities">
+          <details class="util-drawer" id="worktreeHygieneDetails" hidden>
+            <summary class="util-summary">
+              <span id="worktreeHygieneTitle">Idle worktrees</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body" id="worktreeHygieneBody"></div>
+          </details>
+
           <details class="util-drawer" id="optimizerSettingsDetails">
             <summary class="util-summary">
               <span id="optimizerSettingsSummaryText">Client Performance Settings Audit</span>

@@ -1935,6 +1935,31 @@ html[data-skin="carbon"] .layer-badge.badge-mismatch {
   gap: 7px;
 }
 
+.wt-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.wt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.wt-row-name {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wt-row-meta {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+  flex: none;
+}
+
 .bot-route-pill {
   margin-left: auto;
   font-size: 10px;

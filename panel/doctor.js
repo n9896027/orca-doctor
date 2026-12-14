@@ -181,6 +181,12 @@ const I18N = {
     cnBrewCopied: '已复制 CleanNest 安装命令：',
     cnOpenRepo: 'CleanNest GitHub ↗',
     cnRepoCopied: '已复制 CleanNest 仓库地址：',
+    wtHygieneTitle: '闲置工作区',
+    wtHygieneTitleCount: (n, bytes) => `闲置工作区 · ${n} 可回收 · ${bytes}`,
+    wtHygieneNoDelete: '只读统计。Doctor 不删除文件；回收请复制官方命令，缓存请在 CleanNest（cleannest.si）中查看。',
+    wtHygieneCopyRm: '复制回收命令',
+    wtHygieneCleanNest: '复制 CleanNest 地址',
+    wtHygienePartial: '这次只统计了部分缓存文件，体积可能偏低。',
     deckTabWs: (n) => `工作区 ${n}`,
     deckTabBots: (n) => `Bot 水位 ${n}`,
     deckTabCron: (n) => `定时 ${n}`,
@@ -391,6 +397,12 @@ const I18N = {
     cnBrewCopied: 'Copied CleanNest install command:',
     cnOpenRepo: 'CleanNest GitHub ↗',
     cnRepoCopied: 'Copied CleanNest GitHub URL:',
+    wtHygieneTitle: 'Idle worktrees',
+    wtHygieneTitleCount: (n, bytes) => `Idle worktrees · ${n} reclaimable · ${bytes}`,
+    wtHygieneNoDelete: 'Read-only totals. Doctor does not delete files. Copy the official reclaim command, and review caches in CleanNest (cleannest.si).',
+    wtHygieneCopyRm: 'Copy reclaim command',
+    wtHygieneCleanNest: 'Copy CleanNest link',
+    wtHygienePartial: 'This pass counted only part of the cache, so the size can be low.',
     deckTabWs: (n) => `Workspaces ${n}`,
     deckTabBots: (n) => `Bots ${n}`,
     deckTabCron: (n) => `Cron ${n}`,
@@ -542,6 +554,13 @@ function fmtKb(kb) {
   return n >= 1024 ? `${(n / 1024).toFixed(1)} MB` : `${Math.round(n)} KB`
 }
 
+function fmtBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0)
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${Math.round(n)} B`
+}
+
 function fmtWorktimeSpan(ms, lang) {
   const n = Math.max(0, Number(ms) || 0)
   const days = n / 86_400_000
@@ -582,6 +601,7 @@ function applyStaticLabels() {
   if ($('testAlertBtn')) $('testAlertBtn').textContent = testingAlert ? dict.testAlertBusy : dict.testAlertBtn
   if ($('copyCliBtn')) $('copyCliBtn').textContent = dict.copyCliBtn
   if ($('dimsTitle')) $('dimsTitle').textContent = dict.dimsTitle
+  if ($('worktreeHygieneTitle') && !snapshot) $('worktreeHygieneTitle').textContent = dict.wtHygieneTitle
   if ($('loadingFindingsNote')) $('loadingFindingsNote').textContent = dict.loadingFindings
   if (!snapshot) {
     if ($('statusBadge')) $('statusBadge').textContent = dict.statusLabels.neutral
@@ -681,6 +701,55 @@ function renderDimInspector(snap) {
     </div>
     <div class="dim-insp-summary">${escapeHtml(dim.summary)}</div>
     ${rowsHtmlList ? `<ul class="dim-insp-list">${rowsHtmlList}</ul>` : ''}`
+}
+
+function renderWorktreeHygiene(snap) {
+  const box = $('worktreeHygieneDetails')
+  const body = $('worktreeHygieneBody')
+  const title = $('worktreeHygieneTitle')
+  if (!box || !body) return
+  const dict = t()
+  const report = snap?.telemetry?.worktreeHygiene
+  const rows = Array.isArray(report?.squashReclaimable) ? report.squashReclaimable : []
+  const cache = report?.exclusiveBuildCache || {}
+  const items = Array.isArray(cache.items) ? cache.items : []
+  const bytes = Number(cache.totalExclusiveBytes) || 0
+  const show = rows.length > 0 || bytes > 0
+  box.hidden = !show
+  if (title) title.textContent = show ? dict.wtHygieneTitleCount(rows.length, fmtBytes(bytes)) : dict.wtHygieneTitle
+  if (!show) {
+    body.innerHTML = ''
+    return
+  }
+  const safeRows = rows.filter((row) => {
+    const cmd = String(row?.command || '')
+    return cmd && !cmd.includes('--force') && cmd.startsWith('orca worktree rm --worktree ') && cmd.endsWith(' --delete-branch')
+  })
+  const cmdHtml = safeRows
+    .slice(0, 8)
+    .map((row) => {
+      const cmd = String(row.command)
+      const label = row.name || row.worktreeId || ''
+      return `<div class="wt-row"><span class="wt-row-name">${escapeHtml(label)}</span><span class="mono wt-row-meta">${escapeHtml(row.mergeKind || '')}</span><button type="button" class="btn btn-compact" data-copy-cmd="${escapeHtml(cmd)}">${escapeHtml(dict.wtHygieneCopyRm)}</button></div>`
+    })
+    .join('')
+  const itemHtml = items
+    .slice(0, 8)
+    .map((item) => {
+      const wsName = String(item?.worktreeName || item?.displayName || item?.name || '').trim()
+      const kind = String(item?.kind || '').trim()
+      const cacheLabel = wsName && kind ? `${wsName}/${kind}` : wsName || kind || String(item?.path || '')
+      return `<div class="wt-row"><span class="wt-row-name">${escapeHtml(cacheLabel)}</span><span class="mono wt-row-meta">${escapeHtml(fmtBytes(item.exclusiveBytes))}</span></div>`
+    })
+    .join('')
+  const partialHtml = cache.truncated ? `<p class="wt-note">${escapeHtml(dict.wtHygienePartial)}</p>` : ''
+  const site = String(cache.cleanNest?.site || 'https://cleannest.si')
+  body.innerHTML = `
+    <p class="wt-note">${escapeHtml(dict.wtHygieneNoDelete)}</p>
+    ${cmdHtml}
+    ${itemHtml}
+    ${partialHtml}
+    <div class="wt-row"><button type="button" class="btn btn-compact" data-copy-cmd="${escapeHtml(site)}">${escapeHtml(dict.wtHygieneCleanNest)}</button></div>`
 }
 
 function renderHeroPod(snap) {
@@ -2141,7 +2210,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.6.0'
+    const ver = snap.pluginVersion || '1.7.0'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -2156,6 +2225,7 @@ function renderAll(snap) {
   renderVitalsBand(snap)
   renderDeckTabs(snap)
   renderOptimizerSettings(snap)
+  renderWorktreeHygiene(snap)
   renderConsultSection(snap)
   renderDimensions(snap)
   renderGuardsFooter(snap)
@@ -2545,6 +2615,14 @@ $('hudStatusMeta')?.addEventListener('click', (e) => {
 $('deckTabBar')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-deck-tab]')
   if (btn && btn.dataset.deckTab) switchDeckTab(btn.dataset.deckTab)
+})
+
+$('worktreeHygieneDetails')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-copy-cmd]')
+  if (!btn) return
+  const cmd = btn.getAttribute('data-copy-cmd') || ''
+  if (!cmd || cmd.includes('--force')) return
+  void copyTextWithFeedback(cmd, t().cmdCopied, t().copyFallback)
 })
 
 $('optimizerSettingsToolbar')?.addEventListener('click', (e) => {

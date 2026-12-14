@@ -362,6 +362,47 @@ export interface DoctorOptimizeResponse {
   snapshot: DoctorSnapshot | null
 }
 
+export interface DoctorSquashReclaimableWorktree {
+  selector: string
+  worktreeId: string
+  name: string
+  path: string
+  mergeKind: 'squash' | 'merged'
+  headSha: string
+  trunkSha: string
+  command: string
+}
+
+export interface DoctorExclusiveCacheItem {
+  worktreeId: string
+  worktreeName: string
+  path: string
+  kind: string
+  exclusiveBytes: number
+  fileCount: number
+}
+
+export interface DoctorExclusiveBuildCache {
+  totalExclusiveBytes: number
+  totalExclusiveMb: number
+  items: DoctorExclusiveCacheItem[]
+  truncated: boolean
+  deletesFiles: boolean
+  cleanNest: {
+    site: string
+    deletesFiles: boolean
+    guidance: string
+  }
+}
+
+export interface DoctorWorktreeHygiene {
+  readOnly: boolean
+  deletesFiles: boolean
+  writesSqlite: boolean
+  squashReclaimable: DoctorSquashReclaimableWorktree[]
+  exclusiveBuildCache: DoctorExclusiveBuildCache
+}
+
 export interface DoctorUsageStats {
   firstEventAt: number
   sinceText: string
@@ -386,6 +427,7 @@ export interface DoctorTelemetry {
   optimizer?: DoctorOptimizerState | null
   trend?: DoctorTrendState | null
   usageStats?: DoctorUsageStats | null
+  worktreeHygiene?: DoctorWorktreeHygiene | null
   tokenLedgerSummary?: DoctorTokenLedgerSummary | null
   unassignedWorkers24h?: DoctorUnassignedWorkerLoad[]
   providerPools?: DoctorProviderPoolSummary[]
