@@ -10,6 +10,7 @@ import type {
   DimensionStatus,
   DoctorConsultRecord,
   DoctorConsultResponse,
+  DoctorCopyTextResponse,
   DoctorDismissedRecord,
   DoctorFinding,
   DoctorFixResponse,
@@ -49,6 +50,12 @@ const STORAGE_TREND_SAMPLES = 'doctor.trendSamples'
 const STORAGE_DISMISSED_FINDINGS = 'doctor.dismissedFindings'
 const STORAGE_SKIN = 'doctor.skin'
 const DISMISS_REOPEN_GROWTH_RATIO = 1.5
+export const ROTATED_REOPEN_DELTA_BYTES = 8 * 1024 * 1024
+export const MAX_CLIPBOARD_TEXT_BYTES = 32 * 1024
+export const HANDOFF_MD_PROMPTS: Record<DoctorLang, string> = {
+  zh: '请暂停读取其他文件或加载图片。将任务目标、进展、约束、文件路径和下一步简要保存到当前工作区的 HANDOFF.md。请使用纯文本，省略长日志。保存后回复“已保存 HANDOFF.md”并暂停，便于在新对话中继续。',
+  en: "Stop loading extra files or images. Summarize the current goal, completed work, key constraints/file paths, and next steps into HANDOFF.md in this workspace (concise plain text, no long logs), then reply 'Saved HANDOFF.md' and stop so I can continue in a clean tab.",
+}
 const TREND_SAMPLE_MIN_GAP_MS = 30 * 60 * 1000
 const TREND_KEEP_MS = 14 * 24 * 60 * 60 * 1000
 const TREND_MAX_SAMPLES = 800
@@ -316,8 +323,24 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
     if (!Number.isFinite(dismissedAt) || dismissedAt <= 0) continue
     const metricKbRaw = (val as any).metricKb
     const metricKb = typeof metricKbRaw === 'number' && Number.isFinite(metricKbRaw) && metricKbRaw > 0 ? metricKbRaw : null
-    out[id] = metricKb !== null ? { dismissedAt, metricKb } : { dismissedAt }
-    if ((val as DoctorDismissedRecord).ambiguous === true) out[id].ambiguous = true
+    const metricBytesRaw = (val as any).metricBytes
+    const metricBytes =
+      typeof metricBytesRaw === 'number' && Number.isFinite(metricBytesRaw) && metricBytesRaw > 0
+        ? Math.round(metricBytesRaw)
+        : null
+    const reasonRaw = (val as any).reason
+    const reason = reasonRaw === 'rotated' || reasonRaw === 'dismissed' ? reasonRaw : undefined
+    const sessionIdRaw = (val as any).sessionId
+    const sessionId =
+      typeof sessionIdRaw === 'string' && sessionIdRaw.trim().length > 0 && sessionIdRaw.trim().length <= 160
+        ? sessionIdRaw.trim()
+        : null
+    const entry: DoctorDismissedRecord = metricKb !== null ? { dismissedAt, metricKb } : { dismissedAt }
+    if (metricBytes !== null) entry.metricBytes = metricBytes
+    if (reason) entry.reason = reason
+    if (sessionId) entry.sessionId = sessionId
+    if ((val as DoctorDismissedRecord).ambiguous === true) entry.ambiguous = true
+    out[id] = entry
   }
   return out
 }
@@ -328,7 +351,7 @@ export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | '
   return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')))
 }
 
-/** Hide dismissible findings muted by the user unless their metric worsens >= 50%. */
+/** Hide dismissible or rotated findings until they worsen beyond reopen thresholds or escalate severity. */
 export function applyDismissedFindings(
   snap: DoctorSnapshot,
   dismissed: Record<string, DoctorDismissedRecord>,
@@ -350,10 +373,20 @@ export function applyDismissedFindings(
     const rec = isDismissibleFinding(f) && !dismissed[f.id]?.ambiguous ? dismissed[f.id] : undefined
     const curKb = typeof f.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
     const recKb = typeof rec?.metricKb === 'number' && Number.isFinite(rec.metricKb) ? rec.metricKb : null
-    const worsened = curKb !== null && recKb !== null && recKb > 0 && curKb >= recKb * DISMISS_REOPEN_GROWTH_RATIO
-    // The warning can cross the critical threshold with much less than 50% growth.
+    const curBytes = curKb !== null ? Math.round(curKb * 1024) : null
+    const recBytes =
+      typeof rec?.metricBytes === 'number' && Number.isFinite(rec.metricBytes) && rec.metricBytes > 0
+        ? Math.round(rec.metricBytes)
+        : recKb !== null && recKb > 0
+          ? Math.round(recKb * 1024)
+          : null
+    const worsened =
+      rec?.reason === 'rotated'
+        ? curBytes !== null && recBytes !== null && recBytes > 0 && curBytes - recBytes >= ROTATED_REOPEN_DELTA_BYTES
+        : curKb !== null && recKb !== null && recKb > 0 && curKb >= recKb * DISMISS_REOPEN_GROWTH_RATIO
+    // The warning can cross the critical threshold with much less than 50% or 8 MiB growth.
     const escalated = f.id.startsWith('work-tab-bloat-') && f.severity === 'error' &&
-      recKb !== null && typeof f.metric?.limitKb === 'number' && recKb < f.metric.limitKb
+      recBytes !== null && typeof f.metric?.limitKb === 'number' && recBytes < Math.round(f.metric.limitKb * 1024)
     if (rec && !worsened && !escalated) {
       dismissedCount += 1
       continue
@@ -422,8 +455,73 @@ export interface DoctorDeps {
   cliScriptPath?: string
   orcaBin?: string
   pluginVersion?: string
+  platform?: NodeJS.Platform
   now?: () => number
   monoNow?: () => number
+}
+
+export function clipboardCommandCandidates(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[][] {
+  if (platform === 'darwin') {
+    return existsSync('/usr/bin/pbcopy') ? [['/usr/bin/pbcopy'], ['pbcopy']] : [['pbcopy']]
+  }
+  if (platform === 'win32') {
+    return [['clip']]
+  }
+  if (platform === 'linux') {
+    const wayland = Boolean(env?.WAYLAND_DISPLAY)
+    return wayland
+      ? [
+          ['wl-copy'],
+          ['xclip', '-selection', 'clipboard'],
+          ['xsel', '--clipboard', '--input'],
+        ]
+      : [
+          ['xclip', '-selection', 'clipboard'],
+          ['xsel', '--clipboard', '--input'],
+          ['wl-copy'],
+        ]
+  }
+  return []
+}
+
+export function validateClipboardInput(
+  input: { text?: unknown; templateId?: unknown; lang?: unknown } | null | undefined,
+  fallbackLang: DoctorLang,
+): { ok: true; text: string; bytes: number } | { ok: false; message: string } {
+  const lang: DoctorLang = input?.lang === 'en' ? 'en' : input?.lang === 'zh' ? 'zh' : fallbackLang
+  const text =
+    input?.templateId === 'handoff_md'
+      ? HANDOFF_MD_PROMPTS[lang]
+      : typeof input?.text === 'string'
+        ? input.text
+        : ''
+  if (!text) {
+    return {
+      ok: false,
+      message: tr(lang, '待复制内容为空', 'Clipboard text is empty'),
+    }
+  }
+  if (text.includes('\u0000')) {
+    return {
+      ok: false,
+      message: tr(lang, '待复制内容包含非法空字节', 'Clipboard text contains disallowed NUL byte'),
+    }
+  }
+  const bytes = Buffer.byteLength(text, 'utf8')
+  if (bytes > MAX_CLIPBOARD_TEXT_BYTES) {
+    return {
+      ok: false,
+      message: tr(
+        lang,
+        `待复制内容超过 ${Math.round(MAX_CLIPBOARD_TEXT_BYTES / 1024)} KiB 上限`,
+        `Clipboard text exceeds ${Math.round(MAX_CLIPBOARD_TEXT_BYTES / 1024)} KiB limit`,
+      ),
+    }
+  }
+  return { ok: true, text, bytes }
 }
 
 function tr(lang: DoctorLang, zh: string, en: string): string {
@@ -453,6 +551,10 @@ function buildEnv(): NodeJS.ProcessEnv {
   const merged = [...extra, ...cur.split(':').filter(Boolean)]
   const dedup = [...new Set(merged)].join(':')
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: dedup, PYTHONDONTWRITEBYTECODE: '1' }
+  if (!/utf-?8/i.test(String(env.LC_CTYPE || env.LANG || ''))) {
+    env.LANG = 'en_US.UTF-8'
+    env.LC_CTYPE = 'UTF-8'
+  }
   for (const key of [
     'ORCA_TERMINAL_HANDLE',
     'ORCA_PANE_KEY',
@@ -855,6 +957,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   const scriptPath = resolveCliScriptPath(deps.cliScriptPath)
   const orcaBin = resolveOrcaBin(deps.orcaBin)
   const pluginVersion = readManifestVersion(deps.pluginVersion)
+  const hostPlatform = deps.platform ?? process.platform
   const emergencyCmd = `python3 -B "${scriptPath}" audit`
 
   let alive = true
@@ -1442,6 +1545,8 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         snapshot: latest,
       }
     }
+    const sourceFindings = rawLatest?.findings ?? latest?.findings ?? []
+    const targetFinding = sourceFindings.find((f) => f.fixable && f.fixAction === action) ?? null
     if (!action || !latest?.findings.some((f) => f.fixable && f.fixAction === action)) {
       return {
         ok: false,
@@ -1466,10 +1571,37 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         }
       }
       const ok = Boolean(parsed.ok) && fixRes.exitCode === 0
-      const message = String(
+      let message = String(
         parsed.message ||
           (ok ? tr(lang, '修复成功', 'Fix applied') : redactError(fixRes.stderr || tr(lang, '修复未通过', 'Fix failed'))),
       )
+      if (ok && action.startsWith('open_clean_tab:') && targetFinding) {
+        const existing = await loadDismissedFindings()
+        const curKb =
+          typeof targetFinding.metric?.currentKb === 'number' && Number.isFinite(targetFinding.metric.currentKb)
+            ? targetFinding.metric.currentKb
+            : null
+        const sessionId = action.slice('open_clean_tab:'.length).trim()
+        const nextRecord: DoctorDismissedRecord = {
+          dismissedAt: now(),
+          reason: 'rotated',
+          ...(sessionId ? { sessionId } : {}),
+          ...(curKb !== null ? { metricKb: curKb, metricBytes: Math.round(curKb * 1024) } : {}),
+        }
+        const nextMap: Record<string, DoctorDismissedRecord> = {
+          ...existing,
+          [targetFinding.id]: nextRecord,
+        }
+        await saveDismissedFindings(nextMap)
+        if (rawLatest) {
+          await applyAndPublishRaw(rawLatest, lang, nextMap)
+        }
+        message = tr(
+          lang,
+          '已按相同配置新建对话并收起该提醒。请在原页保存 HANDOFF.md 后再关闭旧页。',
+          'Opened a clean matching tab and dismissed this alert. Save HANDOFF.md in the old tab before closing it.',
+        )
+      }
       let updatedSnap = latest
       try {
         updatedSnap = await performScan()
@@ -1479,6 +1611,46 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       return { ok, action, message, snapshot: updatedSnap }
     } finally {
       fixLock = false
+    }
+  })
+
+  orca.panels.handle('doctor.copyText', async (input): Promise<DoctorCopyTextResponse> => {
+    const lang = await resolveLang()
+    const validated = validateClipboardInput(input, lang)
+    if (!validated.ok) {
+      return { ok: false, message: validated.message }
+    }
+    const candidates = clipboardCommandCandidates(hostPlatform, process.env)
+    if (!candidates.length) {
+      return {
+        ok: false,
+        message: tr(lang, '当前平台不支持系统剪贴板命令', 'System clipboard utility is not supported on this platform'),
+      }
+    }
+    let lastErr = ''
+    for (const cmd of candidates) {
+      try {
+        const res = await runCli(cmd, 5000, validated.text)
+        if (res.exitCode === 0) {
+          return {
+            ok: true,
+            method: cmd[0],
+            bytes: validated.bytes,
+            message: tr(lang, '已复制到系统剪贴板 ✓', 'Copied to system clipboard ✓'),
+          }
+        }
+        lastErr = redactError(res.stderr || res.stdout || `exit ${res.exitCode}`)
+      } catch (e: any) {
+        lastErr = redactError(e?.message || e)
+      }
+    }
+    return {
+      ok: false,
+      message: tr(
+        lang,
+        `系统剪贴板写入失败${lastErr ? `：${lastErr}` : ''}`,
+        `Failed to write to system clipboard${lastErr ? `: ${lastErr}` : ''}`,
+      ),
     }
   })
 
@@ -1620,7 +1792,10 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       const curKb =
         typeof f?.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
       matched = true
-      nextMap[id] = curKb !== null ? { dismissedAt: ts, metricKb: curKb } : { dismissedAt: ts }
+      nextMap[id] =
+        curKb !== null
+          ? { dismissedAt: ts, metricKb: curKb, metricBytes: Math.round(curKb * 1024), reason: 'dismissed' }
+          : { dismissedAt: ts }
     }
     if (!matched) {
       return { ok: false, dismissedCount: latest?.dismissedCount ?? 0, snapshot: latest }

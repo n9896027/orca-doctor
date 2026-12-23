@@ -543,6 +543,9 @@ export type DoctorDismissedRecord = {
   ambiguous?: boolean
   dismissedAt: number
   metricKb?: number | null
+  reason?: 'dismissed' | 'rotated'
+  metricBytes?: number | null
+  sessionId?: string | null
 }
 
 export type DoctorConsultRecord = {
@@ -603,6 +606,13 @@ export interface DoctorTestAlertResponse {
   message: string
 }
 
+export interface DoctorCopyTextResponse {
+  ok: boolean
+  method?: string
+  bytes?: number
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'doctor.snapshot': { input: { locale?: string } | null | undefined; output: DoctorSnapshot }
@@ -623,6 +633,10 @@ declare module 'orca' {
     }
     'doctor.restoreDismissed': {
       output: { ok: boolean; dismissedCount: number; snapshot: DoctorSnapshot | null }
+    }
+    'doctor.copyText': {
+      input: { text?: string; templateId?: 'handoff_md'; lang?: DoctorLang }
+      output: DoctorCopyTextResponse
     }
   }
   interface PluginPanelEvents {

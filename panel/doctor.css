@@ -653,6 +653,26 @@ html[data-skin="carbon"] .dim-inspector .btn-primary {
   font-size: 10.5px;
   user-select: all;
 }
+.banner-manual-copy {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 5px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  resize: vertical;
+  cursor: text;
+}
+.banner-manual-copy:focus {
+  outline: none;
+  border-color: var(--accent);
+}
 
 /* 主内容纵流：全栏统一 10px 节奏 */
 .content {
@@ -2704,6 +2724,10 @@ html[data-skin="carbon"] .layer-badge.badge-mismatch {
 .btn:hover:not(:disabled) {
   color: var(--text);
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.btn.is-copied {
+  border-color: color-mix(in srgb, var(--ok) 55%, var(--line));
+  color: var(--ok);
 }
 .btn-primary {
   background: var(--accent);

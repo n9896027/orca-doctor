@@ -342,6 +342,19 @@ class TestWorkTabBloatAndCleanHandoff(unittest.TestCase):
                 ],
             )
 
+    def test_handoff_prompt_matches_worker_template_and_has_no_private_identifiers(self) -> None:
+        now_ms = 2_000_000_000_000
+        worker_src = (Path(__file__).resolve().parent.parent / "src" / "worker.ts").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._build_fixture(Path(td), now_ms=now_ms)
+            for lang in ("zh", "en"):
+                with mock.patch.dict(os.environ, {"ORCA_DOCTOR_NOW_MS": str(now_ms)}):
+                    _, findings, _ = cli._check_home_chat_bloat(paths, lang=lang)
+                err_f = next(f for f in findings if str(f["id"]).startswith("work-tab-bloat-") and f["severity"] == "error")
+                prompt = err_f["copyCommands"][0]["text"]
+                self.assertIn(prompt, worker_src)
+                self.assertNotRegex(prompt, r"(?i)(?:/Users/|/home/|orca_session_id:|task_[0-9a-f]{12})")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

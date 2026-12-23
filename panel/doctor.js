@@ -147,12 +147,17 @@ const I18N = {
     evidenceTitle: '查看证据',
     copySteps: '复制步骤',
     copyIssue: '复制 Issue 草稿',
-    stepsCopied: '已复制处理步骤。',
+    copiedBadge: '已复制 ✓',
+    handoffCopied: '已复制交接提示 ✓',
+    stepsCopied: '已复制处理步骤 ✓',
     issueCopied: '已复制匿名 Issue 草稿，可提交至 Orca 官方反馈渠道。',
-    cmdCopied: '已复制命令。',
+    cmdCopied: '已复制 ✓',
     botBlobSplit: (textKb, zstdKb, plainKb) => `文本 ${textKb} KB · zstd ${zstdKb} KB · 明文工具 ${plainKb} KB`,
     lostReplyLine: (bot, n, kb) => `${bot} · ${n} 条回复未落地 · 摘录 ${kb} KB`,
-    copyFallback: '剪贴板不可用，请手动复制：',
+    copyFallback: '剪贴板不可用，请点击下方文本框全选并手动复制：',
+    manualCopyAria: '手动复制文本框',
+    openCleanTabOk: '已按相同配置新建对话并收起该提醒。',
+    fixFailedHint: (m) => `操作失败：${m}`,
     groupCount: (n) => `${n} 项`,
     tierLater: (n) => `可稍后处理（${n}）`,
     fixAllBusy: '自愈中…',
@@ -396,12 +401,17 @@ const I18N = {
     evidenceTitle: 'Evidence',
     copySteps: 'Copy steps',
     copyIssue: 'Copy issue draft',
-    stepsCopied: 'Steps copied.',
+    copiedBadge: 'Copied ✓',
+    handoffCopied: 'Handoff prompt copied ✓',
+    stepsCopied: 'Steps copied ✓',
     issueCopied: 'Anonymized issue draft copied.',
-    cmdCopied: 'Command copied.',
+    cmdCopied: 'Copied ✓',
     botBlobSplit: (textKb, zstdKb, plainKb) => `text ${textKb} KB · zstd ${zstdKb} KB · plain tools ${plainKb} KB`,
     lostReplyLine: (bot, n, kb) => `${bot} · ${n} unposted · excerpt ${kb} KB`,
-    copyFallback: 'Clipboard unavailable; copy manually:',
+    copyFallback: 'Clipboard unavailable; click below to select all and copy:',
+    manualCopyAria: 'Manual copy text area',
+    openCleanTabOk: 'Opened a clean matching tab and dismissed this alert.',
+    fixFailedHint: (m) => `Action failed: ${m}`,
     groupCount: (n) => `${n} items`,
     tierLater: (n) => `Can wait (${n})`,
     fixAllBusy: 'Healing…',
@@ -644,6 +654,35 @@ function showBanner(tone, message, codeText = '') {
   el.dataset.tone = tone
   el.className = `banner is-${tone}`
   replaceContent(el, String(message), codeText ? element('code', { class: 'banner-code' }, codeText) : null)
+}
+
+function showManualCopyBanner(message, text) {
+  const el = $('feedbackBanner')
+  if (!el) return
+  const dict = t()
+  const raw = String(text ?? '')
+  el.hidden = false
+  el.dataset.tone = 'ok'
+  el.className = 'banner is-ok'
+  const area = element('textarea', {
+    class: 'banner-manual-copy',
+    readonly: true,
+    rows: raw.length > 90 || raw.includes('\n') ? '3' : '2',
+    'aria-label': dict.manualCopyAria,
+  }, raw)
+  area.value = raw
+  const selectAll = () => {
+    try {
+      area.focus?.()
+      area.select?.()
+      area.setSelectionRange?.(0, raw.length)
+    } catch {
+      // ignore selection error
+    }
+  }
+  area.addEventListener('click', selectAll)
+  area.addEventListener('focus', selectAll)
+  replaceContent(el, String(message || dict.copyFallback), area)
 }
 
 function scrollToItem(item) {
@@ -1463,9 +1502,18 @@ function renderCopyButtons(g, compact = false) {
     const fullLabel = cmd.label || dict.cmdCopied
     const text = compact ? compactCopyLabel(fullLabel) : fullLabel
     const attrs = { type: 'button', class: 'btn', 'data-copy-cmd': cmd.text }
+    if (cmd.id) attrs['data-copy-id'] = cmd.id
     if (fullLabel) attrs.title = fullLabel
     return element('button', attrs, text)
   })
+}
+
+function renderFixFailHint(f) {
+  const actionKey = f?.fixAction || ''
+  if (!actionKey) return ''
+  const failMsg = failedFixMessages.get(actionKey)
+  if (!failMsg) return ''
+  return element('span', { class: 'finding-fail-hint' }, t().fixFailedHint(failMsg))
 }
 
 function renderQuickHandoffActions(g, isOpen, moreLabel) {
@@ -1562,6 +1610,7 @@ function renderYouCard(g, snap) {
     quotaPill,
     g.lead.hint ? element('p', { class: 'tri-hint' }, g.lead.hint) : '',
     frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
+    renderFixFailHint(g.lead),
     g.items.length === 1 ? renderLostReply(g) : '',
     g.items.length > 1 ? renderRows(g, 4) : '',
     renderDetails(g, snap, dict.more, isOpen, frontHandoff),
@@ -1600,6 +1649,7 @@ function renderLaterTier(tri, snap) {
         ),
         oneLine ? element('p', { class: 'tri-hint is-muted' }, oneLine) : '',
         frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
+        renderFixFailHint(g.lead),
         g.items.length === 1 ? renderLostReply(g) : '',
         g.items.length > 1 ? renderRows(g, 4) : '',
         renderDetails(g, snap, dict.more, isOpen, frontHandoff),
@@ -2937,17 +2987,135 @@ function renderAll(snap) {
   renderGuardsFooter(snap)
 }
 
-async function copyTextWithFeedback(text, copiedMsg, fallbackMsg) {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      showBanner('ok', copiedMsg, text)
-      return
-    }
-  } catch {
-    // clipboard restricted
+const copyButtonTimers = new WeakMap()
+
+function flashCopiedButton(btn) {
+  if (!btn) return
+  const prevTimer = copyButtonTimers.get(btn)
+  if (prevTimer) clearTimeout(prevTimer)
+  if (!btn.dataset) btn.dataset = {}
+  if (!btn.dataset.origLabel) {
+    btn.dataset.origLabel = String(btn.textContent || '')
   }
-  showBanner('ok', fallbackMsg, text)
+  btn.textContent = t().copiedBadge
+  btn.classList?.add('is-copied')
+  const timer = setTimeout(() => {
+    if (btn.dataset?.origLabel) btn.textContent = btn.dataset.origLabel
+    btn.classList?.remove('is-copied')
+    copyButtonTimers.delete(btn)
+  }, 1800)
+  timer?.unref?.()
+  copyButtonTimers.set(btn, timer)
+}
+
+function copyViaExecCommand(text) {
+  if (typeof document?.execCommand !== 'function') return false
+  const mount = document.body || document.documentElement
+  if (!mount || typeof mount.appendChild !== 'function') return false
+  const prevActive = document.activeElement
+  const area = document.createElement('textarea')
+  area.setAttribute('readonly', '')
+  area.setAttribute('aria-hidden', 'true')
+  area.value = text
+  area.textContent = text
+  if (area.style) {
+    area.style.position = 'fixed'
+    area.style.left = '-9999px'
+    area.style.top = '0'
+    area.style.opacity = '0'
+  }
+  let ok = false
+  try {
+    mount.appendChild(area)
+    area.focus?.({ preventScroll: true })
+    area.select?.()
+    area.setSelectionRange?.(0, text.length)
+    ok = Boolean(document.execCommand('copy'))
+  } catch {
+    ok = false
+  } finally {
+    try {
+      if (typeof area.remove === 'function') area.remove()
+      else mount.removeChild?.(area)
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      prevActive?.focus?.({ preventScroll: true })
+    } catch {
+      // ignore focus restore error
+    }
+  }
+  return ok
+}
+
+async function writeClipboardReliable(text, options = {}) {
+  const payload = String(text ?? '')
+  if (!payload) return { ok: false, method: 'manual' }
+
+  // 1. Prefer native Orca host clipboard API when available
+  if (typeof api?.clipboard?.writeText === 'function') {
+    try {
+      await api.clipboard.writeText(payload)
+      return { ok: true, method: 'host' }
+    } catch {
+      // continue to browser / worker fallbacks
+    }
+  }
+
+  // 2. Initiate browser Clipboard API synchronously inside the click gesture
+  let navPromise = null
+  if (typeof navigator !== 'undefined' && typeof navigator?.clipboard?.writeText === 'function') {
+    try {
+      navPromise = navigator.clipboard.writeText(payload)
+    } catch {
+      navPromise = null
+    }
+  }
+
+  if (navPromise) {
+    try {
+      await navPromise
+      return { ok: true, method: 'navigator' }
+    } catch {
+      // fall through to execCommand and worker backend
+    }
+  }
+
+  // 3. Offscreen textarea + document.execCommand('copy')
+  if (copyViaExecCommand(payload)) {
+    return { ok: true, method: 'execCommand' }
+  }
+
+  // 4. Trusted-worker OS clipboard fallback (pbcopy / wl-copy / xclip / clip via stdin)
+  if (typeof api?.plugin?.request === 'function') {
+    try {
+      const req = { text: payload }
+      if (options.templateId === 'handoff_md' && !payload) {
+        req.templateId = 'handoff_md'
+        req.lang = currentLang
+      }
+      const res = await api.plugin.request('doctor.copyText', req)
+      if (res?.ok) {
+        return { ok: true, method: 'worker' }
+      }
+    } catch {
+      // fall through to manual selection box
+    }
+  }
+
+  return { ok: false, method: 'manual' }
+}
+
+async function copyTextWithFeedback(text, copiedMsg, fallbackMsg, options = {}) {
+  const res = await writeClipboardReliable(text, options)
+  if (res.ok) {
+    flashCopiedButton(options.triggerBtn)
+    showBanner('ok', copiedMsg, options.showCode ? text : '')
+    return true
+  }
+  showManualCopyBanner(fallbackMsg || t().copyFallback, text)
+  return false
 }
 
 async function openCleanNestRepo() {
@@ -3067,6 +3235,29 @@ async function doRestoreDismissed() {
   }
 }
 
+function removeFindingByActionLocally(snap, action) {
+  if (!snap || !Array.isArray(snap.findings)) return snap
+  const kept = snap.findings.filter((f) => f.fixAction !== action)
+  if (kept.length === snap.findings.length) return snap
+  const removed = snap.findings.length - kept.length
+  const errorCount = kept.filter((f) => f.severity === 'error').length
+  const warningCount = kept.filter((f) => f.severity === 'warning').length
+  const fixableCount = kept.filter((f) => f.fixable).length
+  const status = errorCount > 0 ? 'error' : warningCount > 0 ? 'warning' : 'healthy'
+  return {
+    ...snap,
+    status,
+    dismissedCount: (Number(snap.dismissedCount) || 0) + removed,
+    summary: {
+      ...(snap.summary || {}),
+      errorCount,
+      warningCount,
+      fixableCount,
+    },
+    findings: kept,
+  }
+}
+
 async function doFix(action) {
   if (!action || fixingActions.has(action) || !api?.plugin) return
   fixingActions.add(action)
@@ -3077,11 +3268,17 @@ async function doFix(action) {
   }
   try {
     const res = await api.plugin.request('doctor.fix', { action })
-    if (res?.snapshot) renderAll(res.snapshot)
     const dict = t()
     if (res?.ok) {
-      showBanner('ok', res.message || dict.fixOkDefault)
+      const isCleanTab = action.startsWith('open_clean_tab:')
+      let nextSnap = res.snapshot || snapshot
+      if (isCleanTab && nextSnap) {
+        nextSnap = removeFindingByActionLocally(nextSnap, action)
+      }
+      if (nextSnap) renderAll(nextSnap)
+      showBanner('ok', res.message || (isCleanTab ? dict.openCleanTabOk : dict.fixOkDefault))
     } else {
+      if (res?.snapshot) renderAll(res.snapshot)
       failedFixMessages.set(action, res?.message || dict.fixErrDefault)
       if (snapshot) {
         renderHeaderAndMatrix(snapshot)
@@ -3149,18 +3346,16 @@ async function doFixAll() {
   showBanner(failures.length ? 'err' : 'ok', failures.length ? `${msg}：${failures[0]}` : msg)
 }
 
-async function copyQuiet(text, okMsg) {
+async function copyQuiet(text, okMsg, options = {}) {
   const dict = t()
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      showBanner('ok', okMsg)
-      return
-    }
-  } catch {
-    // restricted
+  const res = await writeClipboardReliable(text, options)
+  if (res.ok) {
+    flashCopiedButton(options.triggerBtn)
+    showBanner('ok', okMsg)
+    return true
   }
-  showBanner('ok', dict.copyFallback, text)
+  showManualCopyBanner(dict.copyFallback, text)
+  return false
 }
 
 function handoffBlocked() {
@@ -3285,7 +3480,7 @@ async function doProposeBot() {
 async function copyEmergencyCmd() {
   const dict = t()
   const cmd = snapshot?.cliCommand || 'python3 skills/orca-doctor/scripts/orca_doctor_cli.py audit'
-  await copyTextWithFeedback(cmd, dict.cliCopied, dict.cliFallback)
+  await copyTextWithFeedback(cmd, dict.cliCopied, dict.cliFallback, { triggerBtn: $('copyCliBtn'), showCode: true })
 }
 
 async function doTestAlert() {
@@ -3338,7 +3533,7 @@ $('worktreeHygieneDetails')?.addEventListener('click', (e) => {
   if (!btn) return
   const cmd = btn.getAttribute('data-copy-cmd') || ''
   if (!cmd || cmd.includes('--force')) return
-  void copyTextWithFeedback(cmd, t().cmdCopied, t().copyFallback)
+  void copyTextWithFeedback(cmd, t().cmdCopied, t().copyFallback, { triggerBtn: btn })
 })
 
 $('optimizerSettingsToolbar')?.addEventListener('click', (e) => {
@@ -3347,7 +3542,7 @@ $('optimizerSettingsToolbar')?.addEventListener('click', (e) => {
     const checks = (snapshot.telemetry?.optimizer?.settingChecks || []).filter((c) => c.status === 'warn')
     if (checks.length) {
       const lines = checks.map((c, idx) => `${idx + 1}. ${c.title} — ${c.recommended} (${c.path})`)
-      void copyTextWithFeedback(lines.join('\n'), t().settingsChecklistCopied, t().copyFallback)
+      void copyTextWithFeedback(lines.join('\n'), t().settingsChecklistCopied, t().copyFallback, { triggerBtn: copyBtn })
     }
   }
 })
@@ -3361,7 +3556,7 @@ $('cnPromoBox')?.addEventListener('click', (e) => {
   if (!btn) return
   const act = btn.dataset.cnAction
   const dict = t()
-  if (act === 'brew') void copyTextWithFeedback(CLEANNEST_BREW_CMD, dict.cnBrewCopied, dict.cnBrewCopied)
+  if (act === 'brew') void copyTextWithFeedback(CLEANNEST_BREW_CMD, dict.cnBrewCopied, dict.copyFallback, { triggerBtn: btn, showCode: true })
   else if (act === 'repo') void openCleanNestRepo()
 })
 
@@ -3382,7 +3577,7 @@ $('botChatsList')?.addEventListener('click', (e) => {
   const btn = e.target?.closest?.('[data-copy-cmd]')
   if (!btn) return
   const cmd = btn.getAttribute('data-copy-cmd') || ''
-  if (cmd) void copyTextWithFeedback(cmd, t().cmdCopied, t().copyFallback)
+  if (cmd) void copyTextWithFeedback(cmd, t().cmdCopied, t().copyFallback, { triggerBtn: btn })
 })
 
 $('matrixStrip')?.addEventListener('click', (e) => {
@@ -3489,7 +3684,9 @@ $('findingsBody')?.addEventListener('click', (e) => {
   }
   const copyCmdBtn = e.target.closest('[data-copy-cmd]')
   if (copyCmdBtn && copyCmdBtn.dataset.copyCmd) {
-    void copyQuiet(copyCmdBtn.dataset.copyCmd, t().cmdCopied)
+    const copyId = copyCmdBtn.dataset.copyId || ''
+    const okMsg = copyId === 'copy-handoff-md' ? t().handoffCopied : t().cmdCopied
+    void copyQuiet(copyCmdBtn.dataset.copyCmd, okMsg, { triggerBtn: copyCmdBtn, copyId })
     return
   }
   const copyStepsBtn = e.target.closest('[data-copy-steps]')
@@ -3498,7 +3695,7 @@ $('findingsBody')?.addEventListener('click', (e) => {
     if (g) {
       const steps = mergeGroupSteps(g.items)
       const header = g.items.length > 1 ? g.lead.groupTitle || g.lead.title : g.lead.title
-      void copyQuiet([header, ...steps.map((s, i) => `${i + 1}. ${s}`)].join('\n'), t().stepsCopied)
+      void copyQuiet([header, ...steps.map((s, i) => `${i + 1}. ${s}`)].join('\n'), t().stepsCopied, { triggerBtn: copyStepsBtn })
     }
     return
   }
@@ -3506,7 +3703,7 @@ $('findingsBody')?.addEventListener('click', (e) => {
   if (copyIssueBtn && snapshot) {
     const g = groupFindings(snapshot.findings).find((x) => x.key === copyIssueBtn.dataset.copyIssue)
     const draft = g ? g.items.map((f) => f.issueDraft).find((d) => d && d.title && d.body) : null
-    if (draft) void copyQuiet(`${draft.title}\n\n${draft.body}`, t().issueCopied)
+    if (draft) void copyQuiet(`${draft.title}\n\n${draft.body}`, t().issueCopied, { triggerBtn: copyIssueBtn })
     return
   }
   const fixBtn = e.target.closest('[data-fix]')

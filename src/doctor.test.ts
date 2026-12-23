@@ -4,7 +4,17 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { DoctorSnapshot } from './protocol'
-import { applyDismissedFindings, appendTrendSample, avvia, computeTrend, deactivate } from './worker'
+import {
+  applyDismissedFindings,
+  appendTrendSample,
+  avvia,
+  clipboardCommandCandidates,
+  computeTrend,
+  deactivate,
+  HANDOFF_MD_PROMPTS,
+  MAX_CLIPBOARD_TEXT_BYTES,
+  ROTATED_REOPEN_DELTA_BYTES,
+} from './worker'
 
 let activeWorker: TestWorker | null = null
 
@@ -2284,4 +2294,360 @@ test('a partial scan without findings names the problem in the status bar', asyn
   assert.equal(bar.tone, 'warning')
   assert.equal(bar.text, 'Doctor incomplete')
   assert.equal(bar.tooltip, reason)
+})
+
+test('open_clean_tab persists rotated state, immediately dismisses card across rescans, reopens on >=8 MiB growth or escalation, and restores cleanly', async () => {
+  const host = makeHost({ language: 'zh' })
+  const sid = 'sid-work-tab-demo-0001'
+  const fid = 'work-tab-bloat-demo0001'
+  const action = `open_clean_tab:${sid}`
+  let currentKb = Math.round(87.3 * 1024)
+  let severity: 'error' | 'warning' = 'error'
+  let limitKb = 80 * 1024
+  let shouldFailLaunch = true
+
+  const buildSnap = () =>
+    makeSnapshot({
+      status: severity,
+      summary: {
+        passedDimensions: 6,
+        totalDimensions: 7,
+        errorCount: severity === 'error' ? 1 : 0,
+        warningCount: severity === 'warning' ? 1 : 0,
+        fixableCount: 1,
+      },
+      dimensions: [
+        { id: 'runtime_watchdog', title: '守护', status: 'ok', summary: '正常', details: [] },
+        { id: 'home_chat_bloat', title: '聊天', status: severity, summary: '工作页膨胀', details: [] },
+        { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+        { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+        { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+        { id: 'mcp_privilege_boundary', title: '权限', status: 'ok', summary: '正常', details: [] },
+        { id: 'mac_vitals_and_orphans', title: '散热', status: 'ok', summary: '正常', details: [] },
+      ],
+      findings: [
+        {
+          id: fid,
+          dimension: 'home_chat_bloat',
+          severity,
+          title: `demo 支线 #${sid.slice(0, 8)} 上下文与媒体库严重膨胀 (${(currentKb / 1024).toFixed(1)} MiB)`,
+          evidence: `session=${sid.slice(0, 8)}`,
+          fixable: true,
+          fixAction: action,
+          fixLabel: '按相同配置新建对话',
+          copyCommands: [{ id: 'copy-handoff-md', label: '复制交接提示 (HANDOFF.md)', text: HANDOFF_MD_PROMPTS.zh }],
+          metric: { currentKb, limitKb },
+        },
+      ],
+    })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          now: () => auditTime,
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(buildSnap()), stderr: '', exitCode: 1 }
+            }
+            if (args.includes('fix')) {
+              if (shouldFailLaunch) {
+                return {
+                  stdout: JSON.stringify({ ok: false, action, message: '按相同配置新建对话失败: runtime offline' }),
+                  stderr: '',
+                  exitCode: 1,
+                }
+              }
+              return {
+                stdout: JSON.stringify({ ok: true, action, message: 'launched' }),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const initial = await activeWorker.request('doctor.snapshot')
+  assert.equal(initial.findings.length, 1)
+
+  // 1. Launch failure keeps card and does not persist dismissal/rotation
+  const failed = await activeWorker.request('doctor.fix', { action })
+  assert.equal(failed.ok, false)
+  assert.match(failed.message, /runtime offline/)
+  assert.equal(failed.snapshot?.findings.length, 1)
+  assert.equal(host.data().storage['doctor.dismissedFindings'], undefined)
+
+  // 2. Launch success persists rotated metadata and immediately dismisses card
+  shouldFailLaunch = false
+  const succeeded = await activeWorker.request('doctor.fix', { action })
+  assert.equal(succeeded.ok, true)
+  assert.match(succeeded.message, /已按相同配置新建对话并收起该提醒/)
+  assert.equal(succeeded.snapshot?.findings.length, 0)
+  assert.equal(succeeded.snapshot?.dismissedCount, 1)
+  assert.equal(succeeded.snapshot?.status, 'healthy')
+
+  const stored = host.data().storage['doctor.dismissedFindings'] as Record<string, any>
+  assert.equal(stored[fid].reason, 'rotated')
+  assert.equal(stored[fid].sessionId, sid)
+  assert.equal(stored[fid].dismissedAt, auditTime)
+  assert.equal(stored[fid].metricKb, currentKb)
+  assert.equal(stored[fid].metricBytes, Math.round(currentKb * 1024))
+
+  // 3. Subsequent rescan with same or modest growth (< 8 MiB) keeps card suppressed
+  const sameSizeRescan = await activeWorker.request('doctor.rescan')
+  assert.equal(sameSizeRescan.findings.length, 0)
+  assert.equal(sameSizeRescan.dismissedCount, 1)
+
+  currentKb += Math.floor((ROTATED_REOPEN_DELTA_BYTES - 1024 * 1024) / 1024)
+  const smallGrowthRescan = await activeWorker.request('doctor.rescan')
+  assert.equal(smallGrowthRescan.findings.length, 0)
+  assert.equal(smallGrowthRescan.dismissedCount, 1)
+
+  // 4. Significant growth (>= 8 MiB over recorded bytes) reopens the alert
+  currentKb = Math.round(87.3 * 1024) + Math.ceil(ROTATED_REOPEN_DELTA_BYTES / 1024)
+  const reopenedRescan = await activeWorker.request('doctor.rescan')
+  assert.equal(reopenedRescan.findings.length, 1)
+  assert.equal(reopenedRescan.dismissedCount, 0)
+  assert.equal(reopenedRescan.status, 'error')
+
+  // 5. Rotating a warning-level tab (76 MiB) still reopens immediately when crossing 80 MiB error threshold
+  await activeWorker.request('doctor.restoreDismissed')
+  severity = 'warning'
+  currentKb = 76 * 1024
+  limitKb = 40 * 1024
+  const warnSnap = await activeWorker.request('doctor.rescan')
+  assert.equal(warnSnap.findings.length, 1)
+  const warnRotated = await activeWorker.request('doctor.fix', { action })
+  assert.equal(warnRotated.ok, true)
+  assert.equal(warnRotated.snapshot?.findings.length, 0)
+
+  severity = 'error'
+  currentKb = 80 * 1024
+  limitKb = 80 * 1024
+  const escalated = await activeWorker.request('doctor.rescan')
+  assert.equal(escalated.findings.length, 1)
+  assert.equal(escalated.status, 'error')
+
+  // 6. Consistency with manual dismiss & doctor.restoreDismissed
+  const manualDismiss = await activeWorker.request('doctor.dismissFinding', { ids: [fid] })
+  assert.equal(manualDismiss.ok, true)
+  assert.equal(manualDismiss.dismissedCount, 1)
+  const restored = await activeWorker.request('doctor.restoreDismissed')
+  assert.equal(restored.ok, true)
+  assert.equal(restored.dismissedCount, 0)
+  assert.equal(restored.snapshot?.findings.length, 1)
+})
+
+test('panel doFix immediately removes work-tab bloat card on open_clean_tab success and keeps card with failure reason on error', async () => {
+  const action = 'open_clean_tab:sid-panel-demo-1'
+  const card = {
+    id: 'work-tab-bloat-paneldemo1',
+    dimension: 'home_chat_bloat',
+    severity: 'error' as const,
+    title: 'demo 支线 #sid-pane 上下文与媒体库严重膨胀 (87.3 MiB)',
+    hint: '请先在原对话保存交接说明，再打开新对话并核对配置。',
+    evidence: 'session=sid-pane, effective=87.3 MiB',
+    fixable: true,
+    fixAction: action,
+    fixLabel: '按相同配置新建对话',
+    copyCommands: [{ id: 'copy-handoff-md', label: '复制交接提示 (HANDOFF.md)', text: HANDOFF_MD_PROMPTS.zh }],
+    metric: { currentKb: 89395, limitKb: 81920 },
+  }
+  const snap = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 0, fixableCount: 1 },
+    findings: [card],
+  })
+
+  const { ctx, els } = renderDoctorPanel('zh-CN', { ...snap })
+  let reply: Record<string, unknown> = { ok: false, action, message: '未找到目标工作区' }
+  ctx.orca.plugin = {
+    request: async (name: string) => {
+      if (name === 'doctor.fix') return reply
+      return {}
+    },
+  }
+
+  runInContext(`snapshot = ${JSON.stringify(snap)}; renderFindings(snapshot)`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes('按相同配置新建对话'))
+
+  // Failure retains card and surfaces explicit failure hint on card + error banner
+  await runInContext(`doFix(${JSON.stringify(action)})`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes(action))
+  assert.ok(els.findingsBody.innerHTML.includes('finding-fail-hint'))
+  assert.ok(els.findingsBody.innerHTML.includes('未找到目标工作区'))
+  assert.equal(els.feedbackBanner.dataset.tone, 'err')
+  assert.ok(els.feedbackBanner.textContent?.includes('未找到目标工作区'))
+
+  // Success removes card immediately even if snapshot is omitted by mock transport
+  reply = { ok: true, action, message: '已按相同配置新建对话并收起该提醒。', snapshot: null }
+  await runInContext(`doFix(${JSON.stringify(action)})`, ctx)
+  assert.equal(els.findingsBody.innerHTML.includes(action), false)
+  assert.equal(els.feedbackBanner.dataset.tone, 'ok')
+  assert.ok(els.feedbackBanner.textContent?.includes('已按相同配置新建对话并收起该提醒'))
+})
+
+test('doctor.copyText writes via stdin without shell interpolation across platforms, supports handoff_md template, and rejects invalid payloads', async () => {
+  assert.deepEqual(clipboardCommandCandidates('win32', {}), [['clip']])
+  assert.deepEqual(clipboardCommandCandidates('linux', { WAYLAND_DISPLAY: 'wayland-0' }), [
+    ['wl-copy'],
+    ['xclip', '-selection', 'clipboard'],
+    ['xsel', '--clipboard', '--input'],
+  ])
+  assert.deepEqual(clipboardCommandCandidates('linux', {}), [
+    ['xclip', '-selection', 'clipboard'],
+    ['xsel', '--clipboard', '--input'],
+    ['wl-copy'],
+  ])
+  const macCmds = clipboardCommandCandidates('darwin', {})
+  assert.ok(macCmds.length >= 1 && macCmds[0]![0]!.endsWith('pbcopy'))
+
+  const calls: Array<{ args: string[]; stdinText?: string }> = []
+  let failAllClipboard = false
+  const host = makeHost({ language: 'zh' })
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          platform: 'linux',
+          runCli: async (args, _timeoutMs, stdinText) => {
+            calls.push({ args, stdinText })
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(makeSnapshot()), stderr: '', exitCode: 0 }
+            }
+            if (failAllClipboard) {
+              return { stdout: '', stderr: 'not found', exitCode: 127 }
+            }
+            // Simulate first Linux tool (xclip) missing and second (xsel) succeeding
+            if (args[0] === 'xclip') {
+              return { stdout: '', stderr: 'ENOENT', exitCode: 127 }
+            }
+            return { stdout: '', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  // 1. Special characters & shell metacharacters are piped strictly via stdin, never argv/shell
+  const hostile = "handoff $(touch /tmp/pwn) `id`; rm -rf / | 'single' \"double\"\n中文交接提示 🚀"
+  const specialRes = await activeWorker.request('doctor.copyText', { text: hostile })
+  assert.equal(specialRes.ok, true)
+  assert.equal(specialRes.method, 'xsel')
+  const xselCall = calls.find((c) => c.args[0] === 'xsel')!
+  assert.ok(xselCall)
+  assert.equal(xselCall.stdinText, hostile)
+  assert.equal(xselCall.args.some((a) => a.includes('touch') || a.includes('rm') || a === '-c'), false)
+
+  // 2. Fixed bilingual handoff_md template
+  const tplZh = await activeWorker.request('doctor.copyText', { templateId: 'handoff_md', lang: 'zh' })
+  assert.equal(tplZh.ok, true)
+  assert.equal(calls.at(-1)?.stdinText, HANDOFF_MD_PROMPTS.zh)
+  const tplEn = await activeWorker.request('doctor.copyText', { templateId: 'handoff_md', lang: 'en' })
+  assert.equal(tplEn.ok, true)
+  assert.equal(calls.at(-1)?.stdinText, HANDOFF_MD_PROMPTS.en)
+
+  // 3. Boundary checks: empty, NUL byte, oversized (>32 KiB) rejected before spawning any process; exact 32 KiB accepted
+  const beforeInvalid = calls.length
+  assert.equal((await activeWorker.request('doctor.copyText', { text: '' })).ok, false)
+  assert.equal((await activeWorker.request('doctor.copyText', { text: 'abc\u0000def' })).ok, false)
+  assert.equal((await activeWorker.request('doctor.copyText', { text: 'a'.repeat(MAX_CLIPBOARD_TEXT_BYTES + 1) })).ok, false)
+  assert.equal(calls.length, beforeInvalid)
+
+  const exactLimit = await activeWorker.request('doctor.copyText', { text: 'a'.repeat(MAX_CLIPBOARD_TEXT_BYTES) })
+  assert.equal(exactLimit.ok, true)
+  assert.equal(exactLimit.bytes, MAX_CLIPBOARD_TEXT_BYTES)
+
+  // 4. All OS tools unavailable fails cleanly
+  failAllClipboard = true
+  const failedCopy = await activeWorker.request('doctor.copyText', { text: 'hello' })
+  assert.equal(failedCopy.ok, false)
+})
+
+test('panel clipboard cascade covers host native API, browser clipboard, execCommand textarea, worker fallback, and manual auto-select box', async () => {
+  const snap = makeSnapshot()
+  const { ctx, els } = renderDoctorPanel('zh-CN', { ...snap })
+  const promptText = HANDOFF_MD_PROMPTS.zh
+
+  // Level 1: Host native clipboard API
+  let hostCopied = ''
+  ctx.orca.clipboard = { writeText: async (v: string) => { hostCopied = v } }
+  const btn1 = runInContext("document.createElement('button')", ctx)
+  btn1.textContent = '复制交接提示'
+  ctx.__btn1 = btn1
+  const ok1 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied, { triggerBtn: __btn1, copyId: 'copy-handoff-md' })`, ctx)
+  assert.equal(ok1, true)
+  assert.equal(hostCopied, promptText)
+  assert.equal(btn1.textContent, '已复制 ✓')
+  assert.ok(els.feedbackBanner.textContent?.includes('已复制交接提示 ✓'))
+  assert.equal(els.feedbackBanner.innerHTML.includes('banner-manual-copy'), false)
+
+  // Level 2: navigator.clipboard.writeText
+  delete ctx.orca.clipboard
+  let navCopied = ''
+  ctx.navigator.clipboard = { writeText: async (v: string) => { navCopied = v } }
+  const ok2 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied)`, ctx)
+  assert.equal(ok2, true)
+  assert.equal(navCopied, promptText)
+
+  // Level 3: navigator.clipboard blocked -> offscreen textarea + document.execCommand('copy')
+  ctx.navigator.clipboard = { writeText: async () => { throw new Error('NotAllowedError') } }
+  let execCount = 0
+  ctx.document.execCommand = (cmd: string) => {
+    if (cmd === 'copy') {
+      execCount += 1
+      return true
+    }
+    return false
+  }
+  const ok3 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied)`, ctx)
+  assert.equal(ok3, true)
+  assert.equal(execCount, 1)
+  assert.equal(ctx.document.body.children.length, 0)
+
+  // Level 4: Browser sandbox blocks both navigator.clipboard and execCommand -> trusted-worker doctor.copyText succeeds
+  ctx.document.execCommand = () => false
+  let workerCopied = ''
+  ctx.orca.plugin = {
+    request: async (name: string, payload: { text?: string }) => {
+      if (name === 'doctor.copyText') {
+        workerCopied = payload?.text || ''
+        return { ok: true, method: '/usr/bin/pbcopy', message: '已复制到系统剪贴板 ✓' }
+      }
+      return {}
+    },
+  }
+  const btn4 = runInContext("document.createElement('button')", ctx)
+  btn4.textContent = '复制交接提示'
+  ctx.__btn4 = btn4
+  const ok4 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied, { triggerBtn: __btn4, copyId: 'copy-handoff-md' })`, ctx)
+  assert.equal(ok4, true)
+  assert.equal(workerCopied, promptText)
+  assert.equal(btn4.textContent, '已复制 ✓')
+  assert.equal(els.feedbackBanner.textContent?.includes('剪贴板不可用'), false)
+  assert.ok(els.feedbackBanner.textContent?.includes('已复制交接提示 ✓'))
+
+  // Level 5: Both frontend and backend unavailable -> manual auto-select textarea fallback
+  ctx.orca.plugin = {
+    request: async (name: string) => (name === 'doctor.copyText' ? { ok: false, message: 'unavailable' } : {}),
+  }
+  const ok5 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied)`, ctx)
+  assert.equal(ok5, false)
+  assert.ok(els.feedbackBanner.textContent?.includes('剪贴板不可用'))
+  assert.ok(els.feedbackBanner.innerHTML.includes('<textarea class="banner-manual-copy" readonly=""'))
+  const textarea = (els.feedbackBanner as any).children.find((n: any) => n.tag === 'textarea')
+  assert.ok(textarea)
+  assert.equal(textarea.value, promptText)
+  textarea.dispatchEvent({ type: 'click' })
+  assert.equal(textarea.focused, true)
+  assert.equal(textarea.selected, true)
+  assert.deepEqual(Array.from(textarea.selectedRange), [0, promptText.length])
 })
