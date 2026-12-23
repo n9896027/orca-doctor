@@ -12,6 +12,7 @@ function makeElement(tag, namespaceURI) {
   const node = {
     tag, namespaceURI, dataset: {}, style: {}, hidden: false, open: false, value: '',
     selectedRange: null, focused: false, selected: false,
+    selectionStart: 0, selectionEnd: 0,
     classList: {
       add: (name) => classes.add(name),
       remove: (name) => classes.delete(name),
@@ -29,11 +30,22 @@ function makeElement(tag, namespaceURI) {
       if (idx >= 0) list.splice(idx, 1)
     },
     dispatchEvent(evt) {
-      for (const fn of listeners.get(evt?.type) || []) fn(evt)
+      for (const fn of [...(listeners.get(evt?.type) || [])]) fn(evt)
     },
-    focus() { node.focused = true },
-    select() { node.selected = true },
-    setSelectionRange(start, end) { node.selectedRange = [start, end] },
+    focus() {
+      node.focused = true
+      document.activeElement = node
+    },
+    select() {
+      node.selected = true
+      node.selectionStart = 0
+      node.selectionEnd = String(node.value || '').length
+    },
+    setSelectionRange(start, end) {
+      node.selectedRange = [start, end]
+      node.selectionStart = start
+      node.selectionEnd = end
+    },
     appendChild(child) { children.push(child); return child },
     removeChild(child) {
       const idx = children.indexOf(child)
@@ -57,6 +69,21 @@ function makeElement(tag, namespaceURI) {
   return node
 }
 
+const docListeners = new Map()
+document.addEventListener = (type, fn) => {
+  if (!docListeners.has(type)) docListeners.set(type, [])
+  docListeners.get(type).push(fn)
+}
+document.removeEventListener = (type, fn) => {
+  const list = docListeners.get(type)
+  if (!list) return
+  const idx = list.indexOf(fn)
+  if (idx >= 0) list.splice(idx, 1)
+}
+document.dispatchEvent = (evt) => {
+  for (const fn of [...(docListeners.get(evt?.type) || [])]) fn(evt)
+}
+if (!('activeElement' in document)) document.activeElement = null
 document.createElement = (tag) => makeElement(tag, 'http://www.w3.org/1999/xhtml')
 document.createElementNS = (ns, tag) => makeElement(tag, ns)
 if (!document.body) document.body = makeElement('body', 'http://www.w3.org/1999/xhtml')

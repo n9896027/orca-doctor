@@ -1049,6 +1049,20 @@ html.light .rank-badge-stage {
   height: 80px;
   display: block;
   overflow: visible;
+  --seal-bg: rgba(201, 56, 46, 0.14);
+  --seal-border: #c9382e;
+  --seal-ink: #d9463b;
+  --seal-emperor-bg: rgba(206, 52, 40, 0.2);
+  --seal-emperor-border: #dc4639;
+  --seal-emperor-ink: #e85547;
+}
+html.light .rank-brush-svg {
+  --seal-bg: rgba(182, 42, 32, 0.1);
+  --seal-border: #b62a20;
+  --seal-ink: #a8231a;
+  --seal-emperor-bg: rgba(176, 36, 26, 0.14);
+  --seal-emperor-border: #9f1e16;
+  --seal-emperor-ink: #991b14;
 }
 
 .rank-badge-placeholder {
@@ -2955,6 +2969,35 @@ html[data-skin="carbon"] .btn-primary:hover:not(:disabled) {
   white-space: nowrap;
   flex: none;
 }
+#autoSlimApply[hidden],
+.autoslim-idle-status[hidden] {
+  display: none;
+}
+.autoslim-idle-status {
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--muted);
+}
+.autoslim-idle-status[data-mode="active"] {
+  color: var(--text-2);
+}
+.autoslim-idle-status[data-mode="active"]::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+}
 #autoSlimApply[data-idle="1"] {
   background: transparent;
   border-color: var(--line);
@@ -3031,5 +3074,10 @@ html[data-skin="carbon"] .btn-primary:hover:not(:disabled) {
   width: 100%;
   height: 26px;
   padding: 0 8px;
-  font-size: 11.5px;
+  font-size: 11px;
+}
+.maintenance-bento-grid[data-paired="true"] .autoslim-idle-status {
+  width: 100%;
+  height: 26px;
+  font-size: 10px;
 }

@@ -180,16 +180,19 @@ const I18N = {
     autoSlimLoading: '正在读取磁盘状态…',
     autoSlimEmpty: '暂无磁盘遥测',
     autoSlimFreeLabel: '可用空间',
-    autoSlimGreenLabel: '绿灯缓存',
-    autoSlimYellowLabel: '黄灯预警',
+    autoSlimGreenLabel: '无损可清理缓存',
+    autoSlimYellowLabel: '需人工确认预警',
     autoSlimFreeShort: '可用',
-    autoSlimGreenShort: '绿灯',
-    autoSlimYellowShort: '黄灯',
+    autoSlimGreenShort: '可瘦',
+    autoSlimYellowShort: '待确认',
     autoSlimFree: (v) => `可用 ${v}`,
-    autoSlimGreen: (v) => `绿灯缓存 ${v}`,
-    autoSlimYellow: (v) => `黄灯预警 ${v}`,
+    autoSlimGreen: (v) => `无损可清理缓存 ${v}`,
+    autoSlimYellow: (v) => `需人工确认预警 ${v}`,
     autoSlimLedger: '台账保留最近 100 次记录',
     autoSlimApply: '立即无损瘦身',
+    autoSlimApplyWithSize: (v) => `立即无损瘦身 · ${v}`,
+    autoSlimIdleEnabled: '无需手动 · 自动守护中',
+    autoSlimIdlePaused: '当前无可无损清理项',
     autoSlimApplying: '瘦身处理中…',
     autoSlimFailed: (e) => { const reason = String(e || '').trim(); return reason ? `瘦身失败：${reason}` : '瘦身失败' },
     autoSlimDone: '瘦身完成。',
@@ -434,16 +437,19 @@ const I18N = {
     autoSlimLoading: 'Reading disk status…',
     autoSlimEmpty: 'No disk telemetry yet',
     autoSlimFreeLabel: 'Free space',
-    autoSlimGreenLabel: 'Green cache',
-    autoSlimYellowLabel: 'Yellow alerts',
+    autoSlimGreenLabel: 'Lossless reclaimable cache',
+    autoSlimYellowLabel: 'Items needing review',
     autoSlimFreeShort: 'Free',
-    autoSlimGreenShort: 'Green',
-    autoSlimYellowShort: 'Warn',
+    autoSlimGreenShort: 'Slim',
+    autoSlimYellowShort: 'Review',
     autoSlimFree: (v) => `Free ${v}`,
-    autoSlimGreen: (v) => `Green cache ${v}`,
-    autoSlimYellow: (v) => `Yellow warnings ${v}`,
+    autoSlimGreen: (v) => `Lossless reclaimable cache ${v}`,
+    autoSlimYellow: (v) => `Items needing review ${v}`,
     autoSlimLedger: 'Keeps latest 100 runs',
     autoSlimApply: 'Slim safely now',
+    autoSlimApplyWithSize: (v) => `Slim now · ${v}`,
+    autoSlimIdleEnabled: 'All clear · Auto-slim active',
+    autoSlimIdlePaused: 'Nothing to slim right now',
     autoSlimApplying: 'Slimming…',
     autoSlimFailed: (e) => { const reason = String(e || '').trim(); return reason ? `Auto-Slim failed: ${reason}` : 'Auto-Slim failed' },
     autoSlimDone: 'Auto-Slim complete.',
@@ -731,7 +737,9 @@ function applyStaticLabels() {
     const known = lastAutoSlimPreview || snapshot?.vitals?.mac?.autoSlim || snapshot?.telemetry?.optimizer?.autoSlim
     $('autoSlimToggleText').textContent = known ? ($('autoSlimToggle')?.checked ? dict.autoSlimEnabled : dict.autoSlimPaused) : '--'
   }
-  if ($('autoSlimApply') && !$('autoSlimApply').disabled) $('autoSlimApply').textContent = dict.autoSlimApply
+  if (typeof renderAutoSlim === 'function' && (snapshot || lastAutoSlimPreview)) {
+    renderAutoSlim(snapshot)
+  }
   document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en'
   const langBtn = $('langBtn')
   if (langBtn) langBtn.textContent = dict.langSwitchLabel
@@ -970,6 +978,47 @@ const RANK_BRUSH_LAYOUTS = {
   C: [{ ch: 'C', tx: 44, ty: 11, rot: -7, sc: 0.8 }],
 }
 
+// Offline vermilion noble-title seal chops (帝 / 王 / 公 / 侯 / 伯 / 子) for SSS..C.
+// Hand-tuned pure vector paths (no <text>, no external font) for crisp 102x80px legibility.
+const RANK_NOBLE_SEALS = {
+  SSS: {
+    char: '帝',
+    strokeWidth: '1.08',
+    doubleFrame: true,
+    d: 'M9.2 3.1 V4.3 M4.4 5.0 H14.0 M6.8 5.6 L7.4 7.2 M11.6 5.6 L11.0 7.2 M3.8 9.2 V7.9 H14.6 V9.2 M5.6 14.1 V10.7 H12.8 V14.1 M9.2 9.4 V15.3',
+  },
+  SS: {
+    char: '王',
+    strokeWidth: '1.28',
+    doubleFrame: false,
+    d: 'M4.6 4.4 H13.8 M5.4 9.2 H13.0 M3.9 14.2 H14.5 M9.2 4.4 V14.2',
+  },
+  S: {
+    char: '公',
+    strokeWidth: '1.22',
+    doubleFrame: false,
+    d: 'M7.4 4.1 L4.1 8.5 M11.0 4.1 L14.3 8.5 M9.2 7.8 L5.3 13.8 H13.1 M11.6 11.2 L13.8 14.3',
+  },
+  A: {
+    char: '侯',
+    strokeWidth: '1.05',
+    doubleFrame: false,
+    d: 'M5.8 3.6 L3.6 8.0 M4.7 6.8 V14.8 M8.1 4.1 H13.5 L12.9 6.5 M7.1 6.5 H14.6 M8.6 7.4 L7.3 9.4 M8.2 8.9 H13.8 M7.0 11.3 H14.6 M10.9 7.5 V11.2 L7.3 14.8 M11.0 11.4 L14.6 14.8',
+  },
+  B: {
+    char: '伯',
+    strokeWidth: '1.16',
+    doubleFrame: false,
+    d: 'M6.0 3.7 L3.6 8.3 M5.0 7.0 V14.8 M11.2 3.5 L10.2 5.8 M7.8 5.9 H14.0 V14.5 H7.8 Z M7.8 10.1 H14.0',
+  },
+  C: {
+    char: '子',
+    strokeWidth: '1.26',
+    doubleFrame: false,
+    d: 'M5.0 4.4 H13.4 L9.2 7.6 M9.2 7.6 V13.7 Q9.2 14.6 7.7 14.6 H6.8 M3.9 9.6 H14.5',
+  },
+}
+
 function buildRankBrushSvg(grade) {
   const layout = RANK_BRUSH_LAYOUTS[grade]
   if (!layout) return null
@@ -1024,11 +1073,51 @@ function buildRankBrushSvg(grade) {
     svgElement('ellipse', { cx: '118', cy: '23', rx: '1.1', ry: '0.7', transform: 'rotate(-18 118 23)', fill: `url(#${gradId})`, opacity: '0.62' }),
     svgElement('circle', { cx: '15', cy: '89', r: '1.4', fill: `url(#${gradId})`, opacity: '0.68' }),
     svgElement('ellipse', { cx: '10', cy: '83', rx: '1.3', ry: '0.65', transform: 'rotate(-24 10 83)', fill: `url(#${gradId})`, opacity: '0.52' }),
-    // Restrained 14x14px vermilion seal chop (hanko) at bottom-right corner
-    svgElement('g', { class: 'rank-seal-chop', transform: 'translate(107 79) rotate(3)' },
-      svgElement('rect', { x: '0.8', y: '0.8', width: '16.4', height: '16.4', rx: '2.2', fill: 'rgba(201, 56, 46, 0.14)', stroke: '#c9382e', 'stroke-width': '1.35' }),
-      svgElement('path', { d: 'M4.8 4.8 H13.2 M9 4.8 V13.4 M5.4 9 H12.6 M5.4 13.2 H8.2 M9.8 13.2 H12.8', fill: 'none', stroke: '#d6453a', 'stroke-width': '1.25', 'stroke-linecap': 'square' }),
-    ),
+    // Restrained 18x18 vermilion noble-title seal chop (帝/王/公/侯/伯/子) at bottom-right corner
+    (() => {
+      const seal = RANK_NOBLE_SEALS[grade] || RANK_NOBLE_SEALS.C
+      return svgElement('g', {
+        class: `rank-seal-chop${seal.doubleFrame ? ' is-emperor' : ''}`,
+        'data-seal': seal.char,
+        'data-grade': grade,
+        transform: 'translate(105 77) rotate(2.8)',
+      },
+        svgElement('rect', {
+          class: 'rank-seal-frame',
+          x: '0.6',
+          y: '0.6',
+          width: '17.2',
+          height: '17.2',
+          rx: '2.2',
+          fill: seal.doubleFrame ? 'var(--seal-emperor-bg, rgba(196, 48, 38, 0.2))' : 'var(--seal-bg, rgba(201, 56, 46, 0.14))',
+          stroke: seal.doubleFrame ? 'var(--seal-emperor-border, #d84336)' : 'var(--seal-border, #c9382e)',
+          'stroke-width': seal.doubleFrame ? '1.42' : '1.3',
+        }),
+        seal.doubleFrame
+          ? svgElement('rect', {
+            class: 'rank-seal-inner-frame',
+            x: '2.0',
+            y: '2.0',
+            width: '14.4',
+            height: '14.4',
+            rx: '1.3',
+            fill: 'none',
+            stroke: 'var(--seal-emperor-border, #d84336)',
+            'stroke-width': '0.52',
+            opacity: '0.58',
+          })
+          : null,
+        svgElement('path', {
+          class: 'rank-seal-glyph',
+          d: seal.d,
+          fill: 'none',
+          stroke: seal.doubleFrame ? 'var(--seal-emperor-ink, #e24d40)' : 'var(--seal-ink, #d6453a)',
+          'stroke-width': seal.strokeWidth,
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+        }),
+      )
+    })(),
   )
 }
 
@@ -1951,6 +2040,14 @@ function renderVitalsBand(snap) {
   ))
 }
 
+function fmtSlimCompactSize(bytes) {
+  const n = Math.max(0, Number(bytes) || 0)
+  if (n <= 0) return '0G'
+  if (n >= 1073741824) return `${(n / 1073741824).toFixed(1)}G`
+  if (n >= 1048576) return `${Math.round(n / 1048576)}M`
+  return '<1M'
+}
+
 function renderAutoSlim(snap, preview = null) {
   const card = $('autoSlimCard')
   if (!card) return
@@ -1962,13 +2059,18 @@ function renderAutoSlim(snap, preview = null) {
   const toggleText = $('autoSlimToggleText')
   const ledger = $('autoSlimLedger')
   const apply = $('autoSlimApply')
+  const idleStatus = $('autoSlimIdleStatus')
   const isPaired = $('maintenanceBentoGrid')?.dataset?.paired === 'true'
   const dict = t()
-  const lblFree = isPaired ? dict.autoSlimFreeShort : dict.autoSlimFreeLabel
-  const lblGreen = isPaired ? dict.autoSlimGreenShort : dict.autoSlimGreenLabel
-  const lblYellow = isPaired ? dict.autoSlimYellowShort : dict.autoSlimYellowLabel
+  const lblFree = dict.autoSlimFreeShort
+  const lblGreen = dict.autoSlimGreenShort
+  const lblYellow = dict.autoSlimYellowShort
   const metricCell = (label, value, extraClass = '', tip = '') =>
-    element('div', { class: `autoslim-metric${extraClass ? ` ${extraClass}` : ''}`, title: tip || `${label} ${value}` },
+    element('div', {
+      class: `autoslim-metric${extraClass ? ` ${extraClass}` : ''}`,
+      title: tip || `${label} ${value}`,
+      'aria-label': tip || `${label} ${value}`,
+    },
       element('span', { class: 'autoslim-metric-lbl' }, label),
       element('span', { class: 'autoslim-metric-val mono' }, value),
     )
@@ -1976,14 +2078,21 @@ function renderAutoSlim(snap, preview = null) {
     card.dataset.state = snap ? 'empty' : 'loading'
     if (toggleText) toggleText.textContent = '--'
     if (stats) replaceContent(stats,
-      metricCell(lblFree, '--'),
-      metricCell(lblGreen, '--'),
-      metricCell(lblYellow, '--'),
+      metricCell(lblFree, '--', '', `${dict.autoSlimFreeLabel}: --`),
+      metricCell(lblGreen, '--', '', `${dict.autoSlimGreenLabel}: --`),
+      metricCell(lblYellow, '--', '', `${dict.autoSlimYellowLabel}: --`),
     )
+    if (ledger) ledger.textContent = dict.autoSlimLedger
     if (apply) {
+      apply.hidden = true
       apply.dataset.idle = '1'
       apply.classList.remove('btn-primary')
       apply.classList.add('btn-secondary')
+    }
+    if (idleStatus) {
+      idleStatus.hidden = false
+      idleStatus.dataset.mode = 'pending'
+      idleStatus.textContent = snap ? dict.autoSlimEmpty : dict.autoSlimLoading
     }
     return
   }
@@ -1992,25 +2101,45 @@ function renderAutoSlim(snap, preview = null) {
   if (toggle) toggle.checked = enabled
   if (toggleText) toggleText.textContent = enabled ? dict.autoSlimEnabled : dict.autoSlimPaused
   const free = Number(mac.diskFreeGiB ?? mac.diskFreeBeforeGiB)
-  const reclaim = Number(mac.reclaimableBytes || 0)
+  const reclaim = Math.max(0, Number(mac.reclaimableBytes || 0))
   const reclaimGb = reclaim / 1073741824
   const hasReclaim = reclaim > 0
   const warningCount = Number.isFinite(Number(mac.warningCount)) ? Number(mac.warningCount) : (Array.isArray(mac.warnings) ? mac.warnings.length : 0)
   const freeFull = Number.isFinite(free) ? `${free.toFixed(1)} GiB` : '--'
   const freeShort = Number.isFinite(free) ? (free >= 100 ? `${Math.round(free)}G` : `${free.toFixed(1)}G`) : '--'
   const reclaimFull = `${reclaimGb.toFixed(2)} GiB`
-  const reclaimShort = reclaimGb <= 0 ? '0G' : `${reclaimGb.toFixed(1)}G`
+  const reclaimCompact = fmtSlimCompactSize(reclaim)
   if (stats) replaceContent(stats,
     metricCell(lblFree, isPaired ? freeShort : freeFull, '', `${dict.autoSlimFreeLabel}: ${freeFull}`),
-    metricCell(lblGreen, isPaired ? reclaimShort : reclaimFull, hasReclaim ? 'is-reclaim' : '', `${dict.autoSlimGreenLabel}: ${reclaimFull}`),
+    metricCell(lblGreen, isPaired ? reclaimCompact : (hasReclaim ? reclaimFull : '0G'), hasReclaim ? 'is-reclaim' : '', `${dict.autoSlimGreenLabel}: ${reclaimFull}`),
     metricCell(lblYellow, String(warningCount), warningCount > 0 ? 'is-warn' : '', `${dict.autoSlimYellowLabel}: ${warningCount}`),
   )
   if (ledger) ledger.textContent = dict.autoSlimLedger
-  if (apply) {
-    apply.dataset.idle = hasReclaim ? '0' : '1'
-    apply.classList.toggle('btn-primary', hasReclaim)
-    apply.classList.toggle('btn-secondary', !hasReclaim)
-    if (!apply.disabled) apply.textContent = dict.autoSlimApply
+  if (hasReclaim) {
+    if (apply) {
+      apply.hidden = false
+      apply.dataset.idle = '0'
+      apply.classList.add('btn-primary')
+      apply.classList.remove('btn-secondary')
+      if (!apply.disabled) apply.textContent = dict.autoSlimApplyWithSize(reclaimCompact)
+    }
+    if (idleStatus) {
+      idleStatus.hidden = true
+      idleStatus.textContent = ''
+      delete idleStatus.dataset.mode
+    }
+  } else {
+    if (apply) {
+      apply.hidden = true
+      apply.dataset.idle = '1'
+      apply.classList.remove('btn-primary')
+      apply.classList.add('btn-secondary')
+    }
+    if (idleStatus) {
+      idleStatus.hidden = false
+      idleStatus.dataset.mode = enabled ? 'active' : 'paused'
+      idleStatus.textContent = enabled ? dict.autoSlimIdleEnabled : dict.autoSlimIdlePaused
+    }
   }
 }
 
@@ -2025,6 +2154,7 @@ async function refreshAutoSlim(force = false) {
   }
   autoSlimRefreshing = true
   if (card) card.dataset.state = 'loading'
+  if ($('autoSlimApply') && !lastAutoSlimPreview) $('autoSlimApply').hidden = true
   if (stats) stats.textContent = t().autoSlimLoading
   try {
     const res = await api.plugin.request('doctor.autoSlim', { dryRun: true, timeBudgetSec: 9 })
@@ -3009,7 +3139,7 @@ function flashCopiedButton(btn) {
 }
 
 function copyViaExecCommand(text) {
-  if (typeof document?.execCommand !== 'function') return false
+  if (!text || typeof document?.execCommand !== 'function') return false
   const mount = document.body || document.documentElement
   if (!mount || typeof mount.appendChild !== 'function') return false
   const prevActive = document.activeElement
@@ -3024,16 +3154,44 @@ function copyViaExecCommand(text) {
     area.style.top = '0'
     area.style.opacity = '0'
   }
+  let copyFired = false
+  const onCopy = (evt) => {
+    copyFired = true
+    if (evt?.clipboardData && typeof evt.clipboardData.setData === 'function') {
+      try {
+        evt.clipboardData.setData('text/plain', text)
+        evt.preventDefault?.()
+      } catch {
+        // ignore restricted clipboardData
+      }
+    }
+  }
   let ok = false
   try {
+    document.addEventListener?.('copy', onCopy)
+    area.addEventListener?.('copy', onCopy)
     mount.appendChild(area)
     area.focus?.({ preventScroll: true })
     area.select?.()
     area.setSelectionRange?.(0, text.length)
-    ok = Boolean(document.execCommand('copy'))
+    const activeSupported = typeof document.activeElement !== 'undefined'
+    const focusOk = !activeSupported || document.activeElement === area
+    const selectionSupported =
+      typeof area.selectionStart === 'number' && typeof area.selectionEnd === 'number'
+    const selectionOk = !selectionSupported || (area.selectionEnd - area.selectionStart) === text.length
+    if (focusOk && selectionOk) {
+      const execOk = Boolean(document.execCommand('copy'))
+      ok = execOk && copyFired
+    }
   } catch {
     ok = false
   } finally {
+    try {
+      document.removeEventListener?.('copy', onCopy)
+      area.removeEventListener?.('copy', onCopy)
+    } catch {
+      // ignore listener cleanup error
+    }
     try {
       if (typeof area.remove === 'function') area.remove()
       else mount.removeChild?.(area)
@@ -3051,10 +3209,11 @@ function copyViaExecCommand(text) {
 
 async function writeClipboardReliable(text, options = {}) {
   const payload = String(text ?? '')
-  if (!payload) return { ok: false, method: 'manual' }
+  const useHandoffTemplate = options.templateId === 'handoff_md'
+  if (!payload && !useHandoffTemplate) return { ok: false, method: 'manual' }
 
   // 1. Prefer native Orca host clipboard API when available
-  if (typeof api?.clipboard?.writeText === 'function') {
+  if (payload && typeof api?.clipboard?.writeText === 'function') {
     try {
       await api.clipboard.writeText(payload)
       return { ok: true, method: 'host' }
@@ -3065,7 +3224,7 @@ async function writeClipboardReliable(text, options = {}) {
 
   // 2. Initiate browser Clipboard API synchronously inside the click gesture
   let navPromise = null
-  if (typeof navigator !== 'undefined' && typeof navigator?.clipboard?.writeText === 'function') {
+  if (payload && typeof navigator !== 'undefined' && typeof navigator?.clipboard?.writeText === 'function') {
     try {
       navPromise = navigator.clipboard.writeText(payload)
     } catch {
@@ -3078,30 +3237,49 @@ async function writeClipboardReliable(text, options = {}) {
       await navPromise
       return { ok: true, method: 'navigator' }
     } catch {
-      // fall through to execCommand and worker backend
+      // fall through to sandbox-aware worker / execCommand fallbacks
     }
   }
 
-  // 3. Offscreen textarea + document.execCommand('copy')
-  if (copyViaExecCommand(payload)) {
+  const tryWorkerCopy = async () => {
+    if (typeof api?.plugin?.request !== 'function') return false
+    try {
+      const req = useHandoffTemplate
+        ? { templateId: 'handoff_md', lang: currentLang, ...(payload ? { text: payload } : {}) }
+        : { text: payload }
+      const res = await api.plugin.request('doctor.copyText', req)
+      return Boolean(res?.ok)
+    } catch {
+      return false
+    }
+  }
+
+  // In sandboxed opaque-origin frames (origin === 'null'), prefer the trusted-worker OS clipboard
+  // helper (verified by real exit code) before execCommand, falling back to execCommand only when
+  // the worker lacks a desktop clipboard utility (e.g. headless remote server).
+  const isSandboxedFrame =
+    typeof globalThis !== 'undefined' &&
+    globalThis.origin === 'null' &&
+    typeof api?.plugin?.request === 'function'
+
+  if (isSandboxedFrame) {
+    if (await tryWorkerCopy()) {
+      return { ok: true, method: 'worker' }
+    }
+    if (payload && copyViaExecCommand(payload)) {
+      return { ok: true, method: 'execCommand' }
+    }
+    return { ok: false, method: 'manual' }
+  }
+
+  // 3. Non-sandboxed browser fallback: verified offscreen textarea + document.execCommand('copy')
+  if (payload && copyViaExecCommand(payload)) {
     return { ok: true, method: 'execCommand' }
   }
 
   // 4. Trusted-worker OS clipboard fallback (pbcopy / wl-copy / xclip / clip via stdin)
-  if (typeof api?.plugin?.request === 'function') {
-    try {
-      const req = { text: payload }
-      if (options.templateId === 'handoff_md' && !payload) {
-        req.templateId = 'handoff_md'
-        req.lang = currentLang
-      }
-      const res = await api.plugin.request('doctor.copyText', req)
-      if (res?.ok) {
-        return { ok: true, method: 'worker' }
-      }
-    } catch {
-      // fall through to manual selection box
-    }
+  if (await tryWorkerCopy()) {
+    return { ok: true, method: 'worker' }
   }
 
   return { ok: false, method: 'manual' }
@@ -3237,23 +3415,56 @@ async function doRestoreDismissed() {
 
 function removeFindingByActionLocally(snap, action) {
   if (!snap || !Array.isArray(snap.findings)) return snap
+  const beforeByDim = new Map()
+  for (const f of snap.findings) {
+    if (f?.dimension) beforeByDim.set(f.dimension, (beforeByDim.get(f.dimension) || 0) + 1)
+  }
   const kept = snap.findings.filter((f) => f.fixAction !== action)
   if (kept.length === snap.findings.length) return snap
   const removed = snap.findings.length - kept.length
+  const sevAfterByDim = new Map()
+  for (const f of kept) {
+    if (!f?.dimension) continue
+    const prev = sevAfterByDim.get(f.dimension)
+    if (f.severity === 'error') sevAfterByDim.set(f.dimension, 'error')
+    else if (prev !== 'error') sevAfterByDim.set(f.dimension, 'warning')
+  }
+  let clearedBadDims = 0
+  const dimensions = Array.isArray(snap.dimensions)
+    ? snap.dimensions.map((d) => {
+      if ((beforeByDim.get(d.id) || 0) === 0) return d
+      const nextStatus = sevAfterByDim.get(d.id) || (d.homeChatScan === 'incomplete' ? 'warning' : 'ok')
+      if (d.status !== 'ok' && nextStatus === 'ok') clearedBadDims += 1
+      return d.status === nextStatus ? d : { ...d, status: nextStatus }
+    })
+    : snap.dimensions
   const errorCount = kept.filter((f) => f.severity === 'error').length
   const warningCount = kept.filter((f) => f.severity === 'warning').length
   const fixableCount = kept.filter((f) => f.fixable).length
-  const status = errorCount > 0 ? 'error' : warningCount > 0 ? 'warning' : 'healthy'
+  const totalDimensions = Number(snap.summary?.totalDimensions) || (Array.isArray(dimensions) ? dimensions.length : 0)
+  const prevPassed = Number(snap.summary?.passedDimensions) || 0
+  const passedDimensions = totalDimensions > 0
+    ? Math.min(totalDimensions, Math.max(0, prevPassed + clearedBadDims))
+    : prevPassed
+  const hasIncompleteDim = Array.isArray(dimensions) && dimensions.some((d) => d?.homeChatScan === 'incomplete')
+  const status =
+    errorCount > 0
+      ? 'error'
+      : warningCount > 0 || hasIncompleteDim || (totalDimensions > 0 && passedDimensions < totalDimensions)
+        ? 'warning'
+        : 'healthy'
   return {
     ...snap,
     status,
     dismissedCount: (Number(snap.dismissedCount) || 0) + removed,
     summary: {
       ...(snap.summary || {}),
+      ...(totalDimensions > 0 ? { passedDimensions } : {}),
       errorCount,
       warningCount,
       fixableCount,
     },
+    ...(dimensions !== undefined ? { dimensions } : {}),
     findings: kept,
   }
 }
@@ -3685,8 +3896,13 @@ $('findingsBody')?.addEventListener('click', (e) => {
   const copyCmdBtn = e.target.closest('[data-copy-cmd]')
   if (copyCmdBtn && copyCmdBtn.dataset.copyCmd) {
     const copyId = copyCmdBtn.dataset.copyId || ''
-    const okMsg = copyId === 'copy-handoff-md' ? t().handoffCopied : t().cmdCopied
-    void copyQuiet(copyCmdBtn.dataset.copyCmd, okMsg, { triggerBtn: copyCmdBtn, copyId })
+    const isHandoff = copyId === 'copy-handoff-md'
+    const okMsg = isHandoff ? t().handoffCopied : t().cmdCopied
+    void copyQuiet(copyCmdBtn.dataset.copyCmd, okMsg, {
+      triggerBtn: copyCmdBtn,
+      copyId,
+      ...(isHandoff ? { templateId: 'handoff_md' } : {}),
+    })
     return
   }
   const copyStepsBtn = e.target.closest('[data-copy-steps]')

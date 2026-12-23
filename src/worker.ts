@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -452,6 +452,11 @@ export interface DoctorDeps {
     timeoutMs?: number,
     stdinText?: string,
   ) => Promise<{ stdout: string; stderr: string; exitCode: number }>
+  runClipboardCli?: (
+    args: string[],
+    stdinText: string,
+    timeoutMs?: number,
+  ) => Promise<{ exitCode: number; error?: string }>
   cliScriptPath?: string
   orcaBin?: string
   pluginVersion?: string
@@ -661,6 +666,85 @@ export function pluginKeyFromPath(file: string, pluginId = 'doctor'): string | n
 function unrefTimer<T extends ReturnType<typeof setTimeout>>(handle: T): T {
   ;(handle as any)?.unref?.()
   return handle
+}
+
+/**
+ * Run a system clipboard utility without shell interpolation or stdout/stderr pipes.
+ * Ignoring stdout/stderr and settling on `exit` prevents Linux X11 `xclip` (which forks
+ * a background selection-owner child inheriting open fds) from hanging until timeout.
+ */
+export async function defaultRunClipboardCli(
+  args: string[],
+  stdinText: string,
+  timeoutMs = 5000,
+): Promise<{ exitCode: number; error?: string }> {
+  const [cmd, ...rest] = args
+  if (!cmd) return { exitCode: 1, error: 'empty clipboard command' }
+  return new Promise((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let child: ReturnType<typeof spawn> | null = null
+    const finish = (result: { exitCode: number; error?: string }) => {
+      if (settled) return
+      settled = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      resolve(result)
+    }
+
+    try {
+      child = spawn(cmd, rest, {
+        env: buildEnv(),
+        stdio: ['pipe', 'ignore', 'ignore'],
+        windowsHide: true,
+      })
+    } catch (e: any) {
+      finish({ exitCode: 1, error: e?.message || 'spawn failed' })
+      return
+    }
+
+    timer = unrefTimer(
+      setTimeout(() => {
+        try {
+          child?.kill('SIGKILL')
+        } catch {
+          // ignore kill error
+        }
+        finish({ exitCode: 1, error: `clipboard command timed out after ${timeoutMs}ms` })
+      }, timeoutMs),
+    )
+
+    child.once('error', (err) => {
+      finish({ exitCode: 1, error: err?.message || 'spawn error' })
+    })
+
+    child.once('exit', (code, signal) => {
+      if (code === 0) {
+        finish({ exitCode: 0 })
+      } else {
+        finish({
+          exitCode: typeof code === 'number' ? code : 1,
+          error: signal ? `killed by ${signal}` : `exit ${code ?? 1}`,
+        })
+      }
+    })
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Guard against EPIPE when a clipboard helper exits before draining stdin.
+      })
+      child.stdin.end(stdinText, 'utf8')
+    } else {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+      finish({ exitCode: 1, error: 'stdin unavailable' })
+    }
+  })
 }
 
 async function defaultRunCli(
@@ -952,6 +1036,14 @@ let stopActiveWorker: (() => void) | null = null
 
 export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   const runCli = deps.runCli ?? defaultRunCli
+  const runClipboardCli =
+    deps.runClipboardCli ??
+    (deps.runCli
+      ? async (args: string[], stdinText: string, timeoutMs = 5000) => {
+          const res = await deps.runCli!(args, timeoutMs, stdinText)
+          return { exitCode: res.exitCode, error: res.stderr || res.stdout }
+        }
+      : defaultRunClipboardCli)
   const now = deps.now ?? (() => Date.now())
   const monoNow = deps.monoNow ?? (() => Math.floor(performance.now()))
   const scriptPath = resolveCliScriptPath(deps.cliScriptPath)
@@ -1630,7 +1722,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     let lastErr = ''
     for (const cmd of candidates) {
       try {
-        const res = await runCli(cmd, 5000, validated.text)
+        const res = await runClipboardCli(cmd, validated.text, 5000)
         if (res.exitCode === 0) {
           return {
             ok: true,
@@ -1639,7 +1731,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
             message: tr(lang, '已复制到系统剪贴板 ✓', 'Copied to system clipboard ✓'),
           }
         }
-        lastErr = redactError(res.stderr || res.stdout || `exit ${res.exitCode}`)
+        lastErr = redactError(res.error || `exit ${res.exitCode}`)
       } catch (e: any) {
         lastErr = redactError(e?.message || e)
       }

@@ -11,6 +11,7 @@ import {
   clipboardCommandCandidates,
   computeTrend,
   deactivate,
+  defaultRunClipboardCli,
   HANDOFF_MD_PROMPTS,
   MAX_CLIPBOARD_TEXT_BYTES,
   ROTATED_REOPEN_DELTA_BYTES,
@@ -2598,12 +2599,21 @@ test('panel clipboard cascade covers host native API, browser clipboard, execCom
   assert.equal(ok2, true)
   assert.equal(navCopied, promptText)
 
-  // Level 3: navigator.clipboard blocked -> offscreen textarea + document.execCommand('copy')
+  // Level 3: navigator.clipboard blocked -> offscreen textarea + document.execCommand('copy') firing copy event
   ctx.navigator.clipboard = { writeText: async () => { throw new Error('NotAllowedError') } }
   let execCount = 0
+  let copyEventText = ''
+  let copyEventPrevented = false
   ctx.document.execCommand = (cmd: string) => {
     if (cmd === 'copy') {
       execCount += 1
+      ctx.document.dispatchEvent({
+        type: 'copy',
+        clipboardData: {
+          setData: (_mime: string, val: string) => { copyEventText = val },
+        },
+        preventDefault: () => { copyEventPrevented = true },
+      })
       return true
     }
     return false
@@ -2611,6 +2621,8 @@ test('panel clipboard cascade covers host native API, browser clipboard, execCom
   const ok3 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied)`, ctx)
   assert.equal(ok3, true)
   assert.equal(execCount, 1)
+  assert.equal(copyEventText, promptText)
+  assert.equal(copyEventPrevented, true)
   assert.equal(ctx.document.body.children.length, 0)
 
   // Level 4: Browser sandbox blocks both navigator.clipboard and execCommand -> trusted-worker doctor.copyText succeeds
@@ -2650,4 +2662,324 @@ test('panel clipboard cascade covers host native API, browser clipboard, execCom
   assert.equal(textarea.focused, true)
   assert.equal(textarea.selected, true)
   assert.deepEqual(Array.from(textarea.selectedRange), [0, promptText.length])
+})
+
+test('panel clipboard rejects silent execCommand false-positives, prefers worker in sandboxed frames, and passes handoff_md template', async () => {
+  const snap = makeSnapshot()
+  const { ctx } = renderDoctorPanel('zh-CN', { ...snap })
+  const promptText = HANDOFF_MD_PROMPTS.zh
+  ctx.navigator.clipboard = { writeText: async () => { throw new Error('NotAllowedError') } }
+
+  // 1. Non-sandboxed frame: execCommand returns true WITHOUT firing 'copy' event -> must NOT swallow error; falls through to worker
+  let silentExecCalls = 0
+  ctx.document.execCommand = (cmd: string) => {
+    if (cmd === 'copy') {
+      silentExecCalls += 1
+      return true
+    }
+    return false
+  }
+  const workerReqs: Array<Record<string, unknown>> = []
+  ctx.orca.plugin = {
+    request: async (name: string, payload: Record<string, unknown>) => {
+      if (name === 'doctor.copyText') {
+        workerReqs.push(payload)
+        return { ok: true, method: '/usr/bin/pbcopy', message: 'ok' }
+      }
+      return {}
+    },
+  }
+  const res1 = await runInContext(`writeClipboardReliable(${JSON.stringify(promptText)}, { templateId: 'handoff_md' })`, ctx)
+  assert.equal(silentExecCalls, 1)
+  assert.equal(res1.ok, true)
+  assert.equal(res1.method, 'worker')
+  assert.equal(workerReqs.at(-1)?.templateId, 'handoff_md')
+  assert.equal(workerReqs.at(-1)?.lang, 'zh')
+
+  // 2. Empty text with templateId='handoff_md' is permitted and routed to worker template generation
+  const resTplOnly = await runInContext(`writeClipboardReliable('', { templateId: 'handoff_md' })`, ctx)
+  assert.equal(resTplOnly.ok, true)
+  assert.equal(resTplOnly.method, 'worker')
+  assert.equal(workerReqs.at(-1)?.templateId, 'handoff_md')
+  assert.equal('text' in (workerReqs.at(-1) || {}), false)
+
+  // 3. Sandboxed opaque-origin frame (origin === 'null'): prefers worker BEFORE execCommand
+  ctx.origin = 'null'
+  let sandboxExecCalls = 0
+  ctx.document.execCommand = (cmd: string) => {
+    if (cmd === 'copy') {
+      sandboxExecCalls += 1
+      ctx.document.dispatchEvent({ type: 'copy', clipboardData: { setData() {} }, preventDefault() {} })
+      return true
+    }
+    return false
+  }
+  let workerOk = true
+  ctx.orca.plugin = {
+    request: async (name: string, payload: Record<string, unknown>) => {
+      if (name === 'doctor.copyText') {
+        workerReqs.push(payload)
+        return { ok: workerOk, message: workerOk ? 'ok' : 'no desktop clipboard' }
+      }
+      return {}
+    },
+  }
+  const sandboxWorkerWin = await runInContext(`writeClipboardReliable(${JSON.stringify(promptText)}, { templateId: 'handoff_md' })`, ctx)
+  assert.equal(sandboxWorkerWin.ok, true)
+  assert.equal(sandboxWorkerWin.method, 'worker')
+  assert.equal(sandboxExecCalls, 0)
+
+  // 4. Sandboxed frame when worker fails (e.g. headless remote server) falls back to verified execCommand
+  workerOk = false
+  const sandboxFallbackExec = await runInContext(`writeClipboardReliable(${JSON.stringify(promptText)})`, ctx)
+  assert.equal(sandboxFallbackExec.ok, true)
+  assert.equal(sandboxFallbackExec.method, 'execCommand')
+  assert.equal(sandboxExecCalls, 1)
+})
+
+test('defaultRunClipboardCli settles immediately when parent exits even if detached child holds stdio open', async () => {
+  const { mkdtempSync, readFileSync: readFile, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'orca-doc-clip-'))
+  const outFile = join(dir, 'captured.txt')
+  const pidFile = join(dir, 'holder.pid')
+  // Simulate xclip: drain stdin, spawn a detached child inheriting fds 1 & 2 for 4s, then exit(0) immediately.
+  const helperScript = `
+    const fs = require('node:fs');
+    const { spawn } = require('node:child_process');
+    let buf = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { buf += c; });
+    process.stdin.on('end', () => {
+      fs.writeFileSync(${JSON.stringify(outFile)}, buf, 'utf8');
+      const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], {
+        detached: true,
+        stdio: ['ignore', 1, 2],
+      });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(holder.pid || ''), 'utf8');
+      holder.unref();
+      process.exit(0);
+    });
+  `
+  const payload = 'xclip-stdin-test 中文 $(not-executed)'
+  const start = Date.now()
+  try {
+    const res = await defaultRunClipboardCli([process.execPath, '-e', helperScript], payload, 2500)
+    const elapsed = Date.now() - start
+    assert.equal(res.exitCode, 0)
+    assert.ok(elapsed < 1500, `expected immediate exit (<1500ms), got ${elapsed}ms`)
+    assert.equal(readFile(outFile, 'utf8'), payload)
+  } finally {
+    try {
+      const pid = Number(readFile(pidFile, 'utf8').trim())
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL')
+    } catch {
+      // child already exited
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('rotating one work-tab finding isolates sibling sessions and local fallback syncs dimensions including incomplete scans', async () => {
+  const host = makeHost({ language: 'zh' })
+  const sidA = 'sid-work-alpha-0001'
+  const sidB = 'sid-work-beta-0002'
+  const fidA = 'work-tab-bloat-alpha001'
+  const fidB = 'work-tab-bloat-beta002'
+  const actA = `open_clean_tab:${sidA}`
+  const actB = `open_clean_tab:${sidB}`
+
+  const buildDualSnap = () =>
+    makeSnapshot({
+      status: 'error',
+      summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 1, fixableCount: 2 },
+      dimensions: [
+        { id: 'runtime_watchdog', title: '守护', status: 'ok', summary: '正常', details: [] },
+        { id: 'home_chat_bloat', title: '聊天', status: 'error', summary: '2 个工作页膨胀', details: [] },
+        { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+        { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+        { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+        { id: 'mcp_privilege_boundary', title: '权限', status: 'ok', summary: '正常', details: [] },
+        { id: 'mac_vitals_and_orphans', title: '散热', status: 'ok', summary: '正常', details: [] },
+      ],
+      findings: [
+        {
+          id: fidA,
+          dimension: 'home_chat_bloat',
+          severity: 'error',
+          title: 'alpha 支线严重膨胀 (87.3 MiB)',
+          evidence: 'session=sid-work',
+          fixable: true,
+          fixAction: actA,
+          fixLabel: '按相同配置新建对话',
+          metric: { currentKb: Math.round(87.3 * 1024), limitKb: 80 * 1024 },
+        },
+        {
+          id: fidB,
+          dimension: 'home_chat_bloat',
+          severity: 'warning',
+          title: 'beta 支线体积偏高 (52.0 MiB)',
+          evidence: 'session=sid-beta',
+          fixable: true,
+          fixAction: actB,
+          fixLabel: '按相同配置新建对话',
+          metric: { currentKb: 52 * 1024, limitKb: 40 * 1024 },
+        },
+      ],
+    })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          now: () => auditTime,
+          runCli: async (args) => {
+            if (args.includes('audit')) return { stdout: JSON.stringify(buildDualSnap()), stderr: '', exitCode: 1 }
+            if (args.includes('fix')) return { stdout: JSON.stringify({ ok: true, action: actA, message: 'ok' }), stderr: '', exitCode: 0 }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const initial = await activeWorker.request('doctor.snapshot')
+  assert.equal(initial.findings.length, 2)
+
+  // Rotating sidA suppresses only fidA; sibling fidB stays active and dimension downgrades to warning
+  const rotatedA = await activeWorker.request('doctor.fix', { action: actA })
+  assert.equal(rotatedA.ok, true)
+  assert.equal(rotatedA.snapshot?.dismissedCount, 1)
+  assert.deepEqual(rotatedA.snapshot?.findings.map((f) => f.id), [fidB])
+  assert.equal(rotatedA.snapshot?.status, 'warning')
+  assert.equal(rotatedA.snapshot?.summary.errorCount, 0)
+  assert.equal(rotatedA.snapshot?.summary.warningCount, 1)
+  const chatDim = rotatedA.snapshot?.dimensions.find((d) => d.id === 'home_chat_bloat')
+  assert.equal(chatDim?.status, 'warning')
+
+  // Local panel fallback syncs dimensions & respects homeChatScan === 'incomplete'
+  const { ctx } = renderDoctorPanel('zh-CN', { ...initial })
+  const completeSingle = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 0, fixableCount: 1 },
+    dimensions: [
+      { id: 'home_chat_bloat', title: '聊天', status: 'error', summary: '膨胀', details: [] },
+    ],
+    findings: [initial.findings[0]!],
+  })
+  const afterComplete = runInContext(`removeFindingByActionLocally(${JSON.stringify(completeSingle)}, ${JSON.stringify(actA)})`, ctx)
+  assert.equal(afterComplete.status, 'healthy')
+  assert.equal(afterComplete.summary.passedDimensions, 7)
+  assert.equal(afterComplete.dimensions[0].status, 'ok')
+
+  const incompleteSingle = {
+    ...completeSingle,
+    dimensions: [
+      { id: 'home_chat_bloat', title: '聊天', status: 'error', homeChatScan: 'incomplete', summary: '扫描不完整', details: [] },
+    ],
+  }
+  const afterIncomplete = runInContext(`removeFindingByActionLocally(${JSON.stringify(incompleteSingle)}, ${JSON.stringify(actA)})`, ctx)
+  assert.equal(afterIncomplete.status, 'warning')
+  assert.equal(afterIncomplete.summary.passedDimensions, 6)
+  assert.equal(afterIncomplete.dimensions[0].status, 'warning')
+})
+
+test('panel Auto-Slim card removes jargon, hides button when 0G with dual idle copy, and shows size on button when reclaimable', () => {
+  const baseSnap = makeSnapshot()
+
+  // Chinese checks
+  const zh = renderDoctorPanel('zh-CN', { ...baseSnap })
+  // 1. 0G + enabled -> button hidden, active idle copy shown, jargon removed
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 184.2, reclaimableBytes: 0, warningCount: 0 })`, zh.ctx)
+  const zhZeroStats = zh.els.autoSlimStats.innerHTML
+  assert.ok(zhZeroStats.includes('>可用<'))
+  assert.ok(zhZeroStats.includes('>可瘦<'))
+  assert.ok(zhZeroStats.includes('>待确认<'))
+  assert.equal(zhZeroStats.includes('绿灯'), false)
+  assert.equal(zhZeroStats.includes('黄灯'), false)
+  assert.ok(zhZeroStats.includes('无损可清理缓存'))
+  assert.ok(zhZeroStats.includes('需人工确认预警'))
+  assert.equal(zh.els.autoSlimApply.hidden, true)
+  assert.equal(zh.els.autoSlimIdleStatus.hidden, false)
+  assert.equal(zh.els.autoSlimIdleStatus.textContent, '无需手动 · 自动守护中')
+
+  // 2. 0G + paused -> button hidden, paused idle copy shown
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: false, diskFreeGiB: 184.2, reclaimableBytes: 0, warningCount: 1 })`, zh.ctx)
+  assert.equal(zh.els.autoSlimApply.hidden, true)
+  assert.equal(zh.els.autoSlimIdleStatus.hidden, false)
+  assert.equal(zh.els.autoSlimIdleStatus.textContent, '当前无可无损清理项')
+
+  // 3. Reclaimable 1.8 GiB -> button visible with formatted size, idle status hidden
+  const bytes18G = Math.round(1.8 * 1073741824)
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 184.2, reclaimableBytes: ${bytes18G}, warningCount: 0 })`, zh.ctx)
+  assert.equal(zh.els.autoSlimApply.hidden, false)
+  assert.equal(zh.els.autoSlimApply.textContent, '立即无损瘦身 · 1.8G')
+  assert.equal(zh.els.autoSlimIdleStatus.hidden, true)
+
+  // 4. Reclaimable 420 MiB (< 1 GiB) -> compact MiB size on button
+  const bytes420M = 420 * 1048576
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 184.2, reclaimableBytes: ${bytes420M}, warningCount: 0 })`, zh.ctx)
+  assert.equal(zh.els.autoSlimApply.hidden, false)
+  assert.equal(zh.els.autoSlimApply.textContent, '立即无损瘦身 · 420M')
+
+  // English checks
+  const en = renderDoctorPanel('en-US', { ...baseSnap })
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 96.5, reclaimableBytes: 0, warningCount: 0 })`, en.ctx)
+  const enStats = en.els.autoSlimStats.innerHTML
+  assert.ok(enStats.includes('>Free<'))
+  assert.ok(enStats.includes('>Slim<'))
+  assert.ok(enStats.includes('>Review<'))
+  assert.equal(enStats.includes('>Green<'), false)
+  assert.equal(enStats.includes('>Warn<'), false)
+  assert.ok(enStats.includes('Lossless reclaimable cache'))
+  assert.ok(enStats.includes('Items needing review'))
+  assert.equal(en.els.autoSlimApply.hidden, true)
+  assert.equal(en.els.autoSlimIdleStatus.hidden, false)
+  assert.equal(en.els.autoSlimIdleStatus.textContent, 'All clear · Auto-slim active')
+
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: false, diskFreeGiB: 96.5, reclaimableBytes: 0, warningCount: 0 })`, en.ctx)
+  assert.equal(en.els.autoSlimApply.hidden, true)
+  assert.equal(en.els.autoSlimIdleStatus.textContent, 'Nothing to slim right now')
+
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 96.5, reclaimableBytes: ${bytes18G}, warningCount: 0 })`, en.ctx)
+  assert.equal(en.els.autoSlimApply.hidden, false)
+  assert.equal(en.els.autoSlimApply.textContent, 'Slim now · 1.8G')
+  assert.equal(en.els.autoSlimIdleStatus.hidden, true)
+
+  // CSS contract for hidden button + equal-height idle status in paired Bento
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(css.includes('#autoSlimApply[hidden]'))
+  assert.ok(css.includes('.autoslim-idle-status[hidden]'))
+  assert.ok(css.includes('.maintenance-bento-grid[data-paired="true"] .autoslim-idle-status'))
+})
+
+test('panel renders six unique offline noble-title SVG seal chops (帝/王/公/侯/伯/子) without text elements', () => {
+  const expectedSeals: Array<[string, string]> = [
+    ['SSS', '帝'],
+    ['SS', '王'],
+    ['S', '公'],
+    ['A', '侯'],
+    ['B', '伯'],
+    ['C', '子'],
+  ]
+  const seenPaths = new Set<string>()
+  const baseSnap = makeSnapshot()
+  const { ctx } = renderDoctorPanel('zh-CN', { ...baseSnap })
+
+  for (const [grade, expectedChar] of expectedSeals) {
+    const svg = runInContext(`buildRankBrushSvg(${JSON.stringify(grade)})`, ctx)
+    const html = String(svg?.outerHTML || '')
+    assert.ok(html.includes('class="rank-brush-svg"'))
+    assert.equal(html.includes('<text'), false, `${grade} seal must not use <text>`)
+    assert.ok(html.includes(`data-seal="${expectedChar}"`), `${grade} must carry data-seal="${expectedChar}"`)
+    const pathMatch = html.match(/class="rank-seal-glyph"[^>]*\sd="([^"]+)"/)
+    assert.ok(pathMatch && pathMatch[1].length > 10, `${grade} must emit a non-empty SVG seal path`)
+    assert.equal(seenPaths.has(pathMatch[1]), false, `${grade} seal path must be distinct from other grades`)
+    seenPaths.add(pathMatch[1])
+    assert.equal(html.includes('class="rank-seal-inner-frame"'), grade === 'SSS')
+  }
+  assert.equal(seenPaths.size, 6)
 })
