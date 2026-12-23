@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.8.5] - 2026-12-23
+
+### Added
+- **Six-Tier Noble-Title Vermilion Seals (`帝 / 王 / 公 / 侯 / 伯 / 子`) / 六档毛笔算力认证专属爵位朱印**: Upgraded the offline SVG brush-calligraphy rank emblem (`SSS–C`) with six distinct pure-vector noble-title vermilion seal chops (`SSS` 帝 with restrained double frame, `SS` 王, `S` 公, `A` 侯, `B` 伯, `C` 子), zero `<text>` or external font dependencies, semantic `data-seal` attributes, and tuned light/dark cinnabar contrast. / 为 `SSS–C` 六档离线毛笔书法算力徽章配备六枚纯矢量专属爵位朱印（`SSS` 帝双框御印、`SS` 王、`S` 公、`A` 侯、`B` 伯、`C` 子），零 `<text>` 与外部字体依赖，明暗主题均保持清晰高对比。
+- **4-Level Calm Matrix Noise Reduction / 顶部 7 维微键 4 级静默降噪**: Introduced a calm `advisory` state (`ok` / `advisory` / `warning` / `error`) so pure trend observations, incomplete scans, light build caches, and minor orphan counts stay visually quiet without glowing yellow frames, while real faults and actionable fixes remain highlighted. / 顶部 7 维微键新增 `advisory`（可稍后）静默观察态，纯趋势观察、扫描不完整与轻度缓存/孤儿不再亮黄框发黄光，实质故障与可立即修复项保持清晰警示。
+
+### Changed
+- **Auto-Slim 0-Token Disk Hygiene Card UX / Auto-Slim 磁盘自动瘦身卡片去黑话与双态优化**: Replaced internal color jargon with clear `Free / Slim / Review` (`可用 / 可瘦 / 待确认`) labels and descriptive tooltips. When lossless reclaimable space is above zero, the manual action button displays the exact size (`Slim now · 1.8G` / `立即无损瘦身 · 1.8G`); at `0G`, the button hides cleanly in favor of a calm status line (`All clear · Auto-slim active` / `无需手动 · 自动守护中`). / 将三格标签改为直白的 `可用 / 可瘦 / 待确认`（`Free / Slim / Review`）；有可瘦空间时按钮直接展示可回收容量，为 `0G` 时自动收起按钮并展示极简守护状态行。
+- **Refreshed Bilingual Store Metadata, README & Showcase Assets (`assets/*.png`) / 双语文档与全脱敏商店图焕新**: Highlighted the SSS–C Token Rank Certification table and Auto-Slim 0-Token Disk Hygiene across `README.md` and `orca-plugin.json`, and re-rendered all four `1600×1000` anonymized showcase images with PNG metadata stripped. / 在 `README.md` 与商店页元信息首屏突出六档算力认证对照表与 Auto-Slim 0-Token 自动瘦身，并无头重渲 4 张 `1600×1000` 全脱敏高清商店图。
+
+### Fixed
+- **Work-Tab Clean-Tab Dismissal & Persistent Rotation / 工作页新建对话即收起与持久化防复弹**: Clicking **Open Clean Tab** on a bloated work-tab alert (warning at 40 MiB, critical at 80 MiB) now immediately dismisses the card and persists its rotated session state and byte size so rescans do not re-emit the alert unless the old tab grows significantly again or crosses into critical severity; launch failures keep the card with an explicit error hint. / 点击膨胀工作页（40 MiB 预警 / 80 MiB 严重告警）的「按相同配置新建对话」成功后立即收起卡片并持久化记录轮换状态与当时字节体积，防止刷新复弹；若旧页继续显著膨胀或升级为严重告警则重新预警，失败时保留卡片并显示失败原因。
+- **4-Tier Reliable Clipboard Cascade & Non-Blocking Linux `xclip` / 4 级可靠一键复制与跨平台系统剪贴板兜底**: Added a verified clipboard cascade (host native API -> `navigator.clipboard` -> `copy`-event verified offscreen `textarea` -> `trusted-worker` `doctor.copyText` piping via `stdin` to `pbcopy` / `wl-copy` / `xclip` / `xsel` / `clip` without shell interpolation, plus an auto-select manual fallback box). Dedicated `spawn(..., { stdio: ['pipe', 'ignore', 'ignore'] })` eliminates Linux X11 `xclip` pipe-hang timeouts. / 新增 4 级一键复制链路并由后端无 shell 拼接经 `stdin` 写入系统剪贴板（沙箱帧优先 Worker 实码确认，彻底消除「剪贴板不可用」误报与 Linux `xclip` 管道挂起），终极兜底提供点击自动全选文本框。
+- **Truthful MCP Incomplete-Scan Summary / 修正 MCP 扫描不全误导文案**: When `mcp_privilege_boundary` reports only incomplete verification entries and zero real boundary violations, its dimension summary now states `Partial MCP verification (no boundary violations)` / `部分 MCP 配置未完成核验（未检出越权）` instead of claiming boundary violations. / 仅存在未完成核验配置且零真实越权时，维度摘要不再误报「越权边界告警」。
+
 ## [1.8.4] - 2026-12-23
 
 ### Changed
