@@ -438,6 +438,29 @@ html[data-skin="carbon"] .btn-skin {
   letter-spacing: -0.01em;
 }
 
+.matrix-cell.is-advisory {
+  color: var(--text-2);
+  font-weight: 500;
+  border-color: var(--line-soft);
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.matrix-cell.is-advisory .matrix-dot {
+  background: color-mix(in srgb, var(--warn) 66%, var(--muted));
+  box-shadow: none;
+}
+
+html.light .matrix-cell.is-advisory {
+  background: rgba(15, 23, 42, 0.03);
+  border-color: var(--line-soft);
+  color: var(--text-2);
+}
+
+html.light .matrix-cell.is-advisory .matrix-dot {
+  background: color-mix(in srgb, var(--warn) 72%, var(--muted));
+  box-shadow: none;
+}
+
 .matrix-cell.is-warning {
   color: var(--warn);
   font-weight: 600;
@@ -447,7 +470,7 @@ html[data-skin="carbon"] .btn-skin {
 
 .matrix-cell.is-warning .matrix-dot {
   background: var(--warn);
-  box-shadow: 0 0 5px color-mix(in srgb, var(--warn) 55%, transparent);
+  box-shadow: none;
 }
 
 .matrix-cell.is-error {
@@ -471,6 +494,15 @@ html[data-skin="carbon"] .btn-skin {
 
 html[data-skin="carbon"] .matrix-cell.is-ok .matrix-dot {
   background: rgba(212, 172, 96, 0.48);
+}
+
+html[data-skin="carbon"] .matrix-cell.is-advisory .matrix-dot {
+  background: rgba(216, 176, 102, 0.72);
+  box-shadow: none;
+}
+
+html[data-skin="carbon"] .matrix-cell.is-warning .matrix-dot {
+  box-shadow: none;
 }
 
 html[data-skin="carbon"] .matrix-cell.is-active {
@@ -529,6 +561,10 @@ html[data-skin="carbon"] .dim-inspector {
   background: var(--surface-3);
   color: var(--text-2);
 }
+.dim-insp-pill.is-advisory {
+  background: var(--surface-3);
+  color: var(--text-2);
+}
 .dim-insp-pill.is-warning {
   background: var(--warn-bg);
   color: var(--warn);
@@ -536,6 +572,17 @@ html[data-skin="carbon"] .dim-inspector {
 .dim-insp-pill.is-error {
   background: var(--err-bg);
   color: var(--err);
+}
+.dim-inspector .matrix-dot.is-advisory {
+  background: color-mix(in srgb, var(--warn) 66%, var(--muted));
+  box-shadow: none;
+}
+.dim-inspector .matrix-dot.is-warning {
+  background: var(--warn);
+  box-shadow: none;
+}
+.dim-inspector .matrix-dot.is-error {
+  background: var(--err);
 }
 
 .dim-insp-close {

@@ -95,7 +95,7 @@ const I18N = {
     ledNominal: (p, tot) => `${p}/${tot} 正常`,
     ledIgnored: (n) => `${n} 已忽略`,
     restoreTitle: '恢复已忽略项',
-    dimStatusLabels: { ok: '正常', warning: '待处理', error: '故障' },
+    dimStatusLabels: { ok: '正常', advisory: '可稍后', warning: '待处理', error: '故障' },
     locateCardBtn: '定位卡片 ↓',
     closeInspectorTitle: '收起维度详情',
     heroLeverageKicker: 'AI 算力杠杆',
@@ -352,7 +352,7 @@ const I18N = {
     ledNominal: (p, tot) => `${p}/${tot} nominal`,
     ledIgnored: (n) => `${n} muted`,
     restoreTitle: 'Restore muted items',
-    dimStatusLabels: { ok: 'OK', warning: 'Warn', error: 'Error' },
+    dimStatusLabels: { ok: 'OK', advisory: 'Advisory', warning: 'Warn', error: 'Error' },
     locateCardBtn: 'Locate ↓',
     closeInspectorTitle: 'Close dimension details',
     heroLeverageKicker: 'PARALLEL LEVERAGE',
@@ -774,6 +774,56 @@ function applyStaticLabels() {
   }
 }
 
+const ADVISORY_ORPHAN_THRESHOLD = 5
+const ADVISORY_EXCLUSIVE_CACHE_BYTES = 4 * 1024 * 1024 * 1024
+
+function isAdvisoryWarningFinding(f, snap) {
+  if (!f || f.severity === 'error') return false
+  if (f.fixable && f.fixAction) return false
+  const id = String(f.id || '')
+  if (!id) return false
+  if (id.startsWith('trend-')) return true
+  if (id.includes('-scan-incomplete') || id === 'work-tab-scan-incomplete') return true
+  if (id === 'bot-3layer-mismatch') return true
+  if (id === 'squash-merged-idle-worktrees') return true
+  if (id === 'idle-worktree-exclusive-cache') {
+    const cacheBytes = Number(snap?.telemetry?.worktreeHygiene?.exclusiveBuildCache?.totalExclusiveBytes)
+    if (Number.isFinite(cacheBytes) && cacheBytes >= ADVISORY_EXCLUSIVE_CACHE_BYTES) return false
+    return true
+  }
+  if (id === 'mac-orphan-mcp') {
+    let orphanCount = Number(snap?.vitals?.mac?.orphanMcpCount)
+    if (!Number.isFinite(orphanCount)) {
+      const m = String(f.title || '').match(/\b(\d+)\b/)
+      orphanCount = m ? Number(m[1]) : 1
+    }
+    return orphanCount < ADVISORY_ORPHAN_THRESHOLD
+  }
+  if (id.startsWith('chat-bloat-') || id.startsWith('group-chat-bloat-')) return true
+  return false
+}
+
+function resolveMatrixCellState(dim, snap) {
+  if (!dim) return 'ok'
+  const dimFindings = (snap?.findings || []).filter((f) => f && f.dimension === dim.id)
+  if (dim.status === 'error' || dimFindings.some((f) => f.severity === 'error')) {
+    return 'error'
+  }
+  if (dimFindings.some((f) => !isAdvisoryWarningFinding(f, snap))) {
+    return 'warning'
+  }
+  if (dimFindings.length > 0) {
+    return 'advisory'
+  }
+  if (dim.homeChatScan === 'incomplete') {
+    return 'advisory'
+  }
+  if (dim.status === 'warning') {
+    return 'warning'
+  }
+  return 'ok'
+}
+
 function renderHeaderAndMatrix(snap) {
   const dict = t()
   const dot = $('pulseDot')
@@ -804,12 +854,17 @@ function renderHeaderAndMatrix(snap) {
       .map((d) => {
         const count = dimCounts.get(d.id) || 0
         const shortLbl = dict.dimShort[d.id] || d.title
-        const titleTxt = count > 0 ? `${shortLbl} (${count}): ${d.summary}` : `${shortLbl}: ${d.summary}`
+        const cellState = resolveMatrixCellState(d, snap)
+        const stateTag = cellState === 'advisory' ? ` · ${dict.dimStatusLabels.advisory}` : ''
+        const titleTxt = count > 0
+          ? `${shortLbl}${stateTag} (${count}): ${d.summary}`
+          : `${shortLbl}${stateTag}: ${d.summary}`
         const isActive = activeInspectorDim === d.id
         return element('button', {
           type: 'button',
-          class: `matrix-cell is-${d.status}${isActive ? ' is-active' : ''}`,
+          class: `matrix-cell is-${cellState}${isActive ? ' is-active' : ''}`,
           'data-jump-dim': d.id,
+          'data-cell-state': cellState,
           'aria-expanded': isActive ? 'true' : 'false',
           title: titleTxt,
           'aria-label': titleTxt,
@@ -839,7 +894,8 @@ function renderDimInspector(snap) {
     return
   }
 
-  const stLbl = dict.dimStatusLabels?.[dim.status] || dim.status
+  const dimState = resolveMatrixCellState(dim, snap)
+  const stLbl = dict.dimStatusLabels?.[dimState] || dimState
   const dimFindings = (snap.findings || []).filter((f) => f?.dimension === dim.id)
   let inspectorRows = []
   if (dimFindings.length) {
@@ -875,9 +931,9 @@ function renderDimInspector(snap) {
   replaceContent(insp,
     element('div', { class: 'dim-insp-head' },
       element('div', { class: 'dim-insp-title-group' },
-        element('i', { class: 'matrix-dot', 'aria-hidden': 'true' }),
+        element('i', { class: `matrix-dot is-${dimState}`, 'aria-hidden': 'true' }),
         element('span', { class: 'dim-insp-title' }, dim.title),
-        element('span', { class: `dim-insp-pill is-${dim.status}` }, stLbl),
+        element('span', { class: `dim-insp-pill is-${dimState}` }, stLbl),
       ),
       element('button', {
         type: 'button',

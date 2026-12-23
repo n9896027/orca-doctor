@@ -2983,3 +2983,147 @@ test('panel renders six unique offline noble-title SVG seal chops (帝/王/公/�
   }
   assert.equal(seenPaths.size, 6)
 })
+
+test('panel matrix classifies advisory items calmly without warning glow while keeping real warnings and errors highlighted', () => {
+  const advisorySnap = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 3, totalDimensions: 7, errorCount: 0, warningCount: 5, fixableCount: 0 },
+    vitals: {
+      ...makeSnapshot().vitals,
+      mac: {
+        ...makeSnapshot().vitals.mac,
+        tempNowC: 50.9,
+        thermalState: 'nominal',
+        memoryPressure: 'normal',
+        diskFreeGb: 152.4,
+        orphanMcpCount: 1,
+      },
+    },
+    telemetry: {
+      macHistory: [],
+      memoryBuckets: [],
+      botChats: [],
+      automations: { enabledCount: 0, cronCount: 0, eventCount: 0, onceCount: 0, cronJobs: [], collidingMinutes: [] },
+      worktreeHygiene: {
+        readOnly: true,
+        deletesFiles: false,
+        writesSqlite: false,
+        squashReclaimable: [],
+        exclusiveBuildCache: {
+          totalExclusiveBytes: Math.round(840.4 * 1024 * 1024),
+          totalExclusiveMb: 840.4,
+          items: [],
+          truncated: false,
+          deletesFiles: false,
+          cleanNest: { site: 'https://cleannest.si', deletesFiles: false, guidance: '' },
+        },
+      },
+    },
+    dimensions: [
+      { id: 'runtime_watchdog', title: '守护', status: 'warning', summary: 'Orca ready', details: [] },
+      { id: 'home_chat_bloat', title: '聊天', status: 'warning', homeChatScan: 'incomplete', summary: '扫描不完整', details: [] },
+      { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+      { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+      { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+      { id: 'mcp_privilege_boundary', title: '权限', status: 'warning', summary: '部分 MCP 配置未完成核验（未检出越权）', details: [] },
+      { id: 'mac_vitals_and_orphans', title: '散热', status: 'warning', summary: '50.9°C · 1 孤儿', details: [] },
+    ],
+    findings: [
+      {
+        id: 'trend-session-db-growth',
+        dimension: 'runtime_watchdog',
+        severity: 'warning',
+        title: 'Orca 会话库增长过快',
+        evidence: '48h +377 MiB',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+      {
+        id: 'mcp-scan-incomplete-demo',
+        dimension: 'mcp_privilege_boundary',
+        severity: 'warning',
+        title: '无法核验 MCP 配置',
+        evidence: 'protected',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+      {
+        id: 'mac-orphan-mcp',
+        dimension: 'mac_vitals_and_orphans',
+        severity: 'warning',
+        title: '发现 1 个孤儿 Agent/MCP 进程',
+        evidence: '1 orphan',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+      {
+        id: 'idle-worktree-exclusive-cache',
+        dimension: 'mac_vitals_and_orphans',
+        severity: 'warning',
+        title: '闲置工作区独占构建缓存约 840.4 MiB',
+        evidence: 'cache',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+    ],
+  })
+
+  const zh = renderDoctorPanel('zh-CN', { ...advisorySnap })
+  runInContext(`snapshot = ${JSON.stringify(advisorySnap)}; renderHeaderAndMatrix(snapshot)`, zh.ctx)
+  const stripHtml = zh.els.matrixStrip.innerHTML
+  for (const dimId of ['runtime_watchdog', 'home_chat_bloat', 'mcp_privilege_boundary', 'mac_vitals_and_orphans']) {
+    assert.ok(
+      stripHtml.includes(`class="matrix-cell is-advisory" data-jump-dim="${dimId}" data-cell-state="advisory"`),
+      `${dimId} should render as calm is-advisory`,
+    )
+  }
+  assert.equal(stripHtml.includes('matrix-cell is-warning'), false)
+  assert.ok(stripHtml.includes('可稍后'))
+
+  // Opening inspector on an advisory dimension shows calm '可稍后' / 'Advisory' pill
+  runInContext(`activeInspectorDim = 'runtime_watchdog'; renderDimInspector(snapshot)`, zh.ctx)
+  assert.ok(zh.els.dimInspector.innerHTML.includes('class="dim-insp-pill is-advisory">可稍后<'))
+  const en = renderDoctorPanel('en-US', { ...advisorySnap })
+  runInContext(`snapshot = ${JSON.stringify(advisorySnap)}; activeInspectorDim = 'mcp_privilege_boundary'; renderHeaderAndMatrix(snapshot)`, en.ctx)
+  assert.ok(en.els.dimInspector.innerHTML.includes('class="dim-insp-pill is-advisory">Advisory<'))
+
+  // Actionable warnings & real faults stay warning/error
+  const hotSnap = makeSnapshot({
+    status: 'error',
+    vitals: {
+      ...makeSnapshot().vitals,
+      mac: { ...makeSnapshot().vitals.mac, orphanMcpCount: 6 },
+    },
+    dimensions: [
+      { id: 'runtime_watchdog', title: '守护', status: 'warning', summary: '守护停止', details: [] },
+      { id: 'home_chat_bloat', title: '聊天', status: 'error', summary: '工作页严重膨胀', details: [] },
+      { id: 'automation_health', title: '调度', status: 'warning', summary: '自动化失败', details: [] },
+      { id: 'mcp_privilege_boundary', title: '权限', status: 'warning', summary: '检出 1 项 MCP 越权边界告警', details: [] },
+      { id: 'mac_vitals_and_orphans', title: '散热', status: 'warning', summary: '持续过热', details: [] },
+    ],
+    findings: [
+      { id: 'daemon-stopped-watchdog', dimension: 'runtime_watchdog', severity: 'warning', title: '守护已退出', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'work-tab-bloat-err1', dimension: 'home_chat_bloat', severity: 'error', title: '工作页严重膨胀', evidence: '', fixable: true, fixAction: 'open_clean_tab:sid-1', fixLabel: '新建对话' },
+      { id: 'auto-fail-1', dimension: 'automation_health', severity: 'warning', title: '失败', evidence: '', fixable: true, fixAction: 'rerun_automation:1', fixLabel: '重跑' },
+      { id: 'codex-mcp-open-gflow', dimension: 'mcp_privilege_boundary', severity: 'warning', title: '高权限 MCP', evidence: '', fixable: true, fixAction: 'tighten_codex_global_mcp:gflow', fixLabel: '禁用' },
+      { id: 'mac-thermal-sustained', dimension: 'mac_vitals_and_orphans', severity: 'warning', title: '持续过热', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+    ],
+  })
+  runInContext(`activeInspectorDim = ''; snapshot = ${JSON.stringify(hotSnap)}; renderHeaderAndMatrix(snapshot)`, zh.ctx)
+  const hotHtml = zh.els.matrixStrip.innerHTML
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="runtime_watchdog" data-cell-state="warning"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-error" data-jump-dim="home_chat_bloat" data-cell-state="error"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="automation_health" data-cell-state="warning"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="mcp_privilege_boundary" data-cell-state="warning"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="mac_vitals_and_orphans" data-cell-state="warning"'))
+
+  // CSS contract: advisory is calm, warning dot has no glow halo
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(css.includes('.matrix-cell.is-advisory'))
+  assert.ok(cssBlock(css, '.matrix-cell.is-warning .matrix-dot').includes('box-shadow: none'))
+  assert.equal(cssBlock(css, '.matrix-cell.is-warning .matrix-dot').includes('0 0 5px'), false)
+})
