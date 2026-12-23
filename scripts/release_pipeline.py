@@ -70,6 +70,9 @@ STATIC_RUNTIME_FILES = (
     "skills/orca-doctor/SKILL.md",
     "skills/orca-doctor/references/orca-internals.md",
     "skills/orca-doctor/scripts/orca_doctor_cli.py",
+    "skills/orca-doctor/scripts/auto_slim.py",
+    "skills/orca-doctor/scripts/token_usage_meter.py",
+    "skills/orca-doctor/scripts/handoff-policy.json",
 )
 
 FORBIDDEN_ARCHIVE_SEGMENTS = {
@@ -185,6 +188,8 @@ def parse_changelog_section(repo_root: Path, version: str) -> ChangelogSection:
         raise ReleaseError(f"Missing CHANGELOG.md at {changelog_path}")
     text = changelog_path.read_text(encoding="utf-8")
     matches = list(CHANGELOG_HEADING_RE.finditer(text))
+    if sum(m.group("version").strip() == version for m in matches) > 1:
+        raise ReleaseError(f"CHANGELOG.md has duplicate sections for [{version}]")
     for idx, match in enumerate(matches):
         if match.group("version").strip() == version:
             start = match.end()
@@ -246,8 +251,8 @@ _LATEST_RELEASE_LINK_RE = (
 
 def _sync_latest_release_link(readme: str, version: str) -> str:
     """Point the bilingual latest-release link at `version` when the line exists."""
-    if "Latest release:" not in readme:
-        return readme
+    if readme.count("Latest release:") != 1:
+        raise ReleaseError("README.md must contain exactly one latest release link")
     return _replace_once(
         readme,
         _LATEST_RELEASE_LINK_RE,
@@ -317,6 +322,9 @@ def compute_sync_plan(repo_root: Path) -> tuple[str, ChangelogSection, list[tupl
     marker_re = re.compile(
         re.escape(README_HIGHLIGHTS_START) + r"[\s\S]*?" + re.escape(README_HIGHLIGHTS_END)
     )
+    if (readme_new.count(README_HIGHLIGHTS_START) != 1
+            or readme_new.count(README_HIGHLIGHTS_END) != 1):
+        raise ReleaseError("README.md must contain exactly one release highlights block")
     if marker_re.search(readme_new):
         readme_new, n_blk = marker_re.subn(lambda _: highlights_block, readme_new, count=1)
         if n_blk != 1:
@@ -378,16 +386,26 @@ def collect_runtime_files(repo_root: Path) -> list[str]:
             raise ReleaseError(f"Required runtime file missing or symlink: {rel}")
         rel_set.add(rel)
 
+    # Reject unsafe members before opening any of their bytes.
+    def add_asset(rel: str) -> None:
+        invalid = is_forbidden_archive_member(f"runtime/{rel}", "runtime")
+        parts = Path(rel).parts
+        if invalid or not parts or parts[0] != "assets":
+            raise ReleaseError("Manifest image must be an allowlisted path under assets/")
+        p = repo_root / rel
+        if any(repo_root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
+            raise ReleaseError(f"Manifest image path contains a symlink: {rel}")
+        if not p.is_file():
+            raise ReleaseError(f"Declared manifest asset missing: {rel}")
+        rel_set.add(Path(rel).as_posix())
+
     # Also include every declared image asset from orca-plugin.json
     for key in ("icon", "cover"):
         val = manifest.get(key)
         rel = val if isinstance(val, str) else (val.get("path") if isinstance(val, dict) else None)
         if not rel:
             raise ReleaseError(f"Manifest missing asset path for {key}")
-        p = repo_root / rel
-        if not p.is_file() or p.is_symlink():
-            raise ReleaseError(f"Declared manifest asset missing or symlink: {rel}")
-        rel_set.add(Path(rel).as_posix())
+        add_asset(rel)
 
     for shot in manifest.get("screenshots", []):
         rel = shot.get("path") if isinstance(shot, dict) else None
@@ -404,6 +422,7 @@ def collect_runtime_files(repo_root: Path) -> list[str]:
 def validate_manifest_and_hygiene(repo_root: Path) -> dict[str, Any]:
     """Mirror CI manifest rules, image budgets, symlink ban, and credential pattern hygiene."""
     manifest = read_manifest(repo_root)
+    collect_runtime_files(repo_root)
     if manifest.get("manifestVersion") != 2:
         raise ReleaseError("manifestVersion must be 2")
     if "publisher" in manifest:
@@ -919,7 +938,12 @@ def build_publish_command_hints(version: str, output_dir: str) -> list[str]:
         f"env -u GH_TOKEN -u GITHUB_TOKEN gh pr create --base main --title \"chore(release): prepare {tag} & release pipeline\" --body-file {output_dir}/RELEASE_NOTES.md",
         f"# After PR merges to main:",
         f"env -u GH_TOKEN -u GITHUB_TOKEN git checkout main && env -u GH_TOKEN -u GITHUB_TOKEN git pull --ff-only origin main",
-        f"env -u GH_TOKEN -u GITHUB_TOKEN git tag -a {tag} -m \"Release {tag}\" && env -u GH_TOKEN -u GITHUB_TOKEN git push origin {tag}",
+        f"# Rebuild from reviewed main after merge. Publish only the archives from this run.",
+        f'test -z "$(git status --porcelain)" && git tag -a {tag} -m "Release {tag}"',
+        f'test -z "$(git status --porcelain)" && '
+        f'test "$(git rev-parse HEAD)" = "$(git rev-parse {tag}^{{commit}})" && '
+        f"scripts/release-pipeline.sh --check --output-dir {output_dir} && "
+        f"git push origin {tag}",
         f"env -u GH_TOKEN -u GITHUB_TOKEN gh release create {tag} "
         f"{output_dir}/orca-doctor-{tag}.tar.gz "
         f"{output_dir}/orca-doctor-{tag}.zip "

@@ -73,6 +73,12 @@ def _make_fixture_repo(base: Path, version: str = "1.2.1", changelog_ver: str | 
     (repo / "skills" / "orca-doctor" / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
     (repo / "skills" / "orca-doctor" / "references" / "orca-internals.md").write_text("# Ref\n", encoding="utf-8")
     (repo / "skills" / "orca-doctor" / "scripts" / "orca_doctor_cli.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "skills" / "orca-doctor" / "scripts" / "token_usage_meter.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "skills" / "orca-doctor" / "scripts" / "auto_slim.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "skills" / "orca-doctor" / "scripts" / "handoff-policy.json").write_text(
+        '{"suspended":["metered-builder"],"metered":["DSH","Forge"]}\n',
+        encoding="utf-8",
+    )
 
     (repo / "CHANGELOG.md").write_text(
         f"# Changelog\n\n"
@@ -81,13 +87,14 @@ def _make_fixture_repo(base: Path, version: str = "1.2.1", changelog_ver: str | 
         f"- **Group Reply Swallowed Check**: Detects torn UUID replies.\n\n"
         f"### Fixed\n"
         f"- **Consult Deduplication**: 30m cooldown and in-flight lock.\n\n"
-        f"## [1.2.1] - 2026-12-08\n\n"
+        f"## [1.2.0] - 2026-12-08\n\n"
         f"### Fixed\n"
         f"- Relaunch fallback.\n",
         encoding="utf-8",
     )
     (repo / "README.md").write_text(
         "# Doctor for Orca\n\n"
+        "最新正式版 / Latest release: [v1.2.1](https://github.com/n9896027/orca-doctor/releases/tag/v1.2.1)\n\n"
         "[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.2.1-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)\n\n"
         f"{rp.README_HIGHLIGHTS_START}\n"
         "### What's New in v1.2.1 (2026-12-08)\n\n"
@@ -99,6 +106,12 @@ def _make_fixture_repo(base: Path, version: str = "1.2.1", changelog_ver: str | 
 
 
 class TestReleasePipeline(unittest.TestCase):
+    def test_runtime_files_include_handoff_policy(self) -> None:
+        runtime = rp.collect_runtime_files(Path(__file__).resolve().parents[1])
+        self.assertIn("skills/orca-doctor/scripts/handoff-policy.json", runtime)
+        self.assertIn("skills/orca-doctor/scripts/auto_slim.py", runtime)
+        self.assertIn("skills/orca-doctor/scripts/token_usage_meter.py", runtime)
+
     def test_sync_drift_detection_and_idempotent_update(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_fixture_repo(Path(tmp), version="1.2.2", changelog_ver="1.2.2")
@@ -275,10 +288,39 @@ class TestReleasePipeline(unittest.TestCase):
             with self.assertRaises(rp.ReleaseError):
                 rp.reconcile_local_plugin(repo, plugin_root=plugin_root)
 
+    def test_release_metadata_rejects_missing_link_and_duplicate_section(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_fixture_repo(Path(td))
+            with self.assertRaises(rp.ReleaseError):
+                rp._sync_latest_release_link("# No release link", "1.2.1")
+            changelog = repo / "CHANGELOG.md"
+            changelog.write_text(changelog.read_text() + "\n## [1.2.1] - 2026-12-10\n- Duplicate\n")
+            with self.assertRaises(rp.ReleaseError):
+                rp.parse_changelog_section(repo, "1.2.1")
+
+    def test_publish_hints_rebuild_after_tag_before_push(self) -> None:
+        hints = rp.build_publish_command_hints("1.8.0", "dist/release/v1.8.0")
+        tagged = next(i for i, hint in enumerate(hints) if "tag -a v1.8.0" in hint)
+        rebuilt = next(i for i, hint in enumerate(hints) if "--check --output-dir" in hint)
+        published = next(i for i, hint in enumerate(hints) if "gh release create" in hint)
+        self.assertLess(tagged, rebuilt)
+        self.assertLess(rebuilt, published)
+        self.assertIn("&& git push origin v1.8.0", hints[rebuilt])
+
+    def test_manifest_asset_path_checked_before_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_fixture_repo(Path(td))
+            manifest = repo / "orca-plugin.json"
+            data = json.loads(manifest.read_text())
+            data["icon"] = "assets/../LICENSE"
+            manifest.write_text(json.dumps(data))
+            with self.assertRaises(rp.ReleaseError):
+                rp.collect_runtime_files(repo)
+
     def test_latest_release_link_check_detects_drift_and_sync_keeps_chinese(self) -> None:
         """A stale bilingual latest-release link fails --check and syncs exactly.
 
-        Minimal fixtures omit the line (see `_make_fixture_repo`). When the line
+        Minimal fixtures include the line (see `_make_fixture_repo`). When the line
         is present, both the label and the tag URL must follow the manifest
         version, and Chinese sections outside that link stay byte-for-byte.
         """

@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
+import { homedir } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   DimensionStatus,
@@ -12,6 +13,7 @@ import type {
   DoctorDismissedRecord,
   DoctorFinding,
   DoctorFixResponse,
+  DoctorAutoSlimResponse,
   DoctorFleetNode,
   DoctorLang,
   DoctorOpenConsultChatResponse,
@@ -56,7 +58,7 @@ const TREND_SESSION_WARN_MB_PER_DAY = 80
 const TREND_RENDERER_WARN_MB = 1500
 const TREND_RENDERER_WARN_DELTA_MB = 500
 
-export interface DoctorTrendSample {
+export type DoctorTrendSample = {
   ts: number
   sessionMb: number
   rendererMb: number
@@ -130,13 +132,13 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       severity: 'warning',
       title: tr(
         lang,
-        `Orca 会话库增长过快（${trend.windowHours}h +${Math.round(trend.sessionDeltaMb)} MB）`,
-        `Orca session DB growing fast (+${Math.round(trend.sessionDeltaMb)} MB in ${trend.windowHours}h)`,
+        `Orca 会话库增长过快（${trend.windowHours}h +${Math.round(trend.sessionDeltaMb)} MiB）`,
+        `Orca session DB growing fast (+${Math.round(trend.sessionDeltaMb)} MiB in ${trend.windowHours}h)`,
       ),
       evidence: tr(
         lang,
-        `会话库现为 ${Math.round(trend.sessionNowMb)} MB，折合每天 +${Math.round(trend.sessionPerDayMb)} MB（预警线 ${TREND_SESSION_WARN_MB_PER_DAY} MB/天）。`,
-        `Session DB is ${Math.round(trend.sessionNowMb)} MB, about +${Math.round(trend.sessionPerDayMb)} MB/day (warn at ${TREND_SESSION_WARN_MB_PER_DAY} MB/day).`,
+        `会话库现为 ${Math.round(trend.sessionNowMb)} MiB，折合每天 +${Math.round(trend.sessionPerDayMb)} MiB（预警线 ${TREND_SESSION_WARN_MB_PER_DAY} MiB/天）。`,
+        `Session DB is ${Math.round(trend.sessionNowMb)} MiB, about +${Math.round(trend.sessionPerDayMb)} MiB/day (warn at ${TREND_SESSION_WARN_MB_PER_DAY} MiB/day).`,
       ),
       fixable: false,
       fixAction: null,
@@ -144,8 +146,8 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       metric: { currentKb: Math.round(trend.sessionNowMb * 1024), limitKb: 0 },
       summary: tr(
         lang,
-        `现 ${Math.round(trend.sessionNowMb)} MB · 每天约 +${Math.round(trend.sessionPerDayMb)} MB`,
-        `${Math.round(trend.sessionNowMb)} MB now · about +${Math.round(trend.sessionPerDayMb)} MB/day`,
+        `现 ${Math.round(trend.sessionNowMb)} MiB · 每天约 +${Math.round(trend.sessionPerDayMb)} MiB`,
+        `${Math.round(trend.sessionNowMb)} MiB now · about +${Math.round(trend.sessionPerDayMb)} MiB/day`,
       ),
       hint: tr(
         lang,
@@ -160,7 +162,7 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
         ),
         tr(
           lang,
-          '关掉长期不用的会话标签，重施工任务改用独立 worker 或 --chat new',
+          '关掉长期不用的会话标签，高负载任务改用独立 worker 或 --chat new',
           'Close long-idle session tabs and route heavy work to isolated workers or --chat new',
         ),
         tr(
@@ -178,13 +180,13 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       severity: 'warning',
       title: tr(
         lang,
-        `Orca 渲染进程内存上涨（${trend.windowHours}h +${Math.round(trend.rendererDeltaMb)} MB）`,
-        `Orca renderer memory rising (+${Math.round(trend.rendererDeltaMb)} MB in ${trend.windowHours}h)`,
+        `Orca 渲染进程内存上涨（${trend.windowHours}h +${Math.round(trend.rendererDeltaMb)} MiB）`,
+        `Orca renderer memory rising (+${Math.round(trend.rendererDeltaMb)} MiB in ${trend.windowHours}h)`,
       ),
       evidence: tr(
         lang,
-        `渲染进程从 ${Math.round(trend.rendererBaseMb)} MB 涨到 ${Math.round(trend.rendererNowMb)} MB。`,
-        `Renderer grew from ${Math.round(trend.rendererBaseMb)} MB to ${Math.round(trend.rendererNowMb)} MB.`,
+        `渲染进程从 ${Math.round(trend.rendererBaseMb)} MiB 涨到 ${Math.round(trend.rendererNowMb)} MiB。`,
+        `Renderer grew from ${Math.round(trend.rendererBaseMb)} MiB to ${Math.round(trend.rendererNowMb)} MiB.`,
       ),
       fixable: false,
       fixAction: null,
@@ -192,8 +194,8 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
       metric: { currentKb: Math.round(trend.rendererNowMb * 1024), limitKb: Math.round(TREND_RENDERER_WARN_MB * 1024) },
       summary: tr(
         lang,
-        `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
-        `${Math.round(trend.rendererBaseMb)} MB → ${Math.round(trend.rendererNowMb)} MB`,
+        `${Math.round(trend.rendererBaseMb)} MiB → ${Math.round(trend.rendererNowMb)} MiB`,
+        `${Math.round(trend.rendererBaseMb)} MiB → ${Math.round(trend.rendererNowMb)} MiB`,
       ),
       hint: tr(lang, '按 ⌘⇧R 强制刷新 Orca 界面即可回收', 'Press ⌘⇧R to force-reload the Orca UI and reclaim it'),
       steps: [
@@ -223,6 +225,87 @@ export function applyTrendFindings(snap: DoctorSnapshot, trend: DoctorTrendState
   }
 }
 
+// Pre-upgrade scans carried the full identity in the action, even when the
+// card's ID was shortened. Accept only the exact historical spelling.
+function canonicalFinding(f: DoctorFinding): DoctorFinding {
+  if (f.legacyId) return f
+  const [action, target, run] = (f.fixAction ?? '').split(':')
+  let id: string
+  let legacyId: string
+  if (action === 'stop_external_worker' && target && run) {
+    id = `external-worker-stuck-${target}:${run}`
+    legacyId = `external-worker-stuck-${target.slice(0, 12)}`
+  } else if (target && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(target)) {
+    const short = target.slice(0, 8)
+    if (action === 'cancel_stuck_automation_run' && run) {
+      id = `auto-stuck-${target}-${run}`
+      legacyId = `auto-stuck-${short}-${run.slice(0, 8)}`
+    } else {
+      const kind = action === 'dedupe_automation_triggers' ? 'dup-on'
+        : action === 'add_once_deadline' ? 'once-no-by'
+        : action === 'rerun_automation' ? 'fail' : null
+      if (!kind) return f
+      const prefix = `auto-${kind}-`
+      const rest = f.id.slice(prefix.length)
+      const suffix = rest.slice(rest.startsWith(target) ? target.length : short.length)
+      if (suffix && (kind !== 'fail' || !/^-\d+$/.test(suffix))) return f
+      id = prefix + target + suffix
+      legacyId = prefix + short + suffix
+    }
+  } else return f
+  return f.id === id || f.id === legacyId ? { ...f, id, legacyId } : f
+}
+
+const MIGRATED_FINDING = /^(?:auto-(?:fail|dup-on|once-no-by|stuck)|external-worker-stuck)-/
+type FindingIndex = Map<string, string | null>
+
+function findingIndex(findings: DoctorFinding[]): FindingIndex {
+  const index: FindingIndex = new Map()
+  const automationOwners = new Map<string, string | null>()
+  for (const f of findings) {
+    // Older producers lack the inventory flag. Check all visible automations,
+    // even if their warning types or run numbers are different.
+    if (f.id.startsWith('auto-') && f.legacyId) {
+      const target = f.fixAction?.split(':')[1]
+      if (target) {
+        const prefix = target.slice(0, 8)
+        const owner = automationOwners.get(prefix)
+        automationOwners.set(prefix, owner === undefined || owner === target ? target : null)
+      }
+    }
+    // A legacy card without its full action target cannot establish ownership.
+    const unresolved = MIGRATED_FINDING.test(f.id) && !f.legacyId
+    index.set(f.id, unresolved ? null : f.id)
+  }
+  for (const { id, legacyId, legacyIdAmbiguous, fixAction } of findings) {
+    if (!legacyId || legacyId === id) continue
+    const collision = index.has(legacyId) && index.get(legacyId) !== id
+    const prefix = fixAction?.split(':')[1]?.slice(0, 8)
+    const shared = id.startsWith('auto-') && prefix && automationOwners.get(prefix) === null
+    index.set(legacyId, collision || shared || legacyIdAmbiguous ? null : id)
+  }
+  return index
+}
+
+// Keep ambiguous records inert even if only one of the colliding rows is
+// visible on the next scan. Preserve timestamps, metrics and chat handles.
+function migrateDismissals(records: Record<string, DoctorDismissedRecord>, index: FindingIndex) {
+  let changed = false
+  const next = { ...records }
+  for (const [key, record] of Object.entries(records)) {
+    const id = index.get(key)
+    if (record.ambiguous || id === undefined || id === key) continue
+    if (id === null) {
+      next[key] = { ...record, ambiguous: true }
+    } else {
+      if (!next[id] || next[id].dismissedAt < record.dismissedAt) next[id] = record
+      delete next[key]
+    }
+    changed = true
+  }
+  return { records: next, changed }
+}
+
 export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismissedRecord> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const out: Record<string, DoctorDismissedRecord> = {}
@@ -234,13 +317,15 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
     const metricKbRaw = (val as any).metricKb
     const metricKb = typeof metricKbRaw === 'number' && Number.isFinite(metricKbRaw) && metricKbRaw > 0 ? metricKbRaw : null
     out[id] = metricKb !== null ? { dismissedAt, metricKb } : { dismissedAt }
+    if ((val as DoctorDismissedRecord).ambiguous === true) out[id].ambiguous = true
   }
   return out
 }
 
-/** Allow dismissing manual warnings or per-run automation rerun alerts (not batch auto-fixes). */
+/** Allow dismissing manual warnings or per-item explicit actions (never batch auto-fixes). */
 export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | 'fixAction'>): boolean {
-  return Boolean(f.id && (!f.fixable || String(f.fixAction || '').startsWith('rerun_automation:')))
+  const act = String(f.fixAction || '')
+  return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')))
 }
 
 /** Hide dismissible findings muted by the user unless their metric worsens >= 50%. */
@@ -262,11 +347,14 @@ export function applyDismissedFindings(
     if (f.dimension) {
       beforeByDim.set(f.dimension, (beforeByDim.get(f.dimension) ?? 0) + 1)
     }
-    const rec = isDismissibleFinding(f) ? dismissed[f.id] : undefined
+    const rec = isDismissibleFinding(f) && !dismissed[f.id]?.ambiguous ? dismissed[f.id] : undefined
     const curKb = typeof f.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
     const recKb = typeof rec?.metricKb === 'number' && Number.isFinite(rec.metricKb) ? rec.metricKb : null
     const worsened = curKb !== null && recKb !== null && recKb > 0 && curKb >= recKb * DISMISS_REOPEN_GROWTH_RATIO
-    if (rec && !worsened) {
+    // The warning can cross the critical threshold with much less than 50% growth.
+    const escalated = f.id.startsWith('work-tab-bloat-') && f.severity === 'error' &&
+      recKb !== null && typeof f.metric?.limitKb === 'number' && recKb < f.metric.limitKb
+    if (rec && !worsened && !escalated) {
       dismissedCount += 1
       continue
     }
@@ -288,7 +376,7 @@ export function applyDismissedFindings(
   let clearedBadDims = 0
   const dimensions = (snap.dimensions || []).map((d) => {
     if ((beforeByDim.get(d.id) ?? 0) === 0) return d
-    const nextStatus: DimensionStatus = sevAfterByDim.get(d.id) ?? 'ok'
+    const nextStatus: DimensionStatus = sevAfterByDim.get(d.id) ?? (d.homeChatScan === 'incomplete' ? 'warning' : 'ok')
     if (d.status !== 'ok' && nextStatus === 'ok') {
       clearedBadDims += 1
     }
@@ -364,7 +452,7 @@ function buildEnv(): NodeJS.ProcessEnv {
   const cur = process.env.PATH || ''
   const merged = [...extra, ...cur.split(':').filter(Boolean)]
   const dedup = [...new Set(merged)].join(':')
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: dedup }
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: dedup, PYTHONDONTWRITEBYTECODE: '1' }
   for (const key of [
     'ORCA_TERMINAL_HANDLE',
     'ORCA_PANE_KEY',
@@ -408,7 +496,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.7.0'
+  return '1.8.4'
 }
 
 export function resolveOrcaBin(custom?: string): string {
@@ -521,17 +609,77 @@ function isSafeBotName(raw: string): boolean {
   return /^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,79}$/.test(s)
 }
 
+// Neither manual action carries verifiable metered-service approval. A retry
+// changes the consultation cooldown only and cannot authorize a paid target.
+function readHandoffPolicy(): Set<string> | null {
+  try {
+    const file = path.join(path.dirname(resolveCliScriptPath()), 'handoff-policy.json')
+    const policy = JSON.parse(readFileSync(file, 'utf8'))
+    const names = new Set<string>()
+    for (const group of [policy.suspended, policy.metered]) {
+      if (!Array.isArray(group) || !group.length) return null
+      for (const name of group) {
+        if (typeof name !== 'string' || !name.trim()) return null
+        names.add(name.trim().toLowerCase())
+      }
+    }
+    return names
+  } catch {
+    return null
+  }
+}
+
+const restrictedHandoffNames = readHandoffPolicy()
+
+function resolveHandoff(snap: DoctorSnapshot | null, configured: string, lang: DoctorLang) {
+  const workers = snap?.vitals.workers
+  const dedicated = workers?.doctorBotExists
+  const candidate = dedicated ? workers.doctorBotName : configured || workers?.fallbackBotName
+  const targetBot = typeof candidate === 'string' ? candidate.trim() : ''
+  const key = targetBot.toLowerCase()
+  const restrictedAlias = snap?.telemetry?.botChats?.some(({ name, folder }) => {
+    const aliases = [name, folder].map((value) => String(value || '').trim().toLowerCase())
+    return aliases.includes(key) && aliases.some((alias) => restrictedHandoffNames?.has(alias))
+  })
+  if (
+    !restrictedHandoffNames ||
+    !isSafeBotName(targetBot) ||
+    restrictedHandoffNames.has(key) ||
+    restrictedAlias ||
+      (dedicated && key !== 'orca-doctor' && key !== 'doctor')
+  ) {
+    return {
+      targetBot: '',
+      blockedReason: tr(
+        lang,
+        '未发送请求。本地诊断仍可用。当前目标不可用或缺少按量计费授权，请在设置中指定可用的免费或包月 Bot，例如 orca-doctor。',
+        'Nothing was sent. Local diagnostics remain available. The target is unavailable or lacks billing approval. Choose an available free or subscription bot such as orca-doctor in settings.',
+      ),
+    }
+  }
+  return { targetBot, blockedReason: '' }
+}
+
 function isSafeChatId(raw: string): boolean {
   const s = String(raw || '').trim()
   if (!s || s.length > 160 || s.startsWith('-')) return false
   return /^[A-Za-z0-9][A-Za-z0-9:._-]{2,159}$/.test(s)
 }
 
+// Render user and snapshot fields as single-line text. Keep the original IDs for routing.
+function consultText(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]+/g, ' ')
+    .replace(/[!-,/:-@[-`{-~]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))
+    .replace(/www\./gi, 'www．')
+    .trim()
+}
+
 function makeConsultIdentity(
   symptom: string,
   rawFindingId?: unknown,
 ): { key: string; findingId: string | null; cooldownMs: number } {
-  const cleanFindingId = typeof rawFindingId === 'string' && rawFindingId.trim() ? rawFindingId.trim().slice(0, 120) : null
+  const cleanFindingId = typeof rawFindingId === 'string' && rawFindingId.trim() ? rawFindingId.trim() : null
   if (cleanFindingId) {
     return {
       key: `finding:${cleanFindingId}`,
@@ -630,6 +778,9 @@ function trimSnapshotForPost(snap: DoctorSnapshot): DoctorSnapshot {
       ? {
           ...snap.telemetry,
           botChats: (snap.telemetry.botChats || []).slice(0, 12),
+          ...(Array.isArray(snap.telemetry.workTabs)
+            ? { workTabs: snap.telemetry.workTabs.slice(0, 16) }
+            : {}),
           ...(Array.isArray(snap.telemetry.groupChats)
             ? { groupChats: snap.telemetry.groupChats.slice(0, 12) }
             : {}),
@@ -658,6 +809,16 @@ function statusBarPayload(snap: DoctorSnapshot, lang: DoctorLang) {
     }
   }
   if (snap.status === 'warning') {
+    const partial = warningCount === 0 && snap.dimensions.find((d) => d.homeChatScan === 'incomplete')
+    if (partial) {
+      return {
+        id: 'health',
+        icon: 'activity' as const,
+        tone: 'warning' as const,
+        text: tr(lang, 'Doctor 扫描不完整', 'Doctor incomplete'),
+        tooltip: partial.summary,
+      }
+    }
     return {
       id: 'health',
       icon: 'activity' as const,
@@ -694,7 +855,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   const scriptPath = resolveCliScriptPath(deps.cliScriptPath)
   const orcaBin = resolveOrcaBin(deps.orcaBin)
   const pluginVersion = readManifestVersion(deps.pluginVersion)
-  const emergencyCmd = `python3 "${scriptPath}" audit`
+  const emergencyCmd = `python3 -B "${scriptPath}" audit`
 
   let alive = true
   let rawLatest: DoctorSnapshot | null = null
@@ -808,17 +969,19 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       const targetBot = typeof item.targetBot === 'string' ? item.targetBot.trim() : ''
       const dispatchedAt = typeof item.dispatchedAt === 'number' && Number.isFinite(item.dispatchedAt) ? item.dispatchedAt : NaN
       if (!key || !targetBot || !Number.isFinite(dispatchedAt)) continue
-      const findingId = typeof item.findingId === 'string' && item.findingId.trim() ? item.findingId.trim() : null
+      const findingId = typeof item.findingId === 'string' && item.findingId.trim()
+        ? item.findingId.trim() : key.startsWith('finding:') ? key.slice(8) : null
       const chatId = typeof item.chatId === 'string' && isSafeChatId(item.chatId) ? item.chatId.trim() : null
       const subject = typeof item.subject === 'string' ? item.subject : ''
       out[key] = { key, findingId, targetBot, dispatchedAt, chatId, subject }
+      if (item.ambiguous === true) out[key].ambiguous = true
     }
     return out
   }
 
   function pruneConsultRecords(
     source: Record<string, DoctorConsultRecord>,
-    activeFindingIds?: Set<string>,
+    activeFindingIds?: FindingIndex,
   ): { records: Record<string, DoctorConsultRecord>; changed: boolean } {
     const ts = now()
     let changed = false
@@ -829,20 +992,28 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         changed = true
         continue
       }
-      if (activeFindingIds && rec.findingId && !activeFindingIds.has(rec.findingId)) {
-        changed = true
-        continue
+      if (activeFindingIds && rec.findingId && !rec.ambiguous) {
+        const id = activeFindingIds.get(rec.findingId)
+        if (id === undefined) {
+          changed = true
+          continue
+        }
+        if (id === null || id !== rec.findingId || rec.key !== `finding:${id}`) {
+          changed = true
+          kept.push(id === null ? { ...rec, ambiguous: true } : { ...rec, findingId: id, key: `finding:${id}` })
+          continue
+        }
       }
       kept.push(rec)
     }
     kept.sort((a, b) => b.dispatchedAt - a.dispatchedAt)
-    if (kept.length > MAX_CONSULT_RECORDS) {
-      kept.length = MAX_CONSULT_RECORDS
-      changed = true
-    }
     const next: Record<string, DoctorConsultRecord> = {}
+    let count = 0
     for (const rec of kept) {
+      // Newest wins when a previous upgrade wrote both key formats.
+      if (next[rec.key]) continue
       next[rec.key] = rec
+      if (++count >= MAX_CONSULT_RECORDS) break
     }
     if (!changed && Object.keys(next).length !== Object.keys(source).length) {
       changed = true
@@ -850,7 +1021,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     return { records: next, changed }
   }
 
-  async function loadConsultRecords(activeFindingIds?: Set<string>): Promise<Record<string, DoctorConsultRecord>> {
+  async function loadConsultRecords(activeFindingIds?: FindingIndex): Promise<Record<string, DoctorConsultRecord>> {
     if (consultRecordsCache === null) {
       try {
         const stored = await orca.storage.get(STORAGE_CONSULT_RECORDS)
@@ -887,7 +1058,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   function toConsultedFindingsMap(records: Record<string, DoctorConsultRecord>): Record<string, DoctorConsultRecord> {
     const map: Record<string, DoctorConsultRecord> = {}
     for (const rec of Object.values(records)) {
-      if (rec.findingId) {
+      if (rec.findingId && !rec.ambiguous) {
         map[rec.findingId] = rec
       }
     }
@@ -931,7 +1102,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     } catch {
       seenIds = []
     }
-    const fresh = errFindings.filter((f) => !seenIds.includes(f.id))
+    const currentIds = new Set(errFindings.map((f) => f.id))
+    const notified = new Set(seenIds.filter((id) => currentIds.has(id)))
+    const fresh = errFindings.filter((f) => !notified.has(f.id))
     const ts = now()
     while (alertTimestamps.length > 0 && ts - alertTimestamps[0]! > 3600_000) {
       alertTimestamps.shift()
@@ -947,6 +1120,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
           body: fresh.map((f) => f.title).join('; '),
         })
         alertTimestamps.push(ts)
+        for (const f of fresh) notified.add(f.id)
       } catch (e: any) {
         orca.log(`notifications.show skipped: ${redactError(e?.message || e)}`)
       }
@@ -954,7 +1128,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     try {
       await orca.storage.set(
         STORAGE_NOTIFIED_ERRORS,
-        errFindings.map((f) => f.id),
+        [...notified],
       )
     } catch {
       // ignore
@@ -1013,7 +1187,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     pollMode: 'fast' | 'slow',
     pollIntervalSeconds: number,
   ): Promise<DoctorSnapshot> {
-    const args = ['python3', scriptPath, 'audit', '--lang', lang]
+    const args = ['python3', '-B', scriptPath, 'audit', '--lang', lang]
     if (watchedLaunchAgents) {
       args.push('--watch-agents', watchedLaunchAgents)
     }
@@ -1032,14 +1206,8 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       parsed.telemetry = { ...parsed.telemetry, trend }
     }
     const withTrend = applyTrendFindings(parsed, trend, lang)
-    const activeFindingIds = new Set(
-      Array.isArray(withTrend.findings)
-        ? withTrend.findings
-            .map((f) => (typeof f?.id === 'string' ? f.id.trim() : ''))
-            .filter(Boolean)
-        : [],
-    )
-    const consultRecords = await loadConsultRecords(activeFindingIds)
+    withTrend.findings = (withTrend.findings || []).map(canonicalFinding)
+    const consultRecords = await loadConsultRecords(findingIndex(withTrend.findings))
     withTrend.language = lang
     withTrend.skin = await resolveSkin()
     withTrend.pluginVersion = pluginVersion
@@ -1079,7 +1247,10 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
 
   async function loadDismissedFindings(): Promise<Record<string, DoctorDismissedRecord>> {
     try {
-      return normalizeDismissedMap(await orca.storage.get(STORAGE_DISMISSED_FINDINGS))
+      const stored = normalizeDismissedMap(await orca.storage.get(STORAGE_DISMISSED_FINDINGS))
+      const { records, changed } = migrateDismissals(stored, findingIndex(rawLatest?.findings ?? []))
+      if (changed) await saveDismissedFindings(records)
+      return records
     } catch {
       return {}
     }
@@ -1126,6 +1297,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
           fast ? 'fast' : 'slow',
           intervalSec,
         )
+        rawSnap.vitals.workers.handoff = resolveHandoff(rawSnap, cfg.consultBot, lang)
         rawLatest = rawSnap
         const snap = applyDismissedFindings(rawSnap, await loadDismissedFindings())
         latest = snap
@@ -1196,7 +1368,11 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     return performScan()
   })
 
-  orca.panels.handle('doctor.heartbeat', async (input) => {
+  orca.panels.handle('doctor.heartbeat', async (input): Promise<{
+    ok: boolean
+    pollMode: 'fast' | 'slow'
+    intervalSeconds: number
+  }> => {
     const visible = input?.visible !== false
     const wasFast = isFastMode()
     if (visible) {
@@ -1258,14 +1434,6 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   orca.panels.handle('doctor.fix', async (input): Promise<DoctorFixResponse> => {
     const lang = await resolveLang()
     const action = typeof input?.action === 'string' ? input.action.trim() : ''
-    if (!action) {
-      return {
-        ok: false,
-        action: '',
-        message: tr(lang, '修复动作参数为空', 'Fix action parameter is empty'),
-        snapshot: latest,
-      }
-    }
     if (fixLock) {
       return {
         ok: false,
@@ -1274,10 +1442,18 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         snapshot: latest,
       }
     }
+    if (!action || !latest?.findings.some((f) => f.fixable && f.fixAction === action)) {
+      return {
+        ok: false,
+        action: '',
+        message: tr(lang, '修复动作为空或已失效', 'Fix action is empty or no longer available'),
+        snapshot: latest,
+      }
+    }
     fixLock = true
     try {
       const fixRes = await runCli(
-        ['python3', scriptPath, 'fix', '--action', action, '--lang', lang, '--json'],
+        ['python3', '-B', scriptPath, 'fix', '--action', action, '--lang', lang, '--json'],
         20000,
       )
       let parsed: { ok?: boolean; action?: string; message?: string } = {}
@@ -1306,9 +1482,64 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
   })
 
+  orca.panels.handle('doctor.autoSlim', async (input): Promise<DoctorAutoSlimResponse> => {
+    const lang = await resolveLang()
+    const action = input?.action || ''
+    const configuredPath = process.env.ORCA_DOCTOR_AUTO_SLIM_CONFIG?.trim()
+    const home = process.env.ORCA_DOCTOR_HOME?.trim() || homedir()
+    const cfgPath = configuredPath || path.join(home, '.local', 'state', 'orca-doctor', 'auto-slim-config.json')
+    if (input?.dryRun) {
+      try {
+        const requestedBudget = typeof input.timeBudgetSec === 'number' && Number.isFinite(input.timeBudgetSec) ? Math.max(1, Math.min(9, input.timeBudgetSec)) : 9
+        const preview = await runCli(['python3', '-B', scriptPath, 'auto-slim', '--dry-run', '--time-budget-sec', String(requestedBudget), '--json'], 12000)
+        let parsed: Record<string, unknown> = {}
+        try { parsed = JSON.parse(preview.stdout || '{}') as Record<string, unknown> } catch { parsed = {} }
+        const ok = preview.exitCode === 0 && parsed.ok === true
+        return { ok, action: 'dry-run', message: ok ? '' : redactError(preview.stderr || tr(lang, '磁盘预览失败', 'Disk preview failed')), snapshot: latest, autoSlim: parsed }
+      } catch (error) {
+        return { ok: false, action: 'dry-run', message: redactError(String(error)), snapshot: latest }
+      }
+    }
+    if (action === 'enable' || action === 'disable') {
+      try {
+        mkdirSync(path.dirname(cfgPath), { recursive: true })
+        const tmpPath = `${cfgPath}.${process.pid}.tmp`
+        writeFileSync(tmpPath, JSON.stringify({ enabled: action === 'enable' }, null, 2) + '\n', 'utf8')
+        renameSync(tmpPath, cfgPath)
+        const updated = await performScan()
+        return { ok: true, action, message: action === 'enable' ? tr(lang, '已启用磁盘自动瘦身', 'Auto-Slim enabled') : tr(lang, '已暂停磁盘自动瘦身', 'Auto-Slim paused'), snapshot: updated }
+      } catch (error) {
+        return { ok: false, action, message: redactError(String(error)), snapshot: latest }
+      }
+    }
+    if (action !== 'apply') return { ok: false, action: String(action || ''), message: tr(lang, '瘦身动作无效', 'Invalid Auto-Slim action'), snapshot: latest }
+    if (fixLock) return { ok: false, action, message: tr(lang, '已有操作正在进行中', 'Another operation is in progress'), snapshot: latest }
+    fixLock = true
+    try {
+      const res = await runCli(['python3', '-B', scriptPath, 'auto-slim', '--apply', '--time-budget-sec', '25', '--json'], 35000)
+      let parsed: { ok?: boolean; message?: string } = {}
+      try { parsed = JSON.parse(res.stdout || '{}') } catch { parsed = {} }
+      const updated = await performScan()
+      const ok = res.exitCode === 0 && parsed.ok === true
+      const message = ok
+        ? String(parsed.message || tr(lang, '瘦身完成', 'Auto-Slim complete'))
+        : redactError(res.stderr || tr(lang, '瘦身失败', 'Auto-Slim failed'))
+      const skipped = Boolean((parsed as { skipped?: boolean }).skipped)
+      const skipReason = skipped ? String(parsed.message || '') : undefined
+      return { ok, action, message, snapshot: updated, skipped, skipReason }
+    } finally { fixLock = false }
+  })
+
   async function executeOptimize(actionInput?: string): Promise<DoctorOptimizeResponse> {
     const lang = await resolveLang()
-    const action = typeof actionInput === 'string' && actionInput.trim() ? actionInput.trim() : 'optimize_all:safe'
+    const action = actionInput === undefined ? 'optimize_all:safe' : actionInput
+    if (action !== 'optimize_all:safe' && (
+      typeof action !== 'string' ||
+      !/^(trim_rotated_logs|hide_stale_repos|release_settled_workers|sweep_orphan_mcps):auto$/.test(action) ||
+      !latest?.telemetry?.optimizer?.autoActions.some((item) => item.action === action)
+    )) {
+      return { ok: false, action: '', message: tr(lang, '优化动作已失效', 'Optimization unavailable'), snapshot: latest }
+    }
     if (fixLock) {
       return {
         ok: false,
@@ -1320,7 +1551,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     fixLock = true
     try {
       const optRes = await runCli(
-        ['python3', scriptPath, 'fix', '--action', action, '--lang', lang, '--json'],
+        ['python3', '-B', scriptPath, 'fix', '--action', action, '--lang', lang, '--json'],
         35000,
       )
       let parsed: {
@@ -1379,12 +1610,20 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     const nextMap: Record<string, DoctorDismissedRecord> = { ...existing }
     const ts = now()
     const sourceFindings = rawLatest?.findings ?? latest?.findings ?? []
-    for (const id of ids) {
+    const index = findingIndex(sourceFindings)
+    let matched = false
+    for (const key of ids) {
+      const id = index.get(key)
+      if (!id) continue
       const f = sourceFindings.find((item) => item.id === id)
       if (!f || !isDismissibleFinding(f)) continue
       const curKb =
         typeof f?.metric?.currentKb === 'number' && Number.isFinite(f.metric.currentKb) ? f.metric.currentKb : null
+      matched = true
       nextMap[id] = curKb !== null ? { dismissedAt: ts, metricKb: curKb } : { dismissedAt: ts }
+    }
+    if (!matched) {
+      return { ok: false, dismissedCount: latest?.dismissedCount ?? 0, snapshot: latest }
     }
     await saveDismissedFindings(nextMap)
     if (rawLatest) {
@@ -1421,7 +1660,19 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       }
     }
 
-    const identity = makeConsultIdentity(symptom, input?.findingId)
+    let requested = typeof input?.findingId === 'string' ? input.findingId.trim() : ''
+    if (MIGRATED_FINDING.test(requested)) {
+      const scan = rawLatest ?? (await performScan().catch(() => null))
+      const id = findingIndex(scan?.findings ?? []).get(requested)
+      if (!id) {
+        return { ok: false, targetBot: '', findingId: null, snapshot: latest,
+          message: tr(await resolveLang(), '无法唯一识别该提醒，请重新扫描。', 'Finding absent or ambiguous. Rescan first.') }
+      }
+      requested = id
+    } else {
+      requested = requested.slice(0, 120)
+    }
+    const identity = makeConsultIdentity(symptom, requested)
     if (inFlightConsultKeys.has(identity.key)) {
       const lang = await resolveLang()
       return {
@@ -1431,7 +1682,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         findingId: identity.findingId,
         message: tr(
           lang,
-          '该异常的深度会诊正在派单中，请勿重复点击。',
+          '该异常的深度会诊正在发送中，请勿重复点击。',
           'A diagnostic dispatch for this issue is already in flight.',
         ),
         snapshot: latest,
@@ -1443,29 +1694,15 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       const lang = await resolveLang()
       const snap = latest ?? (await performScan().catch(() => null))
       const cfg = await readSettings()
-      const targetBot =
-        snap?.vitals.workers.doctorBotExists && snap.vitals.workers.doctorBotName
-          ? snap.vitals.workers.doctorBotName
-          : cfg.consultBot || snap?.vitals.workers.fallbackBotName || ''
-
+      const { targetBot, blockedReason } = resolveHandoff(snap, cfg.consultBot, lang)
       if (!targetBot) {
-        return {
-          ok: false,
-          targetBot: '',
-          findingId: identity.findingId,
-          message: tr(
-            lang,
-            '当前尚未创建任何 Orca Bot；请先在 Bots 栏新建一个 Bot，或在插件设置中指定默认会诊 Bot。',
-            'No Orca Bot found. Create a bot in the Bots sidebar or set a fallback bot in plugin settings.',
-          ),
-          snapshot: latest,
-        }
+        return { ok: false, targetBot, findingId: identity.findingId, message: blockedReason, snapshot: latest }
       }
 
       if (!force) {
         const records = await loadConsultRecords()
         const existing = records[identity.key]
-        if (existing) {
+        if (existing && !existing.ambiguous) {
           const ageMs = now() - existing.dispatchedAt
           if (ageMs >= 0 && ageMs < identity.cooldownMs) {
             const focused = await tryFocusConsultChat(existing.targetBot, existing.chatId)
@@ -1487,12 +1724,12 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
               message: focused
                 ? tr(
                     lang,
-                    `该异常已于 ${ago} 派单给 ${existing.targetBot}，已切回原会诊会话（未重复新建）。`,
+                    `该异常已于 ${ago} 发送给 ${existing.targetBot}，已切回原会诊会话（未重复新建）。`,
                     `Already dispatched to ${existing.targetBot} (${ago}); focused the existing diagnostic chat.`,
                   )
                 : tr(
                     lang,
-                    `该异常已于 ${ago} 派单给 ${existing.targetBot}，无需重复新建会诊会话。`,
+                    `该异常已于 ${ago} 发送给 ${existing.targetBot}，无需重复新建会诊会话。`,
                     `Already dispatched to ${existing.targetBot} (${ago}); skipped creating a duplicate thread.`,
                   ),
               snapshot: latest,
@@ -1501,9 +1738,10 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         }
       }
 
+      const safeSymptom = consultText(symptom)
       const summaryText = snap
         ? `status=${snap.status}, passed=${snap.summary.passedDimensions}/${snap.summary.totalDimensions}, ` +
-          `findings=${snap.findings.map((f) => `[${f.severity}] ${f.title}`).join('; ') || 'none'}, ` +
+          `findings=${snap.findings.map((f) => `[${f.severity}] ${consultText(f.title)}`).join('; ') || 'none'}, ` +
           `tempNow=${snap.vitals.mac.tempNowC ?? 'N/A'}C, avg5m=${snap.vitals.mac.temp5mAvgC ?? 'N/A'}C`
         : 'snapshot unavailable'
 
@@ -1511,17 +1749,17 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         lang === 'en'
           ? [
               'Please run a read-only deep diagnosis using `$orca-doctor` (report root cause & lowest-risk fix options first; ask for confirmation before modifying non-allowlisted state, and never interrupt active worktrees):',
-              `- **Reported symptom**: ${symptom}`,
-              identity.findingId ? `- **Finding ID**: ${identity.findingId}` : '',
+              `- **Reported symptom**: ${safeSymptom}`,
+              identity.findingId ? `- **Finding ID**: ${consultText(identity.findingId)}` : '',
               `- **Latest audit baseline**: ${summaryText}`,
               `- **Audit CLI**: \`python3 "${scriptPath}" audit --lang en --json\``,
             ]
               .filter(Boolean)
               .join('\n')
           : [
-              '请协助按 `$orca-doctor` 协议做只读深度排障（先给出根因与修复方案，确认后再动手，绝不中断在途施工或触碰凭据）：',
-              `- **用户报告症状**：${symptom}`,
-              identity.findingId ? `- **关联异常 ID**：${identity.findingId}` : '',
+              '请协助按 `$orca-doctor` 协议做只读深度排障（先给出根因与修复方案，确认后再动手，绝不中断进行中的任务或触碰凭据）：',
+              `- **用户报告症状**：${safeSymptom}`,
+              identity.findingId ? `- **关联异常 ID**：${consultText(identity.findingId)}` : '',
               `- **最新体检基线**：${summaryText}`,
               `- **一键核验命令**：\`python3 "${scriptPath}" audit --lang zh --json\``,
             ]
@@ -1530,8 +1768,8 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
 
       const subject = tr(
         lang,
-        `Doctor for Orca 深度会诊：${symptom.slice(0, 40)}`,
-        `Doctor for Orca Diagnosis: ${symptom.slice(0, 40)}`,
+        `Doctor for Orca 深度会诊：${safeSymptom.slice(0, 40)}`,
+        `Doctor for Orca Diagnosis: ${safeSymptom.slice(0, 40)}`,
       )
       const sendRes = await runCli(
         [
@@ -1561,7 +1799,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
           ok: false,
           targetBot,
           findingId: identity.findingId,
-          message: tr(lang, `派单给 ${targetBot} 失败：${cliErr}`, `Failed to dispatch to ${targetBot}: ${cliErr}`),
+          message: tr(lang, `发送给 ${targetBot} 失败：${cliErr}`, `Failed to dispatch to ${targetBot}: ${cliErr}`),
           snapshot: latest,
         }
       }
@@ -1659,17 +1897,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       }
     }
     const cfg = await readSettings()
-    const coordinatorBot = cfg.consultBot || snap?.vitals.workers.fallbackBotName || ''
+    const { targetBot: coordinatorBot, blockedReason } = resolveHandoff(snap, cfg.consultBot, lang)
     if (!coordinatorBot) {
-      return {
-        ok: false,
-        requestedAt: now(),
-        message: tr(
-          lang,
-          '当前尚无可用的现有 Bot 代为发起创建卡片，请在左侧 Bots 栏点击 + 号直接新建 `orca-doctor`。',
-          'No existing Orca Bot found to propose through. Create `orca-doctor` directly from the Bots sidebar (+).',
-        ),
-      }
+      return { ok: false, requestedAt: now(), message: blockedReason }
     }
     const prevAt = await readProposedAt()
     if (prevAt && now() - prevAt < 60 * 60 * 1000) {
@@ -1693,9 +1923,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
             '`orca bot create --offer --name orca-doctor --agent antigravity --purpose "Dedicated read-only Orca diagnostics & allowlisted self-healing bot using $orca-doctor" --watches "Orca runtime, bot Home Chats, automations, plugin error logs, SOUL & MCP hygiene" --does "Run orca_doctor_cli.py audit/inspect-chat read-only and apply allowlisted fixes only after user confirmation" --reports "Lead with root cause, file/log evidence, and lowest-risk fix options"`',
           ].join('\n')
         : [
-            '主人在 Doctor for Orca 插件面板请求创建专职站内排障 Bot `orca-doctor`。',
-            '请立即调用以下命令向主人生成一张 Create bot 确认卡：',
-            '`orca bot create --offer --name orca-doctor --agent antigravity --purpose "Orca 生态常驻排障与只读诊断 Bot，加载 orca-doctor Skill 定位异常并经主人确认后执行白名单修复" --watches "Orca runtime、各 Bot 主聊天、自动化运行历史、插件日志与全局 MCP 边界" --does "严格只读运行 orca_doctor_cli.py audit/inspect-chat 定位根因；仅按主人确认执行白名单修复" --reports "在本对话以结论先行输出根因、证据行号与风险最低修复选项"`',
+            '用户在 Doctor for Orca 插件面板请求创建专职站内排障 Bot `orca-doctor`。',
+            '请立即调用以下命令向用户生成一张 Create bot 确认卡：',
+            '`orca bot create --offer --name orca-doctor --agent antigravity --purpose "Orca 生态常驻排障与只读诊断 Bot，加载 orca-doctor Skill 定位异常并经用户确认后执行白名单修复" --watches "Orca runtime、各 Bot 主聊天、自动化运行历史、插件日志与全局 MCP 边界" --does "严格只读运行 orca_doctor_cli.py audit/inspect-chat 定位根因；仅按用户确认执行白名单修复" --reports "在本对话以结论先行输出根因、证据行号与风险最低修复选项"`',
           ].join('\n')
 
     const sendRes = await runCli(
@@ -1712,7 +1942,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         '--subject',
         tr(
           lang,
-          '请向主人发起创建站内 orca-doctor Bot 提案',
+          '请向用户发起创建站内 orca-doctor Bot 提案',
           'Please propose creating an in-app orca-doctor Bot',
         ),
         '--body-file',

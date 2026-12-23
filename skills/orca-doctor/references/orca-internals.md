@@ -17,21 +17,18 @@
    - `bot_groups`：群聊定义（`name`、`folderWorkspaceId`、`members`、`threads`、`replyMode`）。群聊中多出的条目往往是 `threads` 里的空子话题，而非重复群聊。
    - `worker_dispatches` & `worker_terminal_resources`：派发任务与终端资源映射。
 
-## 2. 「手机端关不掉 Worker」根因：借壳终端（`ownership_state = 'external'`）
+## 2. 外部终端的停止与核验（`ownership_state = 'external'`）
 
-- 当任务通过 `orca terminal create` 先拉起 PTY 再由 `orca orchestration worker-start --terminal <handle>` 接入时，`worker_terminal_resources.ownership_state` 为 `'external'`。
-- 在手机端或单纯调用 `orca orchestration worker-stop --dispatch <id>` 时，Orca 为避免误杀用户自建终端，会返回 `stop_unknown: The worker terminal is external; no terminal was closed.`，导致卡在流式重连（如 Codex `Reconnecting...`）的 PTY 进程与 UI 卡片继续转圈。
-- **正确双步处置**：
-  1. `orca orchestration worker-stop --environment local --dispatch <ctx_id> --json`（先加围栏）
-  2. `orca terminal close --environment local --terminal <term_handle> --tab --json`（真正关闭 PTY 并注销 Tab）
-  3. 再等待 2 秒核对 `ps` 中是否仍残留匹配同一 `ORCA_TERMINAL_HANDLE` 的子进程。
+- 使用 `worker-start --terminal <handle>` 接入已有终端时，停止派发未必会关闭终端。即使返回 `processAction: none`，也不能据此判断进程已退出。
+- Doctor 按派发 ID 和终端句柄核验本机归属。用户单独触发停止并收到明确回执后，Doctor 使用 `worker-show --full` 重新核对当前归属和退出状态。
+- 如果已由宿主关闭、要求保留、回执缺失或状态无法核实，请保留终端并人工检查。仅在明确核验退出且仍归同一派发后，Doctor 才请求关闭对应终端。
 
-## 3. 自动化运行机制与常见坑
+## 3. 自动化运行模式与故障处理
 
-- **`runsIn: "chat"` vs `runsIn: "new"`**：
-  - `runsIn: "chat"`：直接在 Bot 主聊天里跑并原地摊开展示，适合轻量化巡检（如已限长的单行采集）。
-  - `runsIn: "new"` + `resultsTo: "chat"`：后台新建支线运行，主聊天渲染折叠卡片 `automation-result`（多次汇总为 `N updates`）并附「Bot 尚未读取此结果」，适合重搜索/多轮任务（如 `DSH` / `studio-cn`）以免撑爆主聊天。
-- **僵尸 `dispatched` run**：若 Orca 重启或异常中断未回写结束状态，旧 run 会永远停在 `dispatched` 占着「工作中」列表，需使用 `orca automations cancel-run <aid> --run <rid>` 清理。
+- **选择任务的运行位置**
+  - `runsIn: "chat"` 在 Bot 主聊天中执行任务并直接显示输出，适合结果简短的定期检查。
+  - `runsIn: "new"` 与 `resultsTo: "chat"` 配合使用时，任务在独立会话中运行。主聊天通过可折叠的 `automation-result` 卡片展示结果和 Bot 的读取状态，多次更新可合并为 `N updates`。这种模式适合多轮检索或输出量较大的任务，可减少主聊天中的上下文占用。
+- **处理停滞的运行记录**　如果 Orca 重启或任务异常中断，运行记录可能停留在 `dispatched` 状态。确认任务已停止后，可使用 `orca automations cancel-run <aid> --run <rid>` 取消对应运行。
 - **本地单槽 `pi` 错峰**：多个 `agentId == "pi"` 定时任务必须错开分钟（如 `:05/:35`、`:10`），否则同时抢占本地 `127.0.0.1:11234` MLX 槽位引发排队超时。
 
 ## 4. 支线聊天与插件能力边界
@@ -44,6 +41,6 @@
 
 - **移出成员会冻结它的工具记录**：群设置里移出一个成员时，Orca（`bot-groups` 的成员变更路径）会遍历该群所有消息，把属于这个成员会话的每个 turn 标记 `revoked: true`，并把该 turn 的 journal 条目整份写入 `bot_group_messages.record.turns[].frozenItems`。实测冻结体积约为该成员同一批 turn 的 `payload_json + output_blob` 的 1.4～1.9 倍。
 - **打开群聊不裁剪 `frozenItems`**：首屏读取（`bots.groups.read` / `listBotGroupRoomMessages`，按房间取最新 40 条）和「加载更早」翻页都返回完整记录；只有增量回复唤醒路径（`sii`）会在超过 512 KB 时裁掉 `frozenItems`。经实查 Orca v1.4.305 源码（`packed-backend` 中 `Oci` / `adi`），远程连接单条回复上限为 `4,194,304` 字节（4.0 MiB / 4096 KB），超限即返回 `reply_too_large` / 手机端报错 `BridgeReplyUndeliverableError (reply-too-large)`。
-- **只有首屏 40 条决定手机端能否打开**：首屏低于 3.0 MB 时手机端打开安全；3.0–4.0 MB 属偏高提醒；≥ 4.0 MB 超限会直接打不开。冻结快照落在更老的消息里且超过 4.0 MB 时，手机端照常能打开，只是往上翻到那一页可能报错；冻结快照总量本身不影响打开。
+- **只有首屏 40 条决定手机端能否打开**：首屏低于 3.0 MiB 时手机端打开安全；3.0–4.0 MiB 属偏高提醒；≥ 4.0 MiB 超限会直接打不开。冻结快照落在更老的消息里且超过 4.0 MiB 时，手机端照常能打开，只是往上翻到那一页可能报错；冻结快照总量本身不影响打开。
 - **安全替代**：新建群组拉入同样的 Bot（每个成员都是新会话，旧群不会被改写）；删除整个群组会直接删消息，也不会产生冻结快照。已超限的群只要再产生足够多的普通消息，冻结快照就会被挤出首屏。
-- **Doctor 的处理**：建议「移出再加回」之前先按房间预估移出后的首屏体积（低于 3072 KB 才建议），已超限或预估超限时改为建议新建群组；已有的冻结快照按「首屏 ≥4 MB 故障 / 首屏 ≥3 MB 或翻页 ≥4 MB 可稍后」分级，并给出自动恢复所需的大致消息数。Orca 升级到更新版本后，首屏超限项降为提醒并提示复核。
+- **Doctor 的处理**：建议「移出再加回」之前先按房间预估移出后的首屏体积（低于 3072 KB 才建议），已超限或预估超限时改为建议新建群组；已有的冻结快照按「首屏 ≥4 MiB 故障 / 首屏 ≥3 MiB 或翻页 ≥4 MiB 可稍后」分级，并给出自动恢复所需的大致消息数。Orca 升级到更新版本后，首屏超限项降为提醒并提示复核。
