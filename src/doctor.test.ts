@@ -4,7 +4,18 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { DoctorSnapshot } from './protocol'
-import { applyDismissedFindings, appendTrendSample, avvia, computeTrend, deactivate } from './worker'
+import {
+  applyDismissedFindings,
+  appendTrendSample,
+  avvia,
+  clipboardCommandCandidates,
+  computeTrend,
+  deactivate,
+  defaultRunClipboardCli,
+  HANDOFF_MD_PROMPTS,
+  MAX_CLIPBOARD_TEXT_BYTES,
+  ROTATED_REOPEN_DELTA_BYTES,
+} from './worker'
 
 let activeWorker: TestWorker | null = null
 
@@ -2284,4 +2295,835 @@ test('a partial scan without findings names the problem in the status bar', asyn
   assert.equal(bar.tone, 'warning')
   assert.equal(bar.text, 'Doctor incomplete')
   assert.equal(bar.tooltip, reason)
+})
+
+test('open_clean_tab persists rotated state, immediately dismisses card across rescans, reopens on >=8 MiB growth or escalation, and restores cleanly', async () => {
+  const host = makeHost({ language: 'zh' })
+  const sid = 'sid-work-tab-demo-0001'
+  const fid = 'work-tab-bloat-demo0001'
+  const action = `open_clean_tab:${sid}`
+  let currentKb = Math.round(87.3 * 1024)
+  let severity: 'error' | 'warning' = 'error'
+  let limitKb = 80 * 1024
+  let shouldFailLaunch = true
+
+  const buildSnap = () =>
+    makeSnapshot({
+      status: severity,
+      summary: {
+        passedDimensions: 6,
+        totalDimensions: 7,
+        errorCount: severity === 'error' ? 1 : 0,
+        warningCount: severity === 'warning' ? 1 : 0,
+        fixableCount: 1,
+      },
+      dimensions: [
+        { id: 'runtime_watchdog', title: '守护', status: 'ok', summary: '正常', details: [] },
+        { id: 'home_chat_bloat', title: '聊天', status: severity, summary: '工作页膨胀', details: [] },
+        { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+        { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+        { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+        { id: 'mcp_privilege_boundary', title: '权限', status: 'ok', summary: '正常', details: [] },
+        { id: 'mac_vitals_and_orphans', title: '散热', status: 'ok', summary: '正常', details: [] },
+      ],
+      findings: [
+        {
+          id: fid,
+          dimension: 'home_chat_bloat',
+          severity,
+          title: `demo 支线 #${sid.slice(0, 8)} 上下文与媒体库严重膨胀 (${(currentKb / 1024).toFixed(1)} MiB)`,
+          evidence: `session=${sid.slice(0, 8)}`,
+          fixable: true,
+          fixAction: action,
+          fixLabel: '按相同配置新建对话',
+          copyCommands: [{ id: 'copy-handoff-md', label: '复制交接提示 (HANDOFF.md)', text: HANDOFF_MD_PROMPTS.zh }],
+          metric: { currentKb, limitKb },
+        },
+      ],
+    })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          now: () => auditTime,
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(buildSnap()), stderr: '', exitCode: 1 }
+            }
+            if (args.includes('fix')) {
+              if (shouldFailLaunch) {
+                return {
+                  stdout: JSON.stringify({ ok: false, action, message: '按相同配置新建对话失败: runtime offline' }),
+                  stderr: '',
+                  exitCode: 1,
+                }
+              }
+              return {
+                stdout: JSON.stringify({ ok: true, action, message: 'launched' }),
+                stderr: '',
+                exitCode: 0,
+              }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const initial = await activeWorker.request('doctor.snapshot')
+  assert.equal(initial.findings.length, 1)
+
+  // 1. Launch failure keeps card and does not persist dismissal/rotation
+  const failed = await activeWorker.request('doctor.fix', { action })
+  assert.equal(failed.ok, false)
+  assert.match(failed.message, /runtime offline/)
+  assert.equal(failed.snapshot?.findings.length, 1)
+  assert.equal(host.data().storage['doctor.dismissedFindings'], undefined)
+
+  // 2. Launch success persists rotated metadata and immediately dismisses card
+  shouldFailLaunch = false
+  const succeeded = await activeWorker.request('doctor.fix', { action })
+  assert.equal(succeeded.ok, true)
+  assert.match(succeeded.message, /已按相同配置新建对话并收起该提醒/)
+  assert.equal(succeeded.snapshot?.findings.length, 0)
+  assert.equal(succeeded.snapshot?.dismissedCount, 1)
+  assert.equal(succeeded.snapshot?.status, 'healthy')
+
+  const stored = host.data().storage['doctor.dismissedFindings'] as Record<string, any>
+  assert.equal(stored[fid].reason, 'rotated')
+  assert.equal(stored[fid].sessionId, sid)
+  assert.equal(stored[fid].dismissedAt, auditTime)
+  assert.equal(stored[fid].metricKb, currentKb)
+  assert.equal(stored[fid].metricBytes, Math.round(currentKb * 1024))
+
+  // 3. Subsequent rescan with same or modest growth (< 8 MiB) keeps card suppressed
+  const sameSizeRescan = await activeWorker.request('doctor.rescan')
+  assert.equal(sameSizeRescan.findings.length, 0)
+  assert.equal(sameSizeRescan.dismissedCount, 1)
+
+  currentKb += Math.floor((ROTATED_REOPEN_DELTA_BYTES - 1024 * 1024) / 1024)
+  const smallGrowthRescan = await activeWorker.request('doctor.rescan')
+  assert.equal(smallGrowthRescan.findings.length, 0)
+  assert.equal(smallGrowthRescan.dismissedCount, 1)
+
+  // 4. Significant growth (>= 8 MiB over recorded bytes) reopens the alert
+  currentKb = Math.round(87.3 * 1024) + Math.ceil(ROTATED_REOPEN_DELTA_BYTES / 1024)
+  const reopenedRescan = await activeWorker.request('doctor.rescan')
+  assert.equal(reopenedRescan.findings.length, 1)
+  assert.equal(reopenedRescan.dismissedCount, 0)
+  assert.equal(reopenedRescan.status, 'error')
+
+  // 5. Rotating a warning-level tab (76 MiB) still reopens immediately when crossing 80 MiB error threshold
+  await activeWorker.request('doctor.restoreDismissed')
+  severity = 'warning'
+  currentKb = 76 * 1024
+  limitKb = 40 * 1024
+  const warnSnap = await activeWorker.request('doctor.rescan')
+  assert.equal(warnSnap.findings.length, 1)
+  const warnRotated = await activeWorker.request('doctor.fix', { action })
+  assert.equal(warnRotated.ok, true)
+  assert.equal(warnRotated.snapshot?.findings.length, 0)
+
+  severity = 'error'
+  currentKb = 80 * 1024
+  limitKb = 80 * 1024
+  const escalated = await activeWorker.request('doctor.rescan')
+  assert.equal(escalated.findings.length, 1)
+  assert.equal(escalated.status, 'error')
+
+  // 6. Consistency with manual dismiss & doctor.restoreDismissed
+  const manualDismiss = await activeWorker.request('doctor.dismissFinding', { ids: [fid] })
+  assert.equal(manualDismiss.ok, true)
+  assert.equal(manualDismiss.dismissedCount, 1)
+  const restored = await activeWorker.request('doctor.restoreDismissed')
+  assert.equal(restored.ok, true)
+  assert.equal(restored.dismissedCount, 0)
+  assert.equal(restored.snapshot?.findings.length, 1)
+})
+
+test('panel doFix immediately removes work-tab bloat card on open_clean_tab success and keeps card with failure reason on error', async () => {
+  const action = 'open_clean_tab:sid-panel-demo-1'
+  const card = {
+    id: 'work-tab-bloat-paneldemo1',
+    dimension: 'home_chat_bloat',
+    severity: 'error' as const,
+    title: 'demo 支线 #sid-pane 上下文与媒体库严重膨胀 (87.3 MiB)',
+    hint: '请先在原对话保存交接说明，再打开新对话并核对配置。',
+    evidence: 'session=sid-pane, effective=87.3 MiB',
+    fixable: true,
+    fixAction: action,
+    fixLabel: '按相同配置新建对话',
+    copyCommands: [{ id: 'copy-handoff-md', label: '复制交接提示 (HANDOFF.md)', text: HANDOFF_MD_PROMPTS.zh }],
+    metric: { currentKb: 89395, limitKb: 81920 },
+  }
+  const snap = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 0, fixableCount: 1 },
+    findings: [card],
+  })
+
+  const { ctx, els } = renderDoctorPanel('zh-CN', { ...snap })
+  let reply: Record<string, unknown> = { ok: false, action, message: '未找到目标工作区' }
+  ctx.orca.plugin = {
+    request: async (name: string) => {
+      if (name === 'doctor.fix') return reply
+      return {}
+    },
+  }
+
+  runInContext(`snapshot = ${JSON.stringify(snap)}; renderFindings(snapshot)`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes('按相同配置新建对话'))
+
+  // Failure retains card and surfaces explicit failure hint on card + error banner
+  await runInContext(`doFix(${JSON.stringify(action)})`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes(action))
+  assert.ok(els.findingsBody.innerHTML.includes('finding-fail-hint'))
+  assert.ok(els.findingsBody.innerHTML.includes('未找到目标工作区'))
+  assert.equal(els.feedbackBanner.dataset.tone, 'err')
+  assert.ok(els.feedbackBanner.textContent?.includes('未找到目标工作区'))
+
+  // Success removes card immediately even if snapshot is omitted by mock transport
+  reply = { ok: true, action, message: '已按相同配置新建对话并收起该提醒。', snapshot: null }
+  await runInContext(`doFix(${JSON.stringify(action)})`, ctx)
+  assert.equal(els.findingsBody.innerHTML.includes(action), false)
+  assert.equal(els.feedbackBanner.dataset.tone, 'ok')
+  assert.ok(els.feedbackBanner.textContent?.includes('已按相同配置新建对话并收起该提醒'))
+})
+
+test('doctor.copyText writes via stdin without shell interpolation across platforms, supports handoff_md template, and rejects invalid payloads', async () => {
+  assert.deepEqual(clipboardCommandCandidates('win32', {}), [['clip']])
+  assert.deepEqual(clipboardCommandCandidates('linux', { WAYLAND_DISPLAY: 'wayland-0' }), [
+    ['wl-copy'],
+    ['xclip', '-selection', 'clipboard'],
+    ['xsel', '--clipboard', '--input'],
+  ])
+  assert.deepEqual(clipboardCommandCandidates('linux', {}), [
+    ['xclip', '-selection', 'clipboard'],
+    ['xsel', '--clipboard', '--input'],
+    ['wl-copy'],
+  ])
+  const macCmds = clipboardCommandCandidates('darwin', {})
+  assert.ok(macCmds.length >= 1 && macCmds[0]![0]!.endsWith('pbcopy'))
+
+  const calls: Array<{ args: string[]; stdinText?: string }> = []
+  let failAllClipboard = false
+  const host = makeHost({ language: 'zh' })
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          platform: 'linux',
+          runCli: async (args, _timeoutMs, stdinText) => {
+            calls.push({ args, stdinText })
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(makeSnapshot()), stderr: '', exitCode: 0 }
+            }
+            if (failAllClipboard) {
+              return { stdout: '', stderr: 'not found', exitCode: 127 }
+            }
+            // Simulate first Linux tool (xclip) missing and second (xsel) succeeding
+            if (args[0] === 'xclip') {
+              return { stdout: '', stderr: 'ENOENT', exitCode: 127 }
+            }
+            return { stdout: '', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  // 1. Special characters & shell metacharacters are piped strictly via stdin, never argv/shell
+  const hostile = "handoff $(touch /tmp/pwn) `id`; rm -rf / | 'single' \"double\"\n中文交接提示 🚀"
+  const specialRes = await activeWorker.request('doctor.copyText', { text: hostile })
+  assert.equal(specialRes.ok, true)
+  assert.equal(specialRes.method, 'xsel')
+  const xselCall = calls.find((c) => c.args[0] === 'xsel')!
+  assert.ok(xselCall)
+  assert.equal(xselCall.stdinText, hostile)
+  assert.equal(xselCall.args.some((a) => a.includes('touch') || a.includes('rm') || a === '-c'), false)
+
+  // 2. Fixed bilingual handoff_md template
+  const tplZh = await activeWorker.request('doctor.copyText', { templateId: 'handoff_md', lang: 'zh' })
+  assert.equal(tplZh.ok, true)
+  assert.equal(calls.at(-1)?.stdinText, HANDOFF_MD_PROMPTS.zh)
+  const tplEn = await activeWorker.request('doctor.copyText', { templateId: 'handoff_md', lang: 'en' })
+  assert.equal(tplEn.ok, true)
+  assert.equal(calls.at(-1)?.stdinText, HANDOFF_MD_PROMPTS.en)
+
+  // 3. Boundary checks: empty, NUL byte, oversized (>32 KiB) rejected before spawning any process; exact 32 KiB accepted
+  const beforeInvalid = calls.length
+  assert.equal((await activeWorker.request('doctor.copyText', { text: '' })).ok, false)
+  assert.equal((await activeWorker.request('doctor.copyText', { text: 'abc\u0000def' })).ok, false)
+  assert.equal((await activeWorker.request('doctor.copyText', { text: 'a'.repeat(MAX_CLIPBOARD_TEXT_BYTES + 1) })).ok, false)
+  assert.equal(calls.length, beforeInvalid)
+
+  const exactLimit = await activeWorker.request('doctor.copyText', { text: 'a'.repeat(MAX_CLIPBOARD_TEXT_BYTES) })
+  assert.equal(exactLimit.ok, true)
+  assert.equal(exactLimit.bytes, MAX_CLIPBOARD_TEXT_BYTES)
+
+  // 4. All OS tools unavailable fails cleanly
+  failAllClipboard = true
+  const failedCopy = await activeWorker.request('doctor.copyText', { text: 'hello' })
+  assert.equal(failedCopy.ok, false)
+})
+
+test('panel clipboard cascade covers host native API, browser clipboard, execCommand textarea, worker fallback, and manual auto-select box', async () => {
+  const snap = makeSnapshot()
+  const { ctx, els } = renderDoctorPanel('zh-CN', { ...snap })
+  const promptText = HANDOFF_MD_PROMPTS.zh
+
+  // Level 1: Host native clipboard API
+  let hostCopied = ''
+  ctx.orca.clipboard = { writeText: async (v: string) => { hostCopied = v } }
+  const btn1 = runInContext("document.createElement('button')", ctx)
+  btn1.textContent = '复制交接提示'
+  ctx.__btn1 = btn1
+  const ok1 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied, { triggerBtn: __btn1, copyId: 'copy-handoff-md' })`, ctx)
+  assert.equal(ok1, true)
+  assert.equal(hostCopied, promptText)
+  assert.equal(btn1.textContent, '已复制 ✓')
+  assert.ok(els.feedbackBanner.textContent?.includes('已复制交接提示 ✓'))
+  assert.equal(els.feedbackBanner.innerHTML.includes('banner-manual-copy'), false)
+
+  // Level 2: navigator.clipboard.writeText
+  delete ctx.orca.clipboard
+  let navCopied = ''
+  ctx.navigator.clipboard = { writeText: async (v: string) => { navCopied = v } }
+  const ok2 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied)`, ctx)
+  assert.equal(ok2, true)
+  assert.equal(navCopied, promptText)
+
+  // Level 3: navigator.clipboard blocked -> offscreen textarea + document.execCommand('copy') firing copy event
+  ctx.navigator.clipboard = { writeText: async () => { throw new Error('NotAllowedError') } }
+  let execCount = 0
+  let copyEventText = ''
+  let copyEventPrevented = false
+  ctx.document.execCommand = (cmd: string) => {
+    if (cmd === 'copy') {
+      execCount += 1
+      ctx.document.dispatchEvent({
+        type: 'copy',
+        clipboardData: {
+          setData: (_mime: string, val: string) => { copyEventText = val },
+        },
+        preventDefault: () => { copyEventPrevented = true },
+      })
+      return true
+    }
+    return false
+  }
+  const ok3 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied)`, ctx)
+  assert.equal(ok3, true)
+  assert.equal(execCount, 1)
+  assert.equal(copyEventText, promptText)
+  assert.equal(copyEventPrevented, true)
+  assert.equal(ctx.document.body.children.length, 0)
+
+  // Level 4: Browser sandbox blocks both navigator.clipboard and execCommand -> trusted-worker doctor.copyText succeeds
+  ctx.document.execCommand = () => false
+  let workerCopied = ''
+  ctx.orca.plugin = {
+    request: async (name: string, payload: { text?: string }) => {
+      if (name === 'doctor.copyText') {
+        workerCopied = payload?.text || ''
+        return { ok: true, method: '/usr/bin/pbcopy', message: '已复制到系统剪贴板 ✓' }
+      }
+      return {}
+    },
+  }
+  const btn4 = runInContext("document.createElement('button')", ctx)
+  btn4.textContent = '复制交接提示'
+  ctx.__btn4 = btn4
+  const ok4 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied, { triggerBtn: __btn4, copyId: 'copy-handoff-md' })`, ctx)
+  assert.equal(ok4, true)
+  assert.equal(workerCopied, promptText)
+  assert.equal(btn4.textContent, '已复制 ✓')
+  assert.equal(els.feedbackBanner.textContent?.includes('剪贴板不可用'), false)
+  assert.ok(els.feedbackBanner.textContent?.includes('已复制交接提示 ✓'))
+
+  // Level 5: Both frontend and backend unavailable -> manual auto-select textarea fallback
+  ctx.orca.plugin = {
+    request: async (name: string) => (name === 'doctor.copyText' ? { ok: false, message: 'unavailable' } : {}),
+  }
+  const ok5 = await runInContext(`copyQuiet(${JSON.stringify(promptText)}, t().handoffCopied)`, ctx)
+  assert.equal(ok5, false)
+  assert.ok(els.feedbackBanner.textContent?.includes('剪贴板不可用'))
+  assert.ok(els.feedbackBanner.innerHTML.includes('<textarea class="banner-manual-copy" readonly=""'))
+  const textarea = (els.feedbackBanner as any).children.find((n: any) => n.tag === 'textarea')
+  assert.ok(textarea)
+  assert.equal(textarea.value, promptText)
+  textarea.dispatchEvent({ type: 'click' })
+  assert.equal(textarea.focused, true)
+  assert.equal(textarea.selected, true)
+  assert.deepEqual(Array.from(textarea.selectedRange), [0, promptText.length])
+})
+
+test('panel clipboard rejects silent execCommand false-positives, prefers worker in sandboxed frames, and passes handoff_md template', async () => {
+  const snap = makeSnapshot()
+  const { ctx } = renderDoctorPanel('zh-CN', { ...snap })
+  const promptText = HANDOFF_MD_PROMPTS.zh
+  ctx.navigator.clipboard = { writeText: async () => { throw new Error('NotAllowedError') } }
+
+  // 1. Non-sandboxed frame: execCommand returns true WITHOUT firing 'copy' event -> must NOT swallow error; falls through to worker
+  let silentExecCalls = 0
+  ctx.document.execCommand = (cmd: string) => {
+    if (cmd === 'copy') {
+      silentExecCalls += 1
+      return true
+    }
+    return false
+  }
+  const workerReqs: Array<Record<string, unknown>> = []
+  ctx.orca.plugin = {
+    request: async (name: string, payload: Record<string, unknown>) => {
+      if (name === 'doctor.copyText') {
+        workerReqs.push(payload)
+        return { ok: true, method: '/usr/bin/pbcopy', message: 'ok' }
+      }
+      return {}
+    },
+  }
+  const res1 = await runInContext(`writeClipboardReliable(${JSON.stringify(promptText)}, { templateId: 'handoff_md' })`, ctx)
+  assert.equal(silentExecCalls, 1)
+  assert.equal(res1.ok, true)
+  assert.equal(res1.method, 'worker')
+  assert.equal(workerReqs.at(-1)?.templateId, 'handoff_md')
+  assert.equal(workerReqs.at(-1)?.lang, 'zh')
+
+  // 2. Empty text with templateId='handoff_md' is permitted and routed to worker template generation
+  const resTplOnly = await runInContext(`writeClipboardReliable('', { templateId: 'handoff_md' })`, ctx)
+  assert.equal(resTplOnly.ok, true)
+  assert.equal(resTplOnly.method, 'worker')
+  assert.equal(workerReqs.at(-1)?.templateId, 'handoff_md')
+  assert.equal('text' in (workerReqs.at(-1) || {}), false)
+
+  // 3. Sandboxed opaque-origin frame (origin === 'null'): prefers worker BEFORE execCommand
+  ctx.origin = 'null'
+  let sandboxExecCalls = 0
+  ctx.document.execCommand = (cmd: string) => {
+    if (cmd === 'copy') {
+      sandboxExecCalls += 1
+      ctx.document.dispatchEvent({ type: 'copy', clipboardData: { setData() {} }, preventDefault() {} })
+      return true
+    }
+    return false
+  }
+  let workerOk = true
+  ctx.orca.plugin = {
+    request: async (name: string, payload: Record<string, unknown>) => {
+      if (name === 'doctor.copyText') {
+        workerReqs.push(payload)
+        return { ok: workerOk, message: workerOk ? 'ok' : 'no desktop clipboard' }
+      }
+      return {}
+    },
+  }
+  const sandboxWorkerWin = await runInContext(`writeClipboardReliable(${JSON.stringify(promptText)}, { templateId: 'handoff_md' })`, ctx)
+  assert.equal(sandboxWorkerWin.ok, true)
+  assert.equal(sandboxWorkerWin.method, 'worker')
+  assert.equal(sandboxExecCalls, 0)
+
+  // 4. Sandboxed frame when worker fails (e.g. headless remote server) falls back to verified execCommand
+  workerOk = false
+  const sandboxFallbackExec = await runInContext(`writeClipboardReliable(${JSON.stringify(promptText)})`, ctx)
+  assert.equal(sandboxFallbackExec.ok, true)
+  assert.equal(sandboxFallbackExec.method, 'execCommand')
+  assert.equal(sandboxExecCalls, 1)
+})
+
+test('defaultRunClipboardCli settles immediately when parent exits even if detached child holds stdio open', async () => {
+  const { mkdtempSync, readFileSync: readFile, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'orca-doc-clip-'))
+  const outFile = join(dir, 'captured.txt')
+  const pidFile = join(dir, 'holder.pid')
+  // Simulate xclip: drain stdin, spawn a detached child inheriting fds 1 & 2 for 4s, then exit(0) immediately.
+  const helperScript = `
+    const fs = require('node:fs');
+    const { spawn } = require('node:child_process');
+    let buf = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { buf += c; });
+    process.stdin.on('end', () => {
+      fs.writeFileSync(${JSON.stringify(outFile)}, buf, 'utf8');
+      const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], {
+        detached: true,
+        stdio: ['ignore', 1, 2],
+      });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(holder.pid || ''), 'utf8');
+      holder.unref();
+      process.exit(0);
+    });
+  `
+  const payload = 'xclip-stdin-test 中文 $(not-executed)'
+  const start = Date.now()
+  try {
+    const res = await defaultRunClipboardCli([process.execPath, '-e', helperScript], payload, 2500)
+    const elapsed = Date.now() - start
+    assert.equal(res.exitCode, 0)
+    assert.ok(elapsed < 1500, `expected immediate exit (<1500ms), got ${elapsed}ms`)
+    assert.equal(readFile(outFile, 'utf8'), payload)
+  } finally {
+    try {
+      const pid = Number(readFile(pidFile, 'utf8').trim())
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL')
+    } catch {
+      // child already exited
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('rotating one work-tab finding isolates sibling sessions and local fallback syncs dimensions including incomplete scans', async () => {
+  const host = makeHost({ language: 'zh' })
+  const sidA = 'sid-work-alpha-0001'
+  const sidB = 'sid-work-beta-0002'
+  const fidA = 'work-tab-bloat-alpha001'
+  const fidB = 'work-tab-bloat-beta002'
+  const actA = `open_clean_tab:${sidA}`
+  const actB = `open_clean_tab:${sidB}`
+
+  const buildDualSnap = () =>
+    makeSnapshot({
+      status: 'error',
+      summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 1, fixableCount: 2 },
+      dimensions: [
+        { id: 'runtime_watchdog', title: '守护', status: 'ok', summary: '正常', details: [] },
+        { id: 'home_chat_bloat', title: '聊天', status: 'error', summary: '2 个工作页膨胀', details: [] },
+        { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+        { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+        { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+        { id: 'mcp_privilege_boundary', title: '权限', status: 'ok', summary: '正常', details: [] },
+        { id: 'mac_vitals_and_orphans', title: '散热', status: 'ok', summary: '正常', details: [] },
+      ],
+      findings: [
+        {
+          id: fidA,
+          dimension: 'home_chat_bloat',
+          severity: 'error',
+          title: 'alpha 支线严重膨胀 (87.3 MiB)',
+          evidence: 'session=sid-work',
+          fixable: true,
+          fixAction: actA,
+          fixLabel: '按相同配置新建对话',
+          metric: { currentKb: Math.round(87.3 * 1024), limitKb: 80 * 1024 },
+        },
+        {
+          id: fidB,
+          dimension: 'home_chat_bloat',
+          severity: 'warning',
+          title: 'beta 支线体积偏高 (52.0 MiB)',
+          evidence: 'session=sid-beta',
+          fixable: true,
+          fixAction: actB,
+          fixLabel: '按相同配置新建对话',
+          metric: { currentKb: 52 * 1024, limitKb: 40 * 1024 },
+        },
+      ],
+    })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          now: () => auditTime,
+          runCli: async (args) => {
+            if (args.includes('audit')) return { stdout: JSON.stringify(buildDualSnap()), stderr: '', exitCode: 1 }
+            if (args.includes('fix')) return { stdout: JSON.stringify({ ok: true, action: actA, message: 'ok' }), stderr: '', exitCode: 0 }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const initial = await activeWorker.request('doctor.snapshot')
+  assert.equal(initial.findings.length, 2)
+
+  // Rotating sidA suppresses only fidA; sibling fidB stays active and dimension downgrades to warning
+  const rotatedA = await activeWorker.request('doctor.fix', { action: actA })
+  assert.equal(rotatedA.ok, true)
+  assert.equal(rotatedA.snapshot?.dismissedCount, 1)
+  assert.deepEqual(rotatedA.snapshot?.findings.map((f) => f.id), [fidB])
+  assert.equal(rotatedA.snapshot?.status, 'warning')
+  assert.equal(rotatedA.snapshot?.summary.errorCount, 0)
+  assert.equal(rotatedA.snapshot?.summary.warningCount, 1)
+  const chatDim = rotatedA.snapshot?.dimensions.find((d) => d.id === 'home_chat_bloat')
+  assert.equal(chatDim?.status, 'warning')
+
+  // Local panel fallback syncs dimensions & respects homeChatScan === 'incomplete'
+  const { ctx } = renderDoctorPanel('zh-CN', { ...initial })
+  const completeSingle = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 1, warningCount: 0, fixableCount: 1 },
+    dimensions: [
+      { id: 'home_chat_bloat', title: '聊天', status: 'error', summary: '膨胀', details: [] },
+    ],
+    findings: [initial.findings[0]!],
+  })
+  const afterComplete = runInContext(`removeFindingByActionLocally(${JSON.stringify(completeSingle)}, ${JSON.stringify(actA)})`, ctx)
+  assert.equal(afterComplete.status, 'healthy')
+  assert.equal(afterComplete.summary.passedDimensions, 7)
+  assert.equal(afterComplete.dimensions[0].status, 'ok')
+
+  const incompleteSingle = {
+    ...completeSingle,
+    dimensions: [
+      { id: 'home_chat_bloat', title: '聊天', status: 'error', homeChatScan: 'incomplete', summary: '扫描不完整', details: [] },
+    ],
+  }
+  const afterIncomplete = runInContext(`removeFindingByActionLocally(${JSON.stringify(incompleteSingle)}, ${JSON.stringify(actA)})`, ctx)
+  assert.equal(afterIncomplete.status, 'warning')
+  assert.equal(afterIncomplete.summary.passedDimensions, 6)
+  assert.equal(afterIncomplete.dimensions[0].status, 'warning')
+})
+
+test('panel Auto-Slim card removes jargon, hides button when 0G with dual idle copy, and shows size on button when reclaimable', () => {
+  const baseSnap = makeSnapshot()
+
+  // Chinese checks
+  const zh = renderDoctorPanel('zh-CN', { ...baseSnap })
+  // 1. 0G + enabled -> button hidden, active idle copy shown, jargon removed
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 184.2, reclaimableBytes: 0, warningCount: 0 })`, zh.ctx)
+  const zhZeroStats = zh.els.autoSlimStats.innerHTML
+  assert.ok(zhZeroStats.includes('>可用<'))
+  assert.ok(zhZeroStats.includes('>可瘦<'))
+  assert.ok(zhZeroStats.includes('>待确认<'))
+  assert.equal(zhZeroStats.includes('绿灯'), false)
+  assert.equal(zhZeroStats.includes('黄灯'), false)
+  assert.ok(zhZeroStats.includes('无损可清理缓存'))
+  assert.ok(zhZeroStats.includes('需人工确认预警'))
+  assert.equal(zh.els.autoSlimApply.hidden, true)
+  assert.equal(zh.els.autoSlimIdleStatus.hidden, false)
+  assert.equal(zh.els.autoSlimIdleStatus.textContent, '无需手动 · 自动守护中')
+
+  // 2. 0G + paused -> button hidden, paused idle copy shown
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: false, diskFreeGiB: 184.2, reclaimableBytes: 0, warningCount: 1 })`, zh.ctx)
+  assert.equal(zh.els.autoSlimApply.hidden, true)
+  assert.equal(zh.els.autoSlimIdleStatus.hidden, false)
+  assert.equal(zh.els.autoSlimIdleStatus.textContent, '当前无可无损清理项')
+
+  // 3. Reclaimable 1.8 GiB -> button visible with formatted size, idle status hidden
+  const bytes18G = Math.round(1.8 * 1073741824)
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 184.2, reclaimableBytes: ${bytes18G}, warningCount: 0 })`, zh.ctx)
+  assert.equal(zh.els.autoSlimApply.hidden, false)
+  assert.equal(zh.els.autoSlimApply.textContent, '立即无损瘦身 · 1.8G')
+  assert.equal(zh.els.autoSlimIdleStatus.hidden, true)
+
+  // 4. Reclaimable 420 MiB (< 1 GiB) -> compact MiB size on button
+  const bytes420M = 420 * 1048576
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 184.2, reclaimableBytes: ${bytes420M}, warningCount: 0 })`, zh.ctx)
+  assert.equal(zh.els.autoSlimApply.hidden, false)
+  assert.equal(zh.els.autoSlimApply.textContent, '立即无损瘦身 · 420M')
+
+  // English checks
+  const en = renderDoctorPanel('en-US', { ...baseSnap })
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 96.5, reclaimableBytes: 0, warningCount: 0 })`, en.ctx)
+  const enStats = en.els.autoSlimStats.innerHTML
+  assert.ok(enStats.includes('>Free<'))
+  assert.ok(enStats.includes('>Slim<'))
+  assert.ok(enStats.includes('>Review<'))
+  assert.equal(enStats.includes('>Green<'), false)
+  assert.equal(enStats.includes('>Warn<'), false)
+  assert.ok(enStats.includes('Lossless reclaimable cache'))
+  assert.ok(enStats.includes('Items needing review'))
+  assert.equal(en.els.autoSlimApply.hidden, true)
+  assert.equal(en.els.autoSlimIdleStatus.hidden, false)
+  assert.equal(en.els.autoSlimIdleStatus.textContent, 'All clear · Auto-slim active')
+
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: false, diskFreeGiB: 96.5, reclaimableBytes: 0, warningCount: 0 })`, en.ctx)
+  assert.equal(en.els.autoSlimApply.hidden, true)
+  assert.equal(en.els.autoSlimIdleStatus.textContent, 'Nothing to slim right now')
+
+  runInContext(`renderAutoSlim(${JSON.stringify(baseSnap)}, { enabled: true, diskFreeGiB: 96.5, reclaimableBytes: ${bytes18G}, warningCount: 0 })`, en.ctx)
+  assert.equal(en.els.autoSlimApply.hidden, false)
+  assert.equal(en.els.autoSlimApply.textContent, 'Slim now · 1.8G')
+  assert.equal(en.els.autoSlimIdleStatus.hidden, true)
+
+  // CSS contract for hidden button + equal-height idle status in paired Bento
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(css.includes('#autoSlimApply[hidden]'))
+  assert.ok(css.includes('.autoslim-idle-status[hidden]'))
+  assert.ok(css.includes('.maintenance-bento-grid[data-paired="true"] .autoslim-idle-status'))
+})
+
+test('panel renders six unique offline noble-title SVG seal chops (帝/王/公/侯/伯/子) without text elements', () => {
+  const expectedSeals: Array<[string, string]> = [
+    ['SSS', '帝'],
+    ['SS', '王'],
+    ['S', '公'],
+    ['A', '侯'],
+    ['B', '伯'],
+    ['C', '子'],
+  ]
+  const seenPaths = new Set<string>()
+  const baseSnap = makeSnapshot()
+  const { ctx } = renderDoctorPanel('zh-CN', { ...baseSnap })
+
+  for (const [grade, expectedChar] of expectedSeals) {
+    const svg = runInContext(`buildRankBrushSvg(${JSON.stringify(grade)})`, ctx)
+    const html = String(svg?.outerHTML || '')
+    assert.ok(html.includes('class="rank-brush-svg"'))
+    assert.equal(html.includes('<text'), false, `${grade} seal must not use <text>`)
+    assert.ok(html.includes(`data-seal="${expectedChar}"`), `${grade} must carry data-seal="${expectedChar}"`)
+    const pathMatch = html.match(/class="rank-seal-glyph"[^>]*\sd="([^"]+)"/)
+    assert.ok(pathMatch && pathMatch[1].length > 10, `${grade} must emit a non-empty SVG seal path`)
+    assert.equal(seenPaths.has(pathMatch[1]), false, `${grade} seal path must be distinct from other grades`)
+    seenPaths.add(pathMatch[1])
+    assert.equal(html.includes('class="rank-seal-inner-frame"'), grade === 'SSS')
+  }
+  assert.equal(seenPaths.size, 6)
+})
+
+test('panel matrix classifies advisory items calmly without warning glow while keeping real warnings and errors highlighted', () => {
+  const advisorySnap = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 3, totalDimensions: 7, errorCount: 0, warningCount: 5, fixableCount: 0 },
+    vitals: {
+      ...makeSnapshot().vitals,
+      mac: {
+        ...makeSnapshot().vitals.mac,
+        tempNowC: 50.9,
+        thermalState: 'nominal',
+        memoryPressure: 'normal',
+        diskFreeGb: 152.4,
+        orphanMcpCount: 1,
+      },
+    },
+    telemetry: {
+      macHistory: [],
+      memoryBuckets: [],
+      botChats: [],
+      automations: { enabledCount: 0, cronCount: 0, eventCount: 0, onceCount: 0, cronJobs: [], collidingMinutes: [] },
+      worktreeHygiene: {
+        readOnly: true,
+        deletesFiles: false,
+        writesSqlite: false,
+        squashReclaimable: [],
+        exclusiveBuildCache: {
+          totalExclusiveBytes: Math.round(840.4 * 1024 * 1024),
+          totalExclusiveMb: 840.4,
+          items: [],
+          truncated: false,
+          deletesFiles: false,
+          cleanNest: { site: 'https://cleannest.si', deletesFiles: false, guidance: '' },
+        },
+      },
+    },
+    dimensions: [
+      { id: 'runtime_watchdog', title: '守护', status: 'warning', summary: 'Orca ready', details: [] },
+      { id: 'home_chat_bloat', title: '聊天', status: 'warning', homeChatScan: 'incomplete', summary: '扫描不完整', details: [] },
+      { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+      { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+      { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+      { id: 'mcp_privilege_boundary', title: '权限', status: 'warning', summary: '部分 MCP 配置未完成核验（未检出越权）', details: [] },
+      { id: 'mac_vitals_and_orphans', title: '散热', status: 'warning', summary: '50.9°C · 1 孤儿', details: [] },
+    ],
+    findings: [
+      {
+        id: 'trend-session-db-growth',
+        dimension: 'runtime_watchdog',
+        severity: 'warning',
+        title: 'Orca 会话库增长过快',
+        evidence: '48h +377 MiB',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+      {
+        id: 'mcp-scan-incomplete-demo',
+        dimension: 'mcp_privilege_boundary',
+        severity: 'warning',
+        title: '无法核验 MCP 配置',
+        evidence: 'protected',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+      {
+        id: 'mac-orphan-mcp',
+        dimension: 'mac_vitals_and_orphans',
+        severity: 'warning',
+        title: '发现 1 个孤儿 Agent/MCP 进程',
+        evidence: '1 orphan',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+      {
+        id: 'idle-worktree-exclusive-cache',
+        dimension: 'mac_vitals_and_orphans',
+        severity: 'warning',
+        title: '闲置工作区独占构建缓存约 840.4 MiB',
+        evidence: 'cache',
+        fixable: false,
+        fixAction: null,
+        fixLabel: null,
+      },
+    ],
+  })
+
+  const zh = renderDoctorPanel('zh-CN', { ...advisorySnap })
+  runInContext(`snapshot = ${JSON.stringify(advisorySnap)}; renderHeaderAndMatrix(snapshot)`, zh.ctx)
+  const stripHtml = zh.els.matrixStrip.innerHTML
+  for (const dimId of ['runtime_watchdog', 'home_chat_bloat', 'mcp_privilege_boundary', 'mac_vitals_and_orphans']) {
+    assert.ok(
+      stripHtml.includes(`class="matrix-cell is-advisory" data-jump-dim="${dimId}" data-cell-state="advisory"`),
+      `${dimId} should render as calm is-advisory`,
+    )
+  }
+  assert.equal(stripHtml.includes('matrix-cell is-warning'), false)
+  assert.ok(stripHtml.includes('可稍后'))
+
+  // Opening inspector on an advisory dimension shows calm '可稍后' / 'Advisory' pill
+  runInContext(`activeInspectorDim = 'runtime_watchdog'; renderDimInspector(snapshot)`, zh.ctx)
+  assert.ok(zh.els.dimInspector.innerHTML.includes('class="dim-insp-pill is-advisory">可稍后<'))
+  const en = renderDoctorPanel('en-US', { ...advisorySnap })
+  runInContext(`snapshot = ${JSON.stringify(advisorySnap)}; activeInspectorDim = 'mcp_privilege_boundary'; renderHeaderAndMatrix(snapshot)`, en.ctx)
+  assert.ok(en.els.dimInspector.innerHTML.includes('class="dim-insp-pill is-advisory">Advisory<'))
+
+  // Actionable warnings & real faults stay warning/error
+  const hotSnap = makeSnapshot({
+    status: 'error',
+    vitals: {
+      ...makeSnapshot().vitals,
+      mac: { ...makeSnapshot().vitals.mac, orphanMcpCount: 6 },
+    },
+    dimensions: [
+      { id: 'runtime_watchdog', title: '守护', status: 'warning', summary: '守护停止', details: [] },
+      { id: 'home_chat_bloat', title: '聊天', status: 'error', summary: '工作页严重膨胀', details: [] },
+      { id: 'automation_health', title: '调度', status: 'warning', summary: '自动化失败', details: [] },
+      { id: 'mcp_privilege_boundary', title: '权限', status: 'warning', summary: '检出 1 项 MCP 越权边界告警', details: [] },
+      { id: 'mac_vitals_and_orphans', title: '散热', status: 'warning', summary: '持续过热', details: [] },
+    ],
+    findings: [
+      { id: 'daemon-stopped-watchdog', dimension: 'runtime_watchdog', severity: 'warning', title: '守护已退出', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'work-tab-bloat-err1', dimension: 'home_chat_bloat', severity: 'error', title: '工作页严重膨胀', evidence: '', fixable: true, fixAction: 'open_clean_tab:sid-1', fixLabel: '新建对话' },
+      { id: 'auto-fail-1', dimension: 'automation_health', severity: 'warning', title: '失败', evidence: '', fixable: true, fixAction: 'rerun_automation:1', fixLabel: '重跑' },
+      { id: 'codex-mcp-open-gflow', dimension: 'mcp_privilege_boundary', severity: 'warning', title: '高权限 MCP', evidence: '', fixable: true, fixAction: 'tighten_codex_global_mcp:gflow', fixLabel: '禁用' },
+      { id: 'mac-thermal-sustained', dimension: 'mac_vitals_and_orphans', severity: 'warning', title: '持续过热', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+    ],
+  })
+  runInContext(`activeInspectorDim = ''; snapshot = ${JSON.stringify(hotSnap)}; renderHeaderAndMatrix(snapshot)`, zh.ctx)
+  const hotHtml = zh.els.matrixStrip.innerHTML
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="runtime_watchdog" data-cell-state="warning"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-error" data-jump-dim="home_chat_bloat" data-cell-state="error"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="automation_health" data-cell-state="warning"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="mcp_privilege_boundary" data-cell-state="warning"'))
+  assert.ok(hotHtml.includes('class="matrix-cell is-warning" data-jump-dim="mac_vitals_and_orphans" data-cell-state="warning"'))
+
+  // CSS contract: advisory is calm, warning dot has no glow halo
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(css.includes('.matrix-cell.is-advisory'))
+  assert.ok(cssBlock(css, '.matrix-cell.is-warning .matrix-dot').includes('box-shadow: none'))
+  assert.equal(cssBlock(css, '.matrix-cell.is-warning .matrix-dot').includes('0 0 5px'), false)
 })

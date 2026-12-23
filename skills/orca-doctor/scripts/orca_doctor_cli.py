@@ -5431,19 +5431,27 @@ def _check_mcp_privilege_boundary(paths: DoctorPaths, lang: str = "zh") -> tuple
         dim_status = "error"
     elif findings:
         dim_status = "warning"
-    summary = (
-        tr(
+    real_violations = [
+        f for f in findings if not str(f.get("id") or "").startswith("mcp-scan-incomplete")
+    ]
+    if dim_status == "ok":
+        summary = tr(
             lang,
             f"隔离区检查 ({offline_checked}) · Codex 全局高权限 MCP 已全部收紧",
             f"Sandbox check ({offline_checked}) · High-privilege Codex MCPs disabled",
         )
-        if dim_status == "ok"
-        else tr(
+    elif not real_violations:
+        summary = tr(
             lang,
-            f"检出 {len(findings)} 项 MCP 越权边界告警",
-            f"{len(findings)} MCP boundary alert(s)",
+            "部分 MCP 配置未完成核验（未检出越权）",
+            "Partial MCP verification (no boundary violations)",
         )
-    )
+    else:
+        summary = tr(
+            lang,
+            f"检出 {len(real_violations)} 项 MCP 越权边界告警",
+            f"{len(real_violations)} MCP boundary alert(s)",
+        )
     return (
         {
             "id": "mcp_privilege_boundary",

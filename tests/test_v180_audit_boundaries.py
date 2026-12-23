@@ -304,6 +304,28 @@ class WorkTabBoundaries(unittest.TestCase):
         self.assertNotIn("0 external tools", str(dim))
         self.assertFalse(any(f.get("fixable") for f in findings))
 
+    def test_mcp_incomplete_only_summary_does_not_claim_boundary_violations(self):
+        folder = self.paths.orca_bots_dir / "offline-bot" / ".orca"
+        folder.mkdir(parents=True)
+        (folder / "bot-tools.json").write_text("{")
+
+        dim_zh, findings_zh = cli._check_mcp_privilege_boundary(self.paths, "zh")
+        self.assertEqual(dim_zh["status"], "warning")
+        self.assertTrue(findings_zh and all(f["id"].startswith("mcp-scan-incomplete-") for f in findings_zh))
+        self.assertEqual(dim_zh["summary"], "部分 MCP 配置未完成核验（未检出越权）")
+        self.assertNotIn("越权边界告警", dim_zh["summary"])
+
+        dim_en, _ = cli._check_mcp_privilege_boundary(self.paths, "en")
+        self.assertEqual(dim_en["summary"], "Partial MCP verification (no boundary violations)")
+        self.assertNotIn("MCP boundary alert", dim_en["summary"])
+
+        # Adding a real violation restores the boundary alert summary with real violation count
+        self.paths.codex_config_path.write_text("[mcp_servers.gflow]\nenabled = true\n")
+        dim_real_zh, _ = cli._check_mcp_privilege_boundary(self.paths, "zh")
+        self.assertEqual(dim_real_zh["summary"], "检出 1 项 MCP 越权边界告警")
+        dim_real_en, _ = cli._check_mcp_privilege_boundary(self.paths, "en")
+        self.assertEqual(dim_real_en["summary"], "1 MCP boundary alert(s)")
+
     def test_no_independent_placement_offers_handoff_only(self):
         with sqlite3.connect(self.session) as conn:
             row = json.loads(conn.execute("SELECT record_json FROM agent_session_records WHERE session_id=?", (SID,)).fetchone()[0])

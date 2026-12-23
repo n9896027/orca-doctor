@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.8.4",
-  "description": "Seven read-only checks for Orca with brush-calligraphy SSS–C token rank, Auto-Slim zero-token disk hygiene, work-tab alerts (warning at 40 MiB, critical at 80 MiB) and zero-.pyc integrity protection. 7 项只读检查，内置毛笔书法 SSS–C 算力天梯、Auto-Slim 红绿分级 0-Token 磁盘自愈、工作页 40 MiB 预警与 80 MiB 严重告警及零 .pyc 完整性保护。",
+  "version": "1.8.5",
+  "description": "SSS–C brush-calligraphy token rank certification (Emperor-to-Viscount 帝/王/公/侯/伯/子 seals), Auto-Slim 0-token safe disk hygiene, and work-tab bloat recovery (warning at 40 MiB, critical at 80 MiB, instant dismiss + OS clipboard fallback). Seven read-only checks with calm 4-level noise reduction and zero-.pyc integrity protection. 内置六档毛笔算力认证（SSS–C 帝/王/公/侯/伯/子专属朱印）、Auto-Slim 0-Token 磁盘自动瘦身（可用/可瘦/待确认双态守护）、工作页膨胀止血（40 MiB 预警 / 80 MiB 严重告警，新建对话即收起 + 跨平台真剪贴板复制）与 7 项只读检查（4 级静默降噪 + 零 .pyc 完整性保护）。",
   "author": {
     "name": "n9896027",
     "url": "https://github.com/n9896027"
@@ -15,25 +15,25 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Doctor for Orca dual-skin HUD with brush-calligraphy SS token rank badge, Auto-Slim disk hygiene and seven read-only checks"
+    "alt": "Doctor for Orca v1.8.5 dual-skin HUD with SSS–C brush token rank (帝/王/公/侯/伯/子 seals), Auto-Slim 0-token hygiene, and calm 7-key checks"
   },
   "screenshots": [
     {
       "path": "assets/screenshot-en.png",
-      "alt": "Doctor sidebar in English showing brush-calligraphy SS token rank, Auto-Slim ledger, 40/80 MiB work-tab audit and bot activity",
-      "caption": "English · Brush-calligraphy SSS–C token rank, Auto-Slim 0-token disk hygiene and seven read-only checks.",
+      "alt": "English Doctor sidebar showing SS brush token rank with King (王) seal, Free/Slim/Review Auto-Slim hygiene, and calm 4-level matrix",
+      "caption": "English · SSS–C token rank (帝/王/公/侯/伯/子 seals), Auto-Slim 0-token hygiene (Free/Slim/Review) & 7 calm checks.",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-zh.png",
-      "alt": "Doctor 简体中文侧栏展示毛笔书法 SS 算力印记、Auto-Slim 自动瘦身、工作页体积检测与 7 维巡检",
-      "caption": "简体中文 · 游戏成就级毛笔书法 SSS–C 算力天梯、Auto-Slim 磁盘自愈与 40/80 MiB 工作页止血。",
+      "alt": "Doctor 简体中文侧栏展示 SS 毛笔算力认证与「王」字朱印、可用/可瘦/待确认 Auto-Slim 自动瘦身与 4 级静默微键条",
+      "caption": "简体中文 · 六档毛笔算力认证（帝/王/公/侯/伯/子朱印）、Auto-Slim 自动瘦身（可用/可瘦/待确认）与 7 维静默降噪体检。",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-light.png",
-      "alt": "Doctor in light mode showing high-contrast brush-calligraphy SS rank badge, Auto-Slim hygiene and paired server telemetry",
-      "caption": "Light mode · High-contrast brush rank emblem, Auto-Slim hygiene and paired fleet telemetry. 浅色模式下的高对比毛笔印记与多机巡检。",
+      "alt": "Light mode Doctor showing high-contrast SS brush rank with vermilion King (王) seal, Auto-Slim hygiene, and calm advisory checks",
+      "caption": "Light · High-contrast vermilion King seal, Auto-Slim 0-token hygiene & calm telemetry. 浅色高对比朱印与自动瘦身。",
       "theme": "light"
     }
   ],
