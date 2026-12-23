@@ -65,6 +65,8 @@ let dismissBusy = false
 const openMoreKeys = new Set()
 let laterTierUserPref = null
 let lastRenderedLaterOpen = false
+let lastAutoSlimPreview = null
+let lastAutoSlimRefreshAt = 0
 
 function applySkin(skin) {
   currentSkin = normalizeSkin(skin)
@@ -107,6 +109,17 @@ const I18N = {
     heroFootRightFallback: (dbMb, deltaStr) => `会话库 ${dbMb}M${deltaStr}`,
     heroScaleTip: (since, hHours, aHours, ratio, spawned, prs) =>
       `起算 ${since} · 自然时长 ${hHours}h / 智能体累计 ${aHours}h${ratio ? `（等效 ${ratio}× 并行）` : ''} · ${spawned} 次启动 · ${prs} PR`,
+    machineTokenLabel: '全机 Token 月均',
+    machineTokenLoading: '扫描中…',
+    machineTokenEmpty: '暂无本机 Token 记录',
+    machineTokenError: 'Token 扫描失败',
+    machineTokenPartial: '本次扫描未完成，将自动续扫',
+    machineTokenTier: (tier) => tier,
+    machineTokenNote: '本机全引擎去重实测 · 按全球 ~2500 万 AI 开发者幂律分布估算',
+    machineTokenDays: (days) => `活跃 ${days} 天`,
+    machineTokenTotal: (tokens) => `累计 ${tokens} tokens`,
+    machineTokenShortSample: '短样本按 3 天折算',
+    machineTokenEngineNames: { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code', pi: 'Pi 本地', opencode: 'OpenCode', other: '其他估算' },
     healBtnObsidian: (n) => `一键自愈 ${n} 项 ✦`,
     healBtnCarbon: (n) => `一键自愈 ${n} 项 ◆`,
     healSubBase: '合并队列与安全优化，一次收口',
@@ -119,18 +132,18 @@ const I18N = {
     fixing: '处理中…',
     retryFix: '重试',
     fixDefault: '自动处理',
-    consultFinding: '派单深度会诊',
-    consultFindingBusy: '派单中…',
-    retryConsult: '重试派单',
-    consultDispatched: (bot, hhmm) => `✓ 已派单 · ${bot} (${hhmm})`,
-    consultDispatchedNoTime: (bot) => `✓ 已派单 · ${bot}`,
+    consultFinding: '发起深度会诊',
+    consultFindingBusy: '发送中…',
+    retryConsult: '重试发送',
+    consultDispatched: (bot, hhmm) => `✓ 已发送 · ${bot} (${hhmm})`,
+    consultDispatchedNoTime: (bot) => `✓ 已发送 · ${bot}`,
     openConsultChatBtn: '打开会诊 ↗',
     openingConsultChatBtn: '打开中…',
-    reconsultBtn: '重新派单',
-    reconsultConfirmMsg: (bot) => `此前已向 ${bot} 派单，确认再次新建一条深度会诊会话？`,
+    reconsultBtn: '重新发送',
+    reconsultConfirmMsg: (bot) => `此前已向 ${bot} 发送，确认再次新建一条深度会诊会话？`,
     reconsultConfirmBtn: '确认新建',
     reconsultCancelBtn: '取消',
-    lastConsultFailed: (m) => `上次派单失败：${m}`,
+    lastConsultFailed: (m) => `上次发送失败：${m}`,
     evidenceTitle: '查看证据',
     copySteps: '复制步骤',
     copyIssue: '复制 Issue 草稿',
@@ -148,13 +161,34 @@ const I18N = {
     dismissBtn: '忽略',
     dismissAllBtn: '全部忽略',
     dismissErr: (e) => `忽略失败：${e}`,
-    autoSumStuck: (n) => `清理 ${n} 个卡死调度`,
+    autoSumStuck: (n) => `取消 ${n} 个停滞的运行`,
     autoSumRerun: (n) => `重跑 ${n} 个失败自动化`,
     rowLimit: (cur, lim) => `${cur} / 上限 ${lim}`,
     rowLater: '可稍后',
     moreRows: (n) => `还有 ${n} 项`,
     openConsultErr: (e) => `打开会诊会话失败：${e}`,
     vitalsTitle: '统一内存 & 热力',
+    autoSlimKicker: 'AUTO-SLIM',
+    autoSlimTitle: '磁盘自动瘦身',
+    autoSlimEnabled: '已启用',
+    autoSlimPaused: '已暂停',
+    autoSlimLoading: '正在读取磁盘状态…',
+    autoSlimEmpty: '暂无磁盘遥测',
+    autoSlimFreeLabel: '可用空间',
+    autoSlimGreenLabel: '绿灯缓存',
+    autoSlimYellowLabel: '黄灯预警',
+    autoSlimFreeShort: '可用',
+    autoSlimGreenShort: '绿灯',
+    autoSlimYellowShort: '黄灯',
+    autoSlimFree: (v) => `可用 ${v}`,
+    autoSlimGreen: (v) => `绿灯缓存 ${v}`,
+    autoSlimYellow: (v) => `黄灯预警 ${v}`,
+    autoSlimLedger: '台账保留最近 100 次记录',
+    autoSlimApply: '立即无损瘦身',
+    autoSlimApplying: '瘦身处理中…',
+    autoSlimFailed: (e) => { const reason = String(e || '').trim(); return reason ? `瘦身失败：${reason}` : '瘦身失败' },
+    autoSlimDone: '瘦身完成。',
+    autoSlimSkipped: (reason) => reason ? `本次未触发瘦身：${reason}` : '本次未触发瘦身。',
     vitalsHead: (freeStr, tempStr) => [freeStr, tempStr].filter(Boolean).join(' · ') || '--',
     memReclaimable: (v) => `余 ${v}G`,
     memPending: '内存待采样',
@@ -252,9 +286,10 @@ const I18N = {
     botOnline: (name) => `● 接诊：${name}`,
     botFallback: (name) => `暂派 ${name}`,
     botNone: '待建 Bot',
+    botLocalOnly: '仅本地诊断',
     symptomPlaceholder: '描述新异常（如：某 Bot 无响应…）',
-    consultBtn: '派单会诊',
-    consultBusy: '派单中…',
+    consultBtn: '发起会诊',
+    consultBusy: '发送中…',
     proposeDefault: '创建 orca-doctor Bot',
     proposeBusy: '发送中…',
     proposeSent: '已发提案（去主聊天确认）',
@@ -278,8 +313,8 @@ const I18N = {
     fixErrDefault: '修复失败，请重试。',
     fixCallErr: (e) => `修复调用异常：${e}`,
     consultNeedSymptom: '请先输入异常症状描述。',
-    consultErrDefault: '派单失败。',
-    consultCallErr: (e) => `派单请求异常：${e}`,
+    consultErrDefault: '发送失败。',
+    consultCallErr: (e) => `发送请求异常：${e}`,
     proposeDoneDefault: '请求已处理。',
     proposeCallErr: (e) => `发送创建提案失败：${e}`,
     cliCopied: '已复制外部终端急救命令：',
@@ -323,6 +358,17 @@ const I18N = {
     heroFootRightFallback: (dbMb, deltaStr) => `Session DB ${dbMb}M${deltaStr}`,
     heroScaleTip: (since, hHours, aHours, ratio, spawned, prs) =>
       `Since ${since} · Wall ${hHours}h / Agent ${aHours}h${ratio ? ` (${ratio}× parallel)` : ''} · ${spawned} spawned · ${prs} PRs`,
+    machineTokenLabel: 'Machine-wide Token average',
+    machineTokenLoading: 'Scanning…',
+    machineTokenEmpty: 'No local Token records',
+    machineTokenError: 'Token scan failed',
+    machineTokenPartial: 'Scan incomplete, continuing next refresh',
+    machineTokenTier: (tier) => tier,
+    machineTokenNote: 'Machine-wide deduplicated ledger · Power-law estimate (~25M global\u00a0AI\u00a0devs)',
+    machineTokenDays: (days) => `Active ${days} days`,
+    machineTokenTotal: (tokens) => `${tokens} tokens total`,
+    machineTokenShortSample: 'Short sample normalized to 3 days',
+    machineTokenEngineNames: { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code', pi: 'Pi local', opencode: 'OpenCode', other: 'Other estimate' },
     healBtnObsidian: (n) => `Self-Heal ${n} ✦`,
     healBtnCarbon: (n) => `Self-Heal ${n} ◆`,
     healSubBase: 'Unified queue & safe cleanup',
@@ -370,7 +416,28 @@ const I18N = {
     rowLater: 'later',
     moreRows: (n) => `${n} more`,
     openConsultErr: (e) => `Failed to open chat: ${e}`,
-    vitalsTitle: 'MEMORY & THERMAL',
+    vitalsTitle: 'Memory & Thermal',
+    autoSlimKicker: 'AUTO-SLIM',
+    autoSlimTitle: 'Auto-Slim',
+    autoSlimEnabled: 'Enabled',
+    autoSlimPaused: 'Paused',
+    autoSlimLoading: 'Reading disk status…',
+    autoSlimEmpty: 'No disk telemetry yet',
+    autoSlimFreeLabel: 'Free space',
+    autoSlimGreenLabel: 'Green cache',
+    autoSlimYellowLabel: 'Yellow alerts',
+    autoSlimFreeShort: 'Free',
+    autoSlimGreenShort: 'Green',
+    autoSlimYellowShort: 'Warn',
+    autoSlimFree: (v) => `Free ${v}`,
+    autoSlimGreen: (v) => `Green cache ${v}`,
+    autoSlimYellow: (v) => `Yellow warnings ${v}`,
+    autoSlimLedger: 'Keeps latest 100 runs',
+    autoSlimApply: 'Slim safely now',
+    autoSlimApplying: 'Slimming…',
+    autoSlimFailed: (e) => { const reason = String(e || '').trim(); return reason ? `Auto-Slim failed: ${reason}` : 'Auto-Slim failed' },
+    autoSlimDone: 'Auto-Slim complete.',
+    autoSlimSkipped: (reason) => reason ? `Auto-Slim skipped: ${reason}` : 'Auto-Slim was not triggered.',
     vitalsHead: (freeStr, tempStr) => [freeStr, tempStr].filter(Boolean).join(' · ') || '--',
     memReclaimable: (v) => `Free ${v}G`,
     memPending: 'Memory pending',
@@ -468,6 +535,7 @@ const I18N = {
     botOnline: (name) => `● Bot: ${name}`,
     botFallback: (name) => `Fallback: ${name}`,
     botNone: 'No bots yet',
+    botLocalOnly: 'Local only',
     symptomPlaceholder: 'Describe issue (e.g., stalled bot)…',
     consultBtn: 'Diagnose',
     consultBusy: 'Sending…',
@@ -513,19 +581,54 @@ function t() {
 
 const MEM_COLORS = {
   localModelRuntime: 'var(--c-model)',
+  model: 'var(--c-model)',
   generalApps: 'var(--c-apps)',
+  apps: 'var(--c-apps)',
   agentAndMCPStack: 'var(--c-agent)',
+  agent: 'var(--c-agent)',
   kernelWiredAndCompressed: 'var(--c-kern)',
+  kernel: 'var(--c-kern)',
   containersAndVMs: 'var(--c-vm)',
+  vm: 'var(--c-vm)',
   freeAndReclaimable: 'var(--c-free)',
+  free: 'var(--c-free)',
 }
 
-function escapeHtml(text) {
-  return String(text ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
+function memColorFor(kind, skin) {
+  if (skin === 'carbon') {
+    if (kind === 'kernelWiredAndCompressed' || kind === 'kernel') return '#6e685e'
+    if (kind === 'localModelRuntime' || kind === 'model') return '#e3d9c6'
+    if (kind === 'agentAndMCPStack' || kind === 'agent') return '#e4b863'
+    if (kind === 'generalApps' || kind === 'apps') return '#8d8578'
+    if (kind === 'containersAndVMs' || kind === 'vm') return '#a89878'
+    if (kind === 'freeAndReclaimable' || kind === 'free') return '#3b372f'
+  }
+  return MEM_COLORS[kind] || 'var(--muted)'
+}
+
+// Only fixed tag and attribute names are used. Dynamic content goes through
+// DOM text nodes and attribute values, including SVG labels and copy commands.
+function replaceContent(parent, ...children) {
+  const nodes = children.flat(Infinity).filter((child) => child != null && child !== '')
+  if (nodes.length === 1 && typeof nodes[0] === 'string') parent.textContent = nodes[0]
+  else parent.replaceChildren(...nodes)
+}
+
+function makeNode(node, attrs, children) {
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value == null || value === false) continue
+    node.setAttribute(key, value === true ? '' : String(value))
+  }
+  if (children.length) replaceContent(node, ...children)
+  return node
+}
+
+function element(tag, attrs, ...children) {
+  return makeNode(document.createElement(tag), attrs, children)
+}
+
+function svgElement(tag, attrs, ...children) {
+  return makeNode(document.createElementNS('http://www.w3.org/2000/svg', tag), attrs, children)
 }
 
 function showBanner(tone, message, codeText = '') {
@@ -534,13 +637,18 @@ function showBanner(tone, message, codeText = '') {
   if (!message) {
     el.hidden = true
     el.className = 'banner'
-    el.innerHTML = ''
+    el.replaceChildren()
     return
   }
   el.hidden = false
   el.dataset.tone = tone
   el.className = `banner is-${tone}`
-  el.innerHTML = escapeHtml(message) + (codeText ? `<code class="banner-code">${escapeHtml(codeText)}</code>` : '')
+  replaceContent(el, String(message), codeText ? element('code', { class: 'banner-code' }, codeText) : null)
+}
+
+function scrollToItem(item) {
+  const reduced = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  item.scrollIntoView({ behavior: reduced ? 'instant' : 'smooth', block: 'nearest' })
 }
 
 function statusGlyph(status) {
@@ -551,12 +659,12 @@ function statusGlyph(status) {
 
 function fmtKb(kb) {
   const n = Number(kb) || 0
-  return n >= 1024 ? `${(n / 1024).toFixed(1)} MB` : `${Math.round(n)} KB`
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} MiB` : `${Math.round(n)} KB`
 }
 
 function fmtBytes(bytes) {
   const n = Math.max(0, Number(bytes) || 0)
-  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MiB`
   if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`
   return `${Math.round(n)} B`
 }
@@ -573,11 +681,18 @@ function fmtWorktimeSpan(ms, lang) {
 function formatMbCompact(mb) {
   const n = Number(mb) || 0
   if (n >= 1024) return `${(n / 1024).toFixed(2)} GB`
-  return `${Math.round(n)} MB`
+  return `${Math.round(n)} MiB`
 }
 
 function applyStaticLabels() {
   const dict = t()
+  if ($('autoSlimKicker')) $('autoSlimKicker').textContent = dict.autoSlimKicker
+  if ($('autoSlimTitle')) $('autoSlimTitle').textContent = dict.autoSlimTitle
+  if ($('autoSlimToggleText')) {
+    const known = lastAutoSlimPreview || snapshot?.vitals?.mac?.autoSlim || snapshot?.telemetry?.optimizer?.autoSlim
+    $('autoSlimToggleText').textContent = known ? ($('autoSlimToggle')?.checked ? dict.autoSlimEnabled : dict.autoSlimPaused) : '--'
+  }
+  if ($('autoSlimApply') && !$('autoSlimApply').disabled) $('autoSlimApply').textContent = dict.autoSlimApply
   document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en'
   const langBtn = $('langBtn')
   if (langBtn) langBtn.textContent = dict.langSwitchLabel
@@ -592,6 +707,7 @@ function applyStaticLabels() {
     if (!snapshot) rescanBtn.title = dict.rescanTitle
   }
   if ($('heroLeverageKicker')) $('heroLeverageKicker').textContent = dict.heroLeverageKicker
+  if ($('machineTokenLabel')) $('machineTokenLabel').textContent = dict.machineTokenLabel
   if ($('optimizerTitle')) $('optimizerTitle').textContent = dict.heroSmoothKicker
   if ($('memoryTitle')) $('memoryTitle').textContent = dict.vitalsTitle
   if ($('loadingWsNote')) $('loadingWsNote').textContent = dict.loadingWs
@@ -637,15 +753,24 @@ function renderHeaderAndMatrix(snap) {
     if (f?.dimension) dimCounts.set(f.dimension, (dimCounts.get(f.dimension) || 0) + 1)
   }
   if (strip) {
-    strip.innerHTML = dims
+    replaceContent(strip, dims
       .map((d) => {
         const count = dimCounts.get(d.id) || 0
         const shortLbl = dict.dimShort[d.id] || d.title
         const titleTxt = count > 0 ? `${shortLbl} (${count}): ${d.summary}` : `${shortLbl}: ${d.summary}`
         const isActive = activeInspectorDim === d.id
-        return `<button type="button" class="matrix-cell is-${escapeHtml(d.status)}${isActive ? ' is-active' : ''}" data-jump-dim="${escapeHtml(d.id)}" aria-expanded="${isActive ? 'true' : 'false'}" title="${escapeHtml(titleTxt)}" aria-label="${escapeHtml(titleTxt)}"><i class="matrix-dot" aria-hidden="true"></i><span class="matrix-lbl">${escapeHtml(shortLbl)}</span></button>`
-      })
-      .join('')
+        return element('button', {
+          type: 'button',
+          class: `matrix-cell is-${d.status}${isActive ? ' is-active' : ''}`,
+          'data-jump-dim': d.id,
+          'aria-expanded': isActive ? 'true' : 'false',
+          title: titleTxt,
+          'aria-label': titleTxt,
+        },
+          element('i', { class: 'matrix-dot', 'aria-hidden': 'true' }),
+          element('span', { class: 'matrix-lbl' }, shortLbl),
+        )
+      }))
   }
 
   renderDimInspector(snap)
@@ -657,50 +782,69 @@ function renderDimInspector(snap) {
   if (!insp) return
   if (!activeInspectorDim) {
     insp.hidden = true
-    insp.innerHTML = ''
+    insp.replaceChildren()
     return
   }
   const dim = (snap.dimensions || []).find((d) => d.id === activeInspectorDim)
   if (!dim) {
     insp.hidden = true
-    insp.innerHTML = ''
+    insp.replaceChildren()
     return
   }
 
   const stLbl = dict.dimStatusLabels?.[dim.status] || dim.status
   const dimFindings = (snap.findings || []).filter((f) => f?.dimension === dim.id)
-  let rowsHtmlList = ''
+  let inspectorRows = []
   if (dimFindings.length) {
-    rowsHtmlList = dimFindings
+    inspectorRows = dimFindings
       .slice(0, 3)
       .map((f) => {
         const busyFix = Boolean(f.fixAction && fixingActions.has(f.fixAction))
         const actionBtn =
           f.fixable && f.fixAction
-            ? `<button type="button" class="btn btn-primary btn-compact" data-fix="${escapeHtml(f.fixAction)}" ${busyFix || fixingAll ? 'disabled' : ''}>${escapeHtml(busyFix ? dict.fixing : f.fixLabel || dict.fixDefault)}</button>`
-            : `<button type="button" class="btn btn-ghost btn-compact" data-locate-dim="${escapeHtml(dim.id)}">${escapeHtml(dict.locateCardBtn)}</button>`
-        return `<li class="dim-insp-row"><span class="dim-insp-row-txt" title="${escapeHtml(f.title)}">${escapeHtml(f.summary || f.title)}</span>${actionBtn}</li>`
+            ? element('button', {
+              type: 'button',
+              class: 'btn btn-primary btn-compact',
+              'data-fix': f.fixAction,
+              disabled: busyFix || fixingAll,
+            },
+              busyFix ? dict.fixing : f.fixLabel || dict.fixDefault,
+            )
+            : element('button', { type: 'button', class: 'btn btn-ghost btn-compact', 'data-locate-dim': dim.id },
+              dict.locateCardBtn,
+            )
+        return element('li', { class: 'dim-insp-row' },
+          element('span', { class: 'dim-insp-row-txt', title: f.title }, f.summary || f.title),
+          actionBtn,
+        )
       })
-      .join('')
   } else if (Array.isArray(dim.details) && dim.details.length) {
-    rowsHtmlList = dim.details
+    inspectorRows = dim.details
       .slice(0, 3)
-      .map((line) => `<li class="dim-insp-row"><span class="dim-insp-row-txt" title="${escapeHtml(line)}">${escapeHtml(line)}</span></li>`)
-      .join('')
+      .map((line) => element('li', { class: 'dim-insp-row' }, element('span', { class: 'dim-insp-row-txt', title: line }, line)))
   }
 
   insp.hidden = false
-  insp.innerHTML = `
-    <div class="dim-insp-head">
-      <div class="dim-insp-title-group">
-        <i class="matrix-dot" aria-hidden="true"></i>
-        <span class="dim-insp-title">${escapeHtml(dim.title)}</span>
-        <span class="dim-insp-pill is-${escapeHtml(dim.status)}">${escapeHtml(stLbl)}</span>
-      </div>
-      <button type="button" class="dim-insp-close" data-close-inspector="1" title="${escapeHtml(dict.closeInspectorTitle)}" aria-label="${escapeHtml(dict.closeInspectorTitle)}">×</button>
-    </div>
-    <div class="dim-insp-summary">${escapeHtml(dim.summary)}</div>
-    ${rowsHtmlList ? `<ul class="dim-insp-list">${rowsHtmlList}</ul>` : ''}`
+  replaceContent(insp,
+    element('div', { class: 'dim-insp-head' },
+      element('div', { class: 'dim-insp-title-group' },
+        element('i', { class: 'matrix-dot', 'aria-hidden': 'true' }),
+        element('span', { class: 'dim-insp-title' }, dim.title),
+        element('span', { class: `dim-insp-pill is-${dim.status}` }, stLbl),
+      ),
+      element('button', {
+        type: 'button',
+        class: 'dim-insp-close',
+        'data-close-inspector': '1',
+        title: dict.closeInspectorTitle,
+        'aria-label': dict.closeInspectorTitle,
+      },
+        '×',
+      ),
+    ),
+    element('div', { class: 'dim-insp-summary' }, dim.summary),
+    inspectorRows.length ? element('ul', { class: 'dim-insp-list' }, inspectorRows) : '',
+  )
 }
 
 function renderWorktreeHygiene(snap) {
@@ -718,42 +862,255 @@ function renderWorktreeHygiene(snap) {
   box.hidden = !show
   if (title) title.textContent = show ? dict.wtHygieneTitleCount(rows.length, fmtBytes(bytes)) : dict.wtHygieneTitle
   if (!show) {
-    body.innerHTML = ''
+    body.replaceChildren()
     return
   }
   const safeRows = rows.filter((row) => {
     const cmd = String(row?.command || '')
     return cmd && !cmd.includes('--force') && cmd.startsWith('orca worktree rm --worktree ') && cmd.endsWith(' --delete-branch')
   })
-  const cmdHtml = safeRows
+  const cmdNodes = safeRows
     .slice(0, 8)
     .map((row) => {
       const cmd = String(row.command)
       const label = row.name || row.worktreeId || ''
-      return `<div class="wt-row"><span class="wt-row-name">${escapeHtml(label)}</span><span class="mono wt-row-meta">${escapeHtml(row.mergeKind || '')}</span><button type="button" class="btn btn-compact" data-copy-cmd="${escapeHtml(cmd)}">${escapeHtml(dict.wtHygieneCopyRm)}</button></div>`
+      return element('div', { class: 'wt-row' },
+        element('span', { class: 'wt-row-name' }, label),
+        element('span', { class: 'mono wt-row-meta' }, row.mergeKind || ''),
+        element('button', { type: 'button', class: 'btn btn-compact', 'data-copy-cmd': cmd }, dict.wtHygieneCopyRm),
+      )
     })
-    .join('')
-  const itemHtml = items
+  const itemNodes = items
     .slice(0, 8)
     .map((item) => {
       const wsName = String(item?.worktreeName || item?.displayName || item?.name || '').trim()
       const kind = String(item?.kind || '').trim()
       const cacheLabel = wsName && kind ? `${wsName}/${kind}` : wsName || kind || String(item?.path || '')
-      return `<div class="wt-row"><span class="wt-row-name">${escapeHtml(cacheLabel)}</span><span class="mono wt-row-meta">${escapeHtml(fmtBytes(item.exclusiveBytes))}</span></div>`
+      return element('div', { class: 'wt-row' },
+        element('span', { class: 'wt-row-name' }, cacheLabel),
+        element('span', { class: 'mono wt-row-meta' }, fmtBytes(item.exclusiveBytes)),
+      )
     })
-    .join('')
-  const partialHtml = cache.truncated ? `<p class="wt-note">${escapeHtml(dict.wtHygienePartial)}</p>` : ''
+  const partialNodes = cache.truncated ? element('p', { class: 'wt-note' }, dict.wtHygienePartial) : ''
   const site = String(cache.cleanNest?.site || 'https://cleannest.si')
-  body.innerHTML = `
-    <p class="wt-note">${escapeHtml(dict.wtHygieneNoDelete)}</p>
-    ${cmdHtml}
-    ${itemHtml}
-    ${partialHtml}
-    <div class="wt-row"><button type="button" class="btn btn-compact" data-copy-cmd="${escapeHtml(site)}">${escapeHtml(dict.wtHygieneCleanNest)}</button></div>`
+  replaceContent(body,
+    element('p', { class: 'wt-note' }, dict.wtHygieneNoDelete),
+    cmdNodes,
+    itemNodes,
+    partialNodes,
+    element('div', { class: 'wt-row' },
+      element('button', { type: 'button', class: 'btn btn-compact', 'data-copy-cmd': site },
+        dict.wtHygieneCleanNest,
+      ),
+    ),
+  )
+}
+
+// Authentic brush calligraphy glyph paths extracted via fontTools from
+// Google Fonts "Ma Shan Zheng" (SIL Open Font License 1.1). Offline SVG-only.
+const RANK_BRUSH_GLYPHS = {
+  S: { w: 64.3, h: 100, d: 'M58.3 2.5Q64.3 9.6 64.3 11Q64.3 12.3 63 14Q56.5 21.3 47.9 28.7Q46 30.3 45 30.3Q43.6 30.3 43.6 28.2Q43.6 26.1 45.5 22.5Q47.3 18.9 47.3 18.4Q47.3 17.8 46.8 17.8Q46.4 17.8 45.5 18.1Q29.8 23.7 23.6 35.8Q22.2 38.5 22.2 40.3Q22.2 43.9 27.7 47.1Q28.5 47.6 35.1 51Q48.4 58.2 51.9 62.6Q57.3 69.4 57.3 76Q57.3 78.6 55.9 81.4Q54.5 84.2 52.3 85.6Q29.1 100 11 100Q1.4 100 1.4 91.2Q1.4 88.3 3.3 85.7Q0 83.4 0 80.7Q0 78.1 3.7 75.3Q12.5 68.7 32 68.7Q34 68.7 36.9 70.2Q39.8 71.6 41.6 73.3Q45 71.3 45 69.8Q45 68.3 43.2 66.8Q40.6 64.9 33.5 61.7Q26.5 58.6 24.6 57.5Q18.8 54.2 15.7 48Q12.6 41.8 12.6 34.9Q12.6 28 16.1 22.3Q19.6 16.6 25.9 12.3Q35.5 5.9 49.9 0.5Q51.9 0 52.9 0Q56.1 0 58.3 2.5ZM32.2 78.5Q30.9 78.2 29.1 78.2Q27.3 78.2 22.2 79.8Q17 81.5 17 83.5Q17 84.4 18 84.4Q21.7 84.4 32.2 78.5Z' },
+  A: { w: 81.7, h: 100, d: 'M45.9 51.2Q52.2 22.5 52.2 8.2V4.8Q52.2 2.6 53.3 1.5Q54.4 0.4 55.6 0.2Q56.9 0 60.6 0Q64.2 0 68.3 2.7Q72.4 5.4 72.4 10.1Q72.4 11 71.2 21.4Q70.1 31.7 69.7 47.9Q74.1 46.1 76.7 44.1Q79.4 42.1 80.3 42.1Q81.7 42.1 81.7 44.8Q81.7 47.4 77.7 51.5Q73.7 55.6 69.7 58.2Q69.7 61 69.9 67.2Q70.3 67 71 67Q71.8 67 72.5 67.4Q73.2 67.7 73.8 68.3Q74.4 68.8 75.1 69.8Q75.9 70.7 76.3 71.2Q76.7 71.8 77.3 72.7Q78 73.7 78.1 73.8Q80.4 77.3 80.4 79.3Q80.4 81.3 79.7 83.9Q76.7 91.6 75.6 97.3Q75.1 100 72.5 100Q69.7 100 68.6 98.5Q67.5 97 66.9 96.1Q66.3 95.2 65.9 93.5Q65.4 91.8 65.2 90.9Q64.9 89.9 64.6 87.8Q64.2 85.1 64.1 82.4L64 80.3Q63.5 74.1 62.7 61.4Q59.3 62.6 52.3 62.8Q50.3 72.2 48.1 80Q46 87.8 41.1 92.5Q36.3 97.2 29.3 97.2Q27.2 97.2 24.4 96.5Q7.6 92 1.6 75.4Q0 71.1 0 67.9Q0 60.1 6.5 57.3Q20.5 50.9 33.8 50.9ZM62.2 49.9Q61.7 38.5 61.1 15.2Q60.1 21.1 58 33Q55.8 44.9 54.8 50.9Q59.7 50.4 62.2 49.9ZM42.9 63H34.6Q18.8 63 9.3 65.2Q4 66.2 4 69Q4 71.2 7.5 74.7Q11 78.2 16.6 80.1Q22.2 82 25.9 82Q29.7 82 32.2 80.7Q34.7 79.4 36.2 78Q37.7 76.6 39.1 73.3Q40.9 69.3 42.9 63Z' },
+  B: { w: 62.9, h: 100, d: 'M24.4 14.7Q18.3 14.7 13.9 15.2Q9.6 15.7 6.7 17.1Q3.7 18.4 2.9 18.4Q2.1 18.4 1.6 18.1Q1.1 17.7 0.8 16.9Q0.5 16.1 0.3 15.4Q0.1 14.7 0.1 13.5Q0 12.4 0 11.7V8.1Q0 4.8 1.3 4.8Q1.6 4.8 2.1 5.1Q14.5 0 28 0Q46.7 0 53.7 11.7Q57.7 18.5 57.7 24.7Q57.7 30.8 52.1 36.9Q46.4 42.9 35.9 50.3Q58.1 57.1 62.1 72Q62.9 74.5 62.9 77.3Q62.9 93.1 34.5 98.8Q29.2 100 25.9 100Q22.5 100 20 98.5Q17.5 96.9 17.5 94.5Q17.5 92 19.1 88.8Q18.7 84.4 18.7 77.8Q18.7 71.2 20.3 59.6Q18.9 59.5 18.1 58.5Q17.2 57.6 17.2 56.2Q17.2 54.8 17.7 52.3Q18.1 49.7 18.3 48.8Q18.9 43.7 22.3 41.5Q24 19.1 24.4 14.7ZM45.7 20.9Q45.7 19.1 41.1 16.9Q36.5 14.7 26.1 14.7Q30.3 16.9 30.3 22.4V23.5Q29.6 28.5 29.6 31.8Q29.6 35.1 29.7 36.3Q45.7 24.1 45.7 20.9ZM50.5 79.7Q53.3 78.1 53.3 75.8Q53.3 73.5 51.3 70.9Q45.9 64 32.1 59.9Q30.5 59.3 29.7 59.3Q28.8 59.3 28 59.7Q25.7 72.5 25.6 80.1Q26.7 77.3 29.8 74.9Q32.9 72.5 34.9 72.5Q36.9 72.5 36.9 73.2Q36.9 74.1 33.9 75.1Q30.9 76.1 29.1 78.1Q27.3 80 27.3 83.8Q27.3 87.6 30.9 87.6Q37.6 87.6 50.5 79.7Z' },
+  C: { w: 43.4, h: 100, d: 'M43.4 66.1Q43.4 83.2 30.2 97.1Q27.4 100 22.6 100Q14.6 100 9.5 96Q0 88.8 0 67Q0 52.6 5.8 36.7Q11.6 20.7 20.6 7.5Q21.9 5.9 22.6 5.9Q23.2 5.9 24.1 6.3Q24.9 6.7 25.9 7.3Q26.9 7.8 27.3 7.9V4Q26.5 2.4 26.5 1.2Q26.5 0 27.6 0Q28.6 0 29.8 0.4Q41.4 4.4 41.4 19.4Q41.4 28 37.1 36.9Q35.9 39.3 35 39.3Q34.3 39.3 33 37.2Q28.8 28.5 27.6 14.6Q25.6 14.6 24.7 16.1Q23.7 17.5 21.5 23.7Q13.2 46.2 13.2 69.8Q13.2 82.8 16.1 92.1Q24.7 84 30.9 72.1Q37.2 60.2 40.2 47.6Q43.4 58 43.4 66.1Z' },
+}
+
+const RANK_BRUSH_LAYOUTS = {
+  SSS: [
+    { ch: 'S', tx: 4, ty: 34, rot: -9.5, sc: 0.51 },
+    { ch: 'S', tx: 36, ty: 22, rot: -7.5, sc: 0.59 },
+    { ch: 'S', tx: 71, ty: 8, rot: -5.5, sc: 0.68 },
+  ],
+  SS: [
+    { ch: 'S', tx: 14, ty: 25, rot: -8.5, sc: 0.65 },
+    { ch: 'S', tx: 52, ty: 10, rot: -6, sc: 0.76 },
+  ],
+  S: [{ ch: 'S', tx: 35, ty: 10, rot: -7, sc: 0.82 }],
+  A: [{ ch: 'A', tx: 27, ty: 11, rot: -6.5, sc: 0.8 }],
+  B: [{ ch: 'B', tx: 36, ty: 11, rot: -6.5, sc: 0.8 }],
+  C: [{ ch: 'C', tx: 44, ty: 11, rot: -7, sc: 0.8 }],
+}
+
+function buildRankBrushSvg(grade) {
+  const layout = RANK_BRUSH_LAYOUTS[grade]
+  if (!layout) return null
+  const gradId = `rankBrushGrad-${grade}`
+  const maskId = `rankDryBrushMask-${grade}`
+  const glyphNodes = (isShadow) => layout.map((item) => {
+    const glyph = RANK_BRUSH_GLYPHS[item.ch]
+    const dx = isShadow ? 2.2 : 0
+    const dy = isShadow ? 3.2 : 0
+    return svgElement('path', {
+      d: glyph.d,
+      transform: `translate(${item.tx + dx} ${item.ty + dy}) rotate(${item.rot}) scale(${item.sc})`,
+      fill: isShadow ? 'var(--rank-shadow)' : `url(#${gradId})`,
+      stroke: isShadow ? 'none' : 'var(--rank-stroke)',
+      'stroke-width': isShadow ? '0' : '1.05',
+      'stroke-linejoin': 'round',
+      opacity: isShadow ? '0.84' : '1',
+    })
+  })
+  return svgElement('svg', {
+    class: 'rank-brush-svg',
+    viewBox: '0 0 132 104',
+    width: '102',
+    height: '80',
+    'aria-hidden': 'true',
+  },
+    svgElement('defs', {},
+      svgElement('linearGradient', { id: gradId, x1: '15%', y1: '0%', x2: '85%', y2: '100%' },
+        svgElement('stop', { offset: '0%', 'stop-color': 'var(--rank-s1)' }),
+        svgElement('stop', { offset: '48%', 'stop-color': 'var(--rank-s2)' }),
+        svgElement('stop', { offset: '100%', 'stop-color': 'var(--rank-s3)' }),
+      ),
+      svgElement('mask', { id: maskId },
+        svgElement('rect', { x: '0', y: '0', width: '132', height: '104', fill: '#ffffff' }),
+        // Dry-brush flying-white (feibai) streaks across strokes
+        svgElement('path', { d: 'M8 78 Q56 64 114 38', fill: 'none', stroke: '#000000', 'stroke-width': '1.35', 'stroke-opacity': '0.68', 'stroke-dasharray': '14 6 8 10' }),
+        svgElement('path', { d: 'M18 46 Q68 35 118 16', fill: 'none', stroke: '#000000', 'stroke-width': '1.05', 'stroke-opacity': '0.58', 'stroke-dasharray': '9 9 12 7' }),
+        svgElement('path', { d: 'M24 88 Q74 79 116 62', fill: 'none', stroke: '#000000', 'stroke-width': '0.9', 'stroke-opacity': '0.55', 'stroke-dasharray': '11 8 6 9' }),
+      ),
+    ),
+    // Sweeping dry-ink backdrop slash (non-glow calligraphy momentum)
+    svgElement('path', {
+      d: 'M6 74 Q42 54 122 25 L126 31 Q54 62 12 84 Z',
+      fill: 'var(--rank-trail)',
+    }),
+    // Crisp dark ink emboss shadow layer
+    svgElement('g', { class: 'rank-glyph-shadow' }, ...glyphNodes(true)),
+    // Main calligraphy strokes with dry-brush feibai mask
+    svgElement('g', { class: 'rank-glyph-main', mask: `url(#${maskId})` }, ...glyphNodes(false)),
+    // Subtle ink-splatter droplets near brush exit tips
+    svgElement('circle', { cx: '112', cy: '17', r: '1.7', fill: `url(#${gradId})`, opacity: '0.78' }),
+    svgElement('ellipse', { cx: '118', cy: '23', rx: '1.1', ry: '0.7', transform: 'rotate(-18 118 23)', fill: `url(#${gradId})`, opacity: '0.62' }),
+    svgElement('circle', { cx: '15', cy: '89', r: '1.4', fill: `url(#${gradId})`, opacity: '0.68' }),
+    svgElement('ellipse', { cx: '10', cy: '83', rx: '1.3', ry: '0.65', transform: 'rotate(-24 10 83)', fill: `url(#${gradId})`, opacity: '0.52' }),
+    // Restrained 14x14px vermilion seal chop (hanko) at bottom-right corner
+    svgElement('g', { class: 'rank-seal-chop', transform: 'translate(107 79) rotate(3)' },
+      svgElement('rect', { x: '0.8', y: '0.8', width: '16.4', height: '16.4', rx: '2.2', fill: 'rgba(201, 56, 46, 0.14)', stroke: '#c9382e', 'stroke-width': '1.35' }),
+      svgElement('path', { d: 'M4.8 4.8 H13.2 M9 4.8 V13.4 M5.4 9 H12.6 M5.4 13.2 H8.2 M9.8 13.2 H12.8', fill: 'none', stroke: '#d6453a', 'stroke-width': '1.25', 'stroke-linecap': 'square' }),
+    ),
+  )
+}
+
+function parseMachineTokenTier(rawTier, grade) {
+  const full = String(rawTier || '').trim()
+  if (!full) return { title: '', percentile: '', full: '' }
+  const parts = full.split(/\s*·\s*/)
+  let titlePart = parts[0] || ''
+  const percentile = parts.slice(1).join(' · ').trim()
+  if (grade) {
+    const escaped = grade.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    titlePart = titlePart.replace(new RegExp(`^${escaped}(?:级|-Tier)\\s*`, 'i'), '').trim()
+  }
+  return { title: titlePart || full, percentile, full }
+}
+
+function renderMachineTokenUsage(snap) {
+  const dict = t()
+  const usageBox = $('machineTokenUsage')
+  const badgeStage = $('machineTokenBadgeStage')
+  const main = $('machineTokenMain')
+  const tier = $('machineTokenTier')
+  const bars = $('machineTokenBars')
+  const note = $('machineTokenNote')
+  const status = $('machineTokenStatus')
+  const gradeScale = $('machineTokenGradeScale')
+  if (!main || !tier || !bars || !note || !status || !gradeScale) return
+  const setStagePlaceholder = (label) => {
+    if (usageBox) usageBox.dataset.grade = 'none'
+    if (badgeStage) {
+      badgeStage.dataset.grade = 'none'
+      badgeStage.setAttribute('aria-label', label)
+      replaceContent(badgeStage, element('span', { class: 'rank-badge-placeholder' }, '--'))
+    }
+  }
+  const usage = snap?.telemetry?.machineTokenUsage
+  if (!usage) {
+    setStagePlaceholder(dict.machineTokenLoading)
+    main.textContent = dict.machineTokenLoading
+    tier.textContent = ''
+    tier.setAttribute('aria-label', '')
+    gradeScale.textContent = ''
+    bars.textContent = ''
+    note.textContent = ''
+    status.textContent = ''
+    return
+  }
+  if (usage.status === 'error') {
+    setStagePlaceholder(dict.machineTokenError)
+    main.textContent = dict.machineTokenError
+    tier.textContent = ''
+    tier.setAttribute('aria-label', '')
+    gradeScale.textContent = ''
+    bars.textContent = ''
+    note.textContent = ''
+    status.textContent = ''
+    return
+  }
+  if (usage.status === 'empty') {
+    setStagePlaceholder(dict.machineTokenEmpty)
+    main.textContent = dict.machineTokenEmpty
+    tier.textContent = ''
+    tier.setAttribute('aria-label', '')
+    gradeScale.textContent = ''
+    bars.textContent = ''
+    note.textContent = usage.note?.[currentLang] || dict.machineTokenNote
+    status.textContent = ''
+    return
+  }
+  const monthly = Number(usage.monthlyTokens || 0)
+  const value = currentLang === 'zh'
+    ? monthly < 1e8 ? `${(monthly / 1e4).toFixed(1)} 万/月` : `${(monthly / 1e8).toFixed(1)} 亿/月`
+    : monthly >= 1e9 ? `${(monthly / 1e9).toFixed(1)}B/mo` : `${(monthly / 1e6).toFixed(1)}M/mo`
+  const peak = Number(usage.peakDailyTokens || 0)
+  const peakDate = usage.peakDailyDate ? String(usage.peakDailyDate) : ''
+  let peakText = ''
+  if (peak > 0) {
+    peakText = currentLang === 'zh'
+      ? peak < 1e7 ? `高峰 ${(peak / 1e4).toFixed(0)} 万/天` : `高峰 ${(peak / 1e8).toFixed(1)} 亿/天`
+      : peak < 1e8 ? `Peak ${(peak / 1e6).toFixed(0)}M/d` : `Peak ${(peak / 1e9).toFixed(2)}B/d`
+  }
+  const grade = String(usage.grade || '')
+  const rawTier = usage.tier?.[currentLang] || ''
+  const parsedTier = parseMachineTokenTier(rawTier, grade)
+  const activeGrade = RANK_BRUSH_LAYOUTS[grade] ? grade : 'none'
+  if (usageBox) usageBox.dataset.grade = activeGrade
+  if (badgeStage) {
+    badgeStage.dataset.grade = activeGrade
+    badgeStage.setAttribute('aria-label', rawTier ? `${grade} · ${rawTier}` : grade)
+    const brushSvg = buildRankBrushSvg(grade)
+    replaceContent(badgeStage, brushSvg || element('span', { class: 'rank-badge-placeholder' }, grade || '--'))
+  }
+  tier.setAttribute('aria-label', parsedTier.full)
+  replaceContent(tier,
+    element('span', { class: 'rank-title' }, parsedTier.title),
+    parsedTier.percentile ? element('span', { class: 'rank-pct' }, parsedTier.percentile) : '',
+  )
+  replaceContent(main,
+    element('span', { class: 'machine-token-monthly' }, value),
+    peakText ? element('span', { class: 'machine-token-peak', title: peakDate ? `Peak date ${peakDate}` : '' }, peakText) : '',
+  )
+  const thresholds = currentLang === 'zh'
+    ? { SSS: '≥300亿/月', SS: '80–300亿/月', S: '15–80亿/月', A: '3–15亿/月', B: '0.5–3亿/月', C: '<0.5亿/月' }
+    : { SSS: '≥30B/mo', SS: '8B–30B/mo', S: '1.5B–8B/mo', A: '300M–1.5B/mo', B: '50M–300M/mo', C: '<50M/mo' }
+  replaceContent(gradeScale, ...(Array.isArray(usage.gradeScale) ? usage.gradeScale : ['SSS', 'SS', 'S', 'A', 'B', 'C']).map((g) =>
+    element('span', { class: `machine-token-grade${g === grade ? ' is-active' : ''}`, title: `${g}: ${thresholds[g] || ''}` }, g)))
+  const total = Math.max(1, Number(usage.totalTokens || 0))
+  const names = dict.machineTokenEngineNames || {}
+  replaceContent(bars, ...(Array.isArray(usage.engines) ? usage.engines : []).filter((e) => Number(e.totalTokens) > 0).map((e) => {
+    const pct = Math.max(1, Math.round(Number(e.totalTokens) / total * 100))
+    return element('span', { class: 'machine-token-bar', title: `${names[e.id] || e.id} ${pct}%` },
+      element('i', { style: `width:${pct}%` }), element('b', {}, `${names[e.id] || e.id} ${pct}%`))
+  }))
+  status.textContent = usage.partial ? dict.machineTokenPartial : `${dict.machineTokenDays(Number(usage.activeSpanDays || 0).toFixed(1))} · ${dict.machineTokenTotal(Number(usage.totalTokens || 0).toLocaleString())}`
+  const rawNote = `${usage.note?.[currentLang] || dict.machineTokenNote}${usage.samplePeriodShort ? ` · ${dict.machineTokenShortSample}` : ''}`
+  note.textContent = rawNote.replace(/\bglobal AI devs\b/g, 'global\u00a0AI\u00a0devs')
 }
 
 function renderHeroPod(snap) {
   const dict = t()
+  renderMachineTokenUsage(snap)
   const opt = snap.telemetry?.optimizer
   const us = snap.telemetry?.usageStats
   const trend = snap.telemetry?.trend
@@ -764,7 +1121,7 @@ function renderHeroPod(snap) {
   if (levEl && workSubEl) {
     if (us && (Number(us.agentTimeMs) > 0 || Number(us.totalAgentsSpawned) > 0)) {
       const ratio = typeof us.parallelRatio === 'number' && us.parallelRatio > 0 ? us.parallelRatio.toFixed(1) : ''
-      levEl.innerHTML = ratio ? `${escapeHtml(ratio)}<small>×</small>` : '--'
+      replaceContent(levEl, ratio ? [ratio, element('small', {}, '×')] : '--')
       workSubEl.textContent = dict.heroWorktime(
         fmtWorktimeSpan(us.humanTimeMs, currentLang),
         fmtWorktimeSpan(us.agentTimeMs, currentLang),
@@ -778,7 +1135,7 @@ function renderHeroPod(snap) {
   const scoreEl = $('optimizerScorePill')
   if (scoreEl) {
     const score = opt?.score ?? '--'
-    scoreEl.innerHTML = `${escapeHtml(String(score))}<small>/100</small>`
+    replaceContent(scoreEl, String(score), element('small', {}, '/100'))
     scoreEl.dataset.level = opt?.level || 'moderate'
   }
 
@@ -800,20 +1157,20 @@ function renderHeroPod(snap) {
     const ratioStr = typeof us?.parallelRatio === 'number' && us.parallelRatio > 0 ? us.parallelRatio.toFixed(1) : ''
     const spawnedStr = Number(us?.totalAgentsSpawned || 0).toLocaleString()
     const prsStr = Number(us?.totalPRsCreated || 0).toLocaleString()
-    const tipAttr = us
-      ? ` title="${escapeHtml(dict.heroScaleTip(us.sinceText || '--', hHours, aHours, ratioStr, spawnedStr, prsStr))}"`
-      : ''
+    const tip = us ? dict.heroScaleTip(us.sinceText || '--', hHours, aHours, ratioStr, spawnedStr, prsStr) : null
 
     if (currentSkin === 'carbon') {
       const humanTicks = agentMs > 0 ? Math.max(1, Math.min(20, Math.round(share * 24))) : 4
       const ticks = Array.from({ length: 24 }, (_, idx) => {
         const cls = idx < humanTicks ? 'is-human' : 'is-ai'
-        return `<i class="gold-tick ${cls}"></i>`
-      }).join('')
-      scaleWrap.innerHTML = `<div class="gold-ruler"${tipAttr}>${ticks}</div>`
+        return element('i', { class: `gold-tick ${cls}` })
+      })
+      replaceContent(scaleWrap, element('div', { class: 'gold-ruler', title: tip }, ticks))
     } else {
       const knobPct = Math.round(share * 100)
-      scaleWrap.innerHTML = `<div class="pearl-track"${tipAttr}><div class="pearl-knob" style="left:${knobPct}%"></div></div>`
+      replaceContent(scaleWrap, element('div', { class: 'pearl-track', title: tip },
+        element('div', { class: 'pearl-knob', style: `left:${knobPct}%` }),
+      ))
     }
   }
 
@@ -855,12 +1212,17 @@ function getConsultedRecord(snap, findingId) {
   return localConsultedFindings.get(findingId) || null
 }
 
+function isManualPerItemAction(action) {
+  const act = String(action || '')
+  return act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')
+}
+
 function isBatchAutoFixable(f) {
-  return Boolean(f && f.fixable && f.fixAction && !String(f.fixAction).startsWith('rerun_automation:'))
+  return Boolean(f && f.fixable && f.fixAction && !isManualPerItemAction(f.fixAction))
 }
 
 function isDismissibleFinding(f) {
-  return Boolean(f && f.id && (!f.fixable || String(f.fixAction || '').startsWith('rerun_automation:')))
+  return Boolean(f && f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || isManualPerItemAction(f.fixAction)))
 }
 
 function groupFindings(findings) {
@@ -918,6 +1280,7 @@ function triageFindings(snap) {
     }
   }
   for (const a of snap.telemetry?.optimizer?.autoActions || []) {
+    if (a.action === 'run_workspace_cleanup:auto') continue
     autoItems.push({ kind: 'optimize', label: a.title, action: a.action })
   }
   return { autoItems, you, later }
@@ -946,53 +1309,70 @@ function summarizeAutoItems(autoItems, dict) {
   })
 }
 
-function fixButtonHtml(f) {
+function renderFixButton(f) {
   const dict = t()
   const actionKey = f.fixAction || ''
   if (!f.fixable || !actionKey) return ''
   const isFixing = fixingActions.has(actionKey)
   const failMsg = failedFixMessages.get(actionKey)
   const label = isFixing ? dict.fixing : failMsg ? dict.retryFix : f.fixLabel || dict.fixDefault
-  return `<button type="button" class="btn btn-primary" data-fix="${escapeHtml(actionKey)}" ${isFixing ? 'disabled' : ''}>${escapeHtml(label)}</button>`
+  return element('button', { type: 'button', class: 'btn btn-primary', 'data-fix': actionKey, disabled: isFixing }, label)
 }
 
-function consultActionsHtml(f, snap) {
+function renderConsultActions(f, snap) {
   const dict = t()
   const isConsultingThis = consultingFindings.has(f.id)
   const consultFailMsg = failedConsultMessages.get(f.id) || ''
   const consulted = getConsultedRecord(snap, f.id)
   const isConfirmingReconsult = confirmReconsultFindingId === f.id
-  let actionHtml = ''
-  let confirmHtml = ''
+  let actionNodes = ''
+  let confirmNodes = ''
   if (isConsultingThis) {
-    actionHtml = `<button type="button" class="btn btn-ghost" data-consult-finding="${escapeHtml(f.id)}" disabled>${escapeHtml(dict.consultFindingBusy)}</button>`
+    actionNodes = element('button', { type: 'button', class: 'btn btn-ghost', 'data-consult-finding': f.id, disabled: true },
+      dict.consultFindingBusy,
+    )
   } else if (consulted) {
     const hhmm = formatClockHHMM(consulted.dispatchedAt)
     const botName = consulted.targetBot || 'bot'
     const badgeText = hhmm ? dict.consultDispatched(botName, hhmm) : dict.consultDispatchedNoTime(botName)
     const isOpeningThis = Boolean(consulted.chatId) && openingConsultChatId === consulted.chatId
-    const openBtnHtml = consulted.chatId
-      ? `<button type="button" class="btn" data-open-consult-bot="${escapeHtml(botName)}" data-open-consult-chat="${escapeHtml(consulted.chatId)}" ${isOpeningThis ? 'disabled' : ''}>${escapeHtml(isOpeningThis ? dict.openingConsultChatBtn : dict.openConsultChatBtn)}</button>`
+    const openBtnNodes = consulted.chatId
+      ? element('button', {
+        type: 'button',
+        class: 'btn',
+        'data-open-consult-bot': botName,
+        'data-open-consult-chat': consulted.chatId,
+        disabled: isOpeningThis,
+      },
+        isOpeningThis ? dict.openingConsultChatBtn : dict.openConsultChatBtn,
+      )
       : ''
-    const reconsultArmHtml = isConfirmingReconsult
+    const reconsultArmNodes = isConfirmingReconsult
       ? ''
-      : `<button type="button" class="btn btn-ghost" data-reconsult-arm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultBtn)}</button>`
-    actionHtml = `<span class="consult-dispatched-badge" title="${escapeHtml(consulted.subject || badgeText)}">${escapeHtml(badgeText)}</span>${openBtnHtml}${reconsultArmHtml}`
+      : element('button', { type: 'button', class: 'btn btn-ghost', 'data-reconsult-arm': f.id }, dict.reconsultBtn)
+    actionNodes = [
+      element('span', { class: 'consult-dispatched-badge', title: consulted.subject || badgeText }, badgeText),
+      openBtnNodes,
+      reconsultArmNodes,
+    ]
     if (isConfirmingReconsult) {
-      confirmHtml = `
-        <div class="finding-reconsult-confirm">
-          <p>${escapeHtml(dict.reconsultConfirmMsg(botName))}</p>
-          <div class="opt-tune-actions">
-            <button type="button" class="btn btn-warn-confirm" data-reconsult-confirm="${escapeHtml(f.id)}">${escapeHtml(dict.reconsultConfirmBtn)}</button>
-            <button type="button" class="btn btn-ghost" data-reconsult-cancel="1">${escapeHtml(dict.reconsultCancelBtn)}</button>
-          </div>
-        </div>`
+      confirmNodes = element('div', { class: 'finding-reconsult-confirm' },
+        element('p', {}, dict.reconsultConfirmMsg(botName)),
+        element('div', { class: 'opt-tune-actions' },
+          element('button', { type: 'button', class: 'btn btn-warn-confirm', 'data-reconsult-confirm': f.id },
+            dict.reconsultConfirmBtn,
+          ),
+          element('button', { type: 'button', class: 'btn btn-ghost', 'data-reconsult-cancel': '1' },
+            dict.reconsultCancelBtn,
+          ),
+        ),
+      )
     }
   } else {
     const consultLabel = consultFailMsg ? dict.retryConsult : dict.consultFinding
-    actionHtml = `<button type="button" class="btn btn-ghost" data-consult-finding="${escapeHtml(f.id)}">${escapeHtml(consultLabel)}</button>`
+    actionNodes = element('button', { type: 'button', class: 'btn btn-ghost', 'data-consult-finding': f.id }, consultLabel)
   }
-  return { actionHtml, confirmHtml, consultFailMsg }
+  return { actionNodes, confirmNodes, consultFailMsg }
 }
 
 function renderAutoTier(tri, dismissedCount) {
@@ -1006,43 +1386,49 @@ function renderAutoTier(tri, dismissedCount) {
     : currentSkin === 'carbon'
       ? dict.healBtnCarbon(tri.autoItems.length)
       : dict.healBtnObsidian(tri.autoItems.length)
-  const subHtml =
+  const subNodes =
     dismissedCount > 0
-      ? `${escapeHtml(dict.healSubBase || dict.healSub(0))} · <button type="button" class="hud-restore-link" data-restore-dismissed="1" title="${escapeHtml(dict.restoreTitle)}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.ledIgnored(dismissedCount))} ↺</button>`
-      : escapeHtml(dict.healSub(0))
-  return `
-    <div class="heal-strip-shell">
-      <div class="heal-strip">
-        <div class="heal-copy">
-          <div class="heal-title" title="${escapeHtml(lines.join(' · '))}">${escapeHtml(headline)}</div>
-          <div class="heal-sub">${subHtml}</div>
-        </div>
-        <button type="button" class="btn-heal" data-fix-all="1" ${busy ? 'disabled' : ''}>${escapeHtml(btnText)}</button>
-      </div>
-    </div>`
+      ? [
+        dict.healSubBase || dict.healSub(0),
+        ' · ',
+        element('button', {
+          type: 'button',
+          class: 'hud-restore-link',
+          'data-restore-dismissed': '1',
+          title: dict.restoreTitle,
+          disabled: dismissBusy,
+        },
+          dict.ledIgnored(dismissedCount),
+          ' ↺',
+        ),
+      ]
+      : dict.healSub(0)
+  return element('div', { class: 'heal-strip' },
+    element('div', { class: 'heal-copy' },
+      element('div', { class: 'heal-title', title: lines.join(' · ') }, headline),
+      element('div', { class: 'heal-sub' }, subNodes),
+    ),
+    element('button', { type: 'button', class: 'btn-heal', 'data-fix-all': '1', disabled: busy }, btnText),
+  )
 }
 
-function rowsHtml(g, maxRows) {
+function renderRows(g, maxRows) {
   const dict = t()
   const rows = g.items.slice(0, maxRows)
   const rest = g.items.length - rows.length
-  return `
-    <ul class="tri-rows">
-      ${rows
-        .map((f) => {
-          const isErr = f.severity === 'error'
-          const m = f.metric
-          const size = m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0 ? dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)) : ''
-          return `
-            <li class="tri-row">
-              <i class="tri-dot ${isErr ? 'is-err' : 'is-warn'}" aria-hidden="true"></i>
-              <span class="tri-row-text">${escapeHtml(f.summary || f.title)}</span>
-              ${size ? `<span class="tri-row-size">${escapeHtml(size)}</span>` : ''}
-            </li>`
-        })
-        .join('')}
-      ${rest > 0 ? `<li class="tri-row"><span class="tri-row-text">${escapeHtml(dict.moreRows(rest))}</span></li>` : ''}
-    </ul>`
+  return element('ul', { class: 'tri-rows' },
+    rows.map((f) => {
+      const isErr = f.severity === 'error'
+      const m = f.metric
+      const size = m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0 ? dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)) : ''
+      return element('li', { class: 'tri-row' },
+        element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
+        element('span', { class: 'tri-row-text' }, f.summary || f.title),
+        size ? element('span', { class: 'tri-row-size' }, size) : '',
+      )
+    }),
+    rest > 0 ? element('li', { class: 'tri-row' }, element('span', { class: 'tri-row-text' }, dict.moreRows(rest))) : '',
+  )
 }
 
 function copyCommandsOf(g) {
@@ -1058,40 +1444,77 @@ function copyCommandsOf(g) {
   return out
 }
 
-function detailsHtml(g, snap, label, openByDefault) {
+function hasFrontHandoffButtons(g) {
+  return g.items.length === 1 && String(g.lead?.fixAction || '').startsWith('open_clean_tab:')
+}
+
+function compactCopyLabel(rawLabel) {
+  const full = String(rawLabel || '').trim()
+  if (!full) return ''
+  // Keep compact button copy inside 380px action row while preserving full label in title
+  if (/^复制交接提示\s*[（(]HANDOFF\.md[）)]$/i.test(full)) return '复制交接提示'
+  if (/^Copy\s+HANDOFF(?:\.md)?\s+Prompt$/i.test(full)) return 'Copy Handoff'
+  return full
+}
+
+function renderCopyButtons(g, compact = false) {
+  const dict = t()
+  return copyCommandsOf(g).map((cmd) => {
+    const fullLabel = cmd.label || dict.cmdCopied
+    const text = compact ? compactCopyLabel(fullLabel) : fullLabel
+    const attrs = { type: 'button', class: 'btn', 'data-copy-cmd': cmd.text }
+    if (fullLabel) attrs.title = fullLabel
+    return element('button', attrs, text)
+  })
+}
+
+function renderQuickHandoffActions(g, isOpen, moreLabel) {
+  if (!hasFrontHandoffButtons(g)) return ''
+  const combined = [renderFixButton(g.lead), ...renderCopyButtons(g, true)].filter(Boolean)
+  if (!combined.length) return ''
+  const moreToggle = moreLabel
+    ? element('button', {
+      type: 'button',
+      class: 'tri-more-btn',
+      'data-toggle-more': g.key,
+      'aria-expanded': isOpen ? 'true' : 'false',
+    }, `${moreLabel} ${isOpen ? '▴' : '▾'}`)
+    : ''
+  return element('div', { class: 'tri-action-row' },
+    element('div', { class: 'tri-quick-actions' }, combined),
+    moreToggle,
+  )
+}
+
+function renderDetails(g, snap, label, openByDefault, hasInlineTrigger = false) {
   const dict = t()
   const steps = mergeGroupSteps(g.items)
   const issueDraft = g.items.map((f) => f.issueDraft).find((d) => d && d.title && d.body)
-  const consult = consultActionsHtml(g.lead, snap)
+  const consult = renderConsultActions(g.lead, snap)
   const failHint = consult.consultFailMsg
-    ? `<span class="finding-fail-hint">${escapeHtml(dict.lastConsultFailed(consult.consultFailMsg))}</span>`
+    ? element('span', { class: 'finding-fail-hint' }, dict.lastConsultFailed(consult.consultFailMsg))
     : ''
-  const copyCmdBtns = copyCommandsOf(g)
-    .map(
-      (cmd) =>
-        `<button type="button" class="btn" data-copy-cmd="${escapeHtml(cmd.text)}">${escapeHtml(cmd.label || dict.cmdCopied)}</button>`,
-    )
-    .join('')
   const buttons = [
-    copyCmdBtns,
-    steps.length > 1 ? `<button type="button" class="btn" data-copy-steps="${escapeHtml(g.key)}">${escapeHtml(dict.copySteps)}</button>` : '',
-    issueDraft ? `<button type="button" class="btn" data-copy-issue="${escapeHtml(g.key)}">${escapeHtml(dict.copyIssue)}</button>` : '',
-    consult.actionHtml,
-  ]
-    .filter(Boolean)
-    .join('')
-  return `
-    <details class="tri-more" data-more-key="${escapeHtml(g.key)}" ${openByDefault ? 'open' : ''}>
-      <summary>${escapeHtml(label)}</summary>
-      ${steps.length ? `<ol class="tri-steps">${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>` : ''}
-      <details class="finding-evidence-fold">
-        <summary>${escapeHtml(dict.evidenceTitle)}</summary>
-        ${g.items.map((f) => `<p class="finding-evidence">${escapeHtml(f.evidence)}</p>`).join('')}
-      </details>
-      ${failHint}
-      <div class="finding-actions">${buttons}</div>
-      ${consult.confirmHtml}
-    </details>`
+    hasFrontHandoffButtons(g) ? [] : renderCopyButtons(g),
+    steps.length > 1 ? element('button', { type: 'button', class: 'btn', 'data-copy-steps': g.key }, dict.copySteps) : '',
+    issueDraft ? element('button', { type: 'button', class: 'btn', 'data-copy-issue': g.key }, dict.copyIssue) : '',
+    consult.actionNodes,
+  ].filter(Boolean)
+  return element('details', {
+    class: `tri-more${hasInlineTrigger ? ' has-inline-trigger' : ''}`,
+    'data-more-key': g.key,
+    open: openByDefault,
+  },
+    element('summary', {}, hasInlineTrigger ? label : `${label} ▾`),
+    steps.length ? element('ol', { class: 'tri-steps' }, steps.map((s) => element('li', {}, s))) : '',
+    element('details', { class: 'finding-evidence-fold' },
+      element('summary', {}, dict.evidenceTitle),
+      g.items.map((f) => element('p', { class: 'finding-evidence' }, f.evidence)),
+    ),
+    failHint,
+    element('div', { class: 'finding-actions' }, buttons),
+    consult.confirmNodes,
+  )
 }
 
 function groupTitleOf(g) {
@@ -1100,14 +1523,16 @@ function groupTitleOf(g) {
   return g.lead.title
 }
 
-function dismissBtnHtml(g) {
+function renderDismissButton(g) {
   const dict = t()
   const ids = g.items.filter(isDismissibleFinding).map((f) => f.id)
   if (!ids.length) return ''
-  return `<button type="button" class="btn btn-ghost" data-dismiss-ids="${escapeHtml(ids.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissBtn)}</button>`
+  return element('button', { type: 'button', class: 'btn btn-ghost', 'data-dismiss-ids': ids.join(','), disabled: dismissBusy },
+    dict.dismissBtn,
+  )
 }
 
-function lostReplyHtml(g) {
+function renderLostReply(g) {
   const dict = t()
   const lost = g.lead && g.lead.lostReply
   if (!lost || !lost.latest) return ''
@@ -1115,28 +1540,32 @@ function lostReplyHtml(g) {
   if (!Number.isFinite(kb)) return ''
   const bot = String(lost.latest.botName || g.lead.botName || '')
   const count = Number(lost.missingReplyCount || 1)
-  return `<p class="tri-hint">${escapeHtml(dict.lostReplyLine(bot, count, kb.toFixed(1)))}</p>`
+  return element('p', { class: 'tri-hint' }, dict.lostReplyLine(bot, count, kb.toFixed(1)))
 }
 
 function renderYouCard(g, snap) {
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
   const m = g.items.length === 1 ? g.lead.metric : null
-  const metricLine =
+  const quotaPill =
     m && Number(m.currentKb) > 0 && Number(m.limitKb) > 0
-      ? `<span class="tri-single-metric">${escapeHtml(dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb)))}</span>`
+      ? element('div', { class: 'tri-quota-row' },
+        element('span', { class: 'tri-quota-pill' }, dict.rowLimit(fmtKb(m.currentKb), fmtKb(m.limitKb))),
+      )
       : ''
-  return `
-    <article class="tri-card is-you" data-dim="${escapeHtml(g.lead.dimension || '')}">
-      <div class="tri-card-top">
-        <h3 class="tri-title">${escapeHtml(groupTitleOf(g))}</h3>
-        ${dismissBtnHtml(g)}
-      </div>
-      ${g.lead.hint || metricLine ? `<p class="tri-hint">${escapeHtml(g.lead.hint || '')}${metricLine}</p>` : ''}
-      ${g.items.length === 1 ? lostReplyHtml(g) : ''}
-      ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
-      ${detailsHtml(g, snap, dict.more, isOpen)}
-    </article>`
+  const frontHandoff = hasFrontHandoffButtons(g)
+  return element('article', { class: 'tri-card is-you', 'data-dim': g.lead.dimension || '' },
+    element('div', { class: 'tri-card-top' },
+      element('h3', { class: 'tri-title' }, groupTitleOf(g)),
+      renderDismissButton(g),
+    ),
+    quotaPill,
+    g.lead.hint ? element('p', { class: 'tri-hint' }, g.lead.hint) : '',
+    frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
+    g.items.length === 1 ? renderLostReply(g) : '',
+    g.items.length > 1 ? renderRows(g, 4) : '',
+    renderDetails(g, snap, dict.more, isOpen, frontHandoff),
+  )
 }
 
 function renderLaterTier(tri, snap) {
@@ -1147,72 +1576,105 @@ function renderLaterTier(tri, snap) {
   const tierOpen = laterTierUserPref !== null ? laterTierUserPref : defaultOpen
   lastRenderedLaterOpen = tierOpen
   const allDismissIds = tri.later.flatMap((g) => g.items.filter(isDismissibleFinding).map((f) => f.id))
-  const dismissAllHtml =
+  const dismissAllNodes =
     allDismissIds.length > 1
-      ? `<button type="button" class="btn-link tier-dismiss-all" data-dismiss-ids="${escapeHtml(allDismissIds.join(','))}" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.dismissAllBtn)}</button>`
+      ? element('button', {
+        type: 'button',
+        class: 'btn-link tier-dismiss-all',
+        'data-dismiss-ids': allDismissIds.join(','),
+        disabled: dismissBusy,
+      },
+        dict.dismissAllBtn,
+      )
       : ''
   const items = tri.later
     .map((g) => {
       const isOpen = openMoreKeys.has(g.key)
       const oneLine = g.lead.hint || g.lead.summary || ''
-      const fixHtml = g.items.length === 1 && g.lead.fixable && g.lead.fixAction ? fixButtonHtml(g.lead) : ''
-      return `
-        <div class="tri-later-item" data-dim="${escapeHtml(g.lead.dimension || '')}">
-          <div class="tri-later-head">
-            <span class="tri-later-title">${escapeHtml(groupTitleOf(g))}</span>
-            <span class="tri-later-actions">${fixHtml}${dismissBtnHtml(g)}</span>
-          </div>
-          ${oneLine ? `<p class="tri-hint is-muted">${escapeHtml(oneLine)}</p>` : ''}
-          ${g.items.length === 1 ? lostReplyHtml(g) : ''}
-          ${g.items.length > 1 ? rowsHtml(g, 4) : ''}
-          ${detailsHtml(g, snap, dict.more, isOpen)}
-        </div>`
+      const frontHandoff = hasFrontHandoffButtons(g)
+      const fixNodes = !frontHandoff && g.items.length === 1 && g.lead.fixable && g.lead.fixAction ? renderFixButton(g.lead) : ''
+      return element('div', { class: 'tri-later-item', 'data-dim': g.lead.dimension || '' },
+        element('div', { class: 'tri-later-head' },
+          element('span', { class: 'tri-later-title' }, groupTitleOf(g)),
+          element('span', { class: 'tri-later-actions' }, fixNodes, renderDismissButton(g)),
+        ),
+        oneLine ? element('p', { class: 'tri-hint is-muted' }, oneLine) : '',
+        frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
+        g.items.length === 1 ? renderLostReply(g) : '',
+        g.items.length > 1 ? renderRows(g, 4) : '',
+        renderDetails(g, snap, dict.more, isOpen, frontHandoff),
+      )
     })
-    .join('')
-  return `
-    <details class="tier-later" ${tierOpen ? 'open' : ''}>
-      <summary class="tier-later-summary"><span>${escapeHtml(dict.tierLater(laterItemCount))}</span>${dismissAllHtml}</summary>
-      <div class="tier-later-body">${items}</div>
-    </details>`
+  return element('details', { class: 'tier-later', open: tierOpen },
+    element('summary', { class: 'tier-later-summary' },
+      element('span', {}, dict.tierLater(laterItemCount)),
+      dismissAllNodes,
+    ),
+    element('div', { class: 'tier-later-body' }, items),
+  )
 }
 
 function renderDismissedFooter(count) {
   const dict = t()
   if (!count) return ''
-  return `
-    <div class="dismissed-bar">
-      <span>${escapeHtml(dict.dismissedBar(count))}</span>
-      <button type="button" class="btn-link" data-restore-dismissed="1" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(dict.restoreDismissedBtn)}</button>
-    </div>`
+  return element('div', { class: 'dismissed-bar' },
+    element('span', {}, dict.dismissedBar(count)),
+    element('button', { type: 'button', class: 'btn-link', 'data-restore-dismissed': '1', disabled: dismissBusy },
+      dict.restoreDismissedBtn,
+    ),
+  )
 }
 
 function renderFindings(snap) {
   const dict = t()
   const listEl = $('findingsBody')
   if (!listEl) return
+  const batchBar = $('batchOptimizeBar')
+  const bentoGrid = $('maintenanceBentoGrid')
   const dismissedCount = Number(snap.dismissedCount) || 0
   const tri = triageFindings(snap)
+  const autoNode = renderAutoTier(tri, dismissedCount)
+  const hasBatch = Boolean(autoNode)
+
+  if (batchBar) {
+    batchBar.hidden = !hasBatch
+    if (hasBatch) replaceContent(batchBar, autoNode)
+    else batchBar.replaceChildren()
+  }
+  if (bentoGrid) {
+    bentoGrid.dataset.paired = hasBatch ? 'true' : 'false'
+  }
+  if (typeof renderAutoSlim === 'function') {
+    renderAutoSlim(snap)
+  }
 
   if (!tri.autoItems.length && !tri.you.length && !tri.later.length) {
+    const partial = snap.dimensions?.find((d) => d.homeChatScan === 'incomplete')
+    if (partial) {
+      replaceContent(listEl, element('p', { class: 'empty-note' }, partial.summary), renderDismissedFooter(dismissedCount))
+      return
+    }
     const restoreBtn =
       dismissedCount > 0
-        ? `<button type="button" class="btn-link" data-restore-dismissed="1" ${dismissBusy ? 'disabled' : ''}>${escapeHtml(`${dict.dismissedBar(dismissedCount)} · ${dict.restoreDismissedBtn}`)}</button>`
+        ? element('button', { type: 'button', class: 'btn-link', 'data-restore-dismissed': '1', disabled: dismissBusy },
+          `${dict.dismissedBar(dismissedCount)} · ${dict.restoreDismissedBtn}`,
+        )
         : ''
-    listEl.innerHTML = `
-      <div class="nominal-ribbon">
-        <span><strong>✦</strong> ${escapeHtml(dict.nominalLine)}</span>
-        ${restoreBtn}
-      </div>`
+    replaceContent(listEl, element('div', { class: 'nominal-ribbon' },
+      element('span', {}, element('strong', {}, '✦'), ' ', dict.nominalLine),
+      restoreBtn,
+    ))
     return
   }
 
-  const youHtml = tri.you.length ? `<div class="tier-you">${tri.you.map((g) => renderYouCard(g, snap)).join('')}</div>` : ''
+  const youNodes = tri.you.length ? element('div', { class: 'tier-you' }, tri.you.map((g) => renderYouCard(g, snap))) : ''
   const showSeparateFooter = !tri.autoItems.length && dismissedCount > 0
-  listEl.innerHTML =
-    renderAutoTier(tri, dismissedCount) +
-    youHtml +
-    renderLaterTier(tri, snap) +
-    (showSeparateFooter ? renderDismissedFooter(dismissedCount) : '')
+  replaceContent(listEl,
+    batchBar ? '' : autoNode,
+    youNodes,
+    renderLaterTier(tri, snap),
+    showSeparateFooter ? renderDismissedFooter(dismissedCount) : '',
+  )
 }
 
 function renderVitalsBand(snap) {
@@ -1241,16 +1703,19 @@ function renderVitalsBand(snap) {
   if (cnPromo) {
     if (!cnInstalled) {
       cnPromo.hidden = false
-      cnPromo.innerHTML = `
-        <div class="cn-promo-title">${escapeHtml(dict.cnPromoTitle)}</div>
-        <div class="cn-promo-desc">${escapeHtml(dict.cnPromoDesc)}</div>
-        <div class="cn-promo-actions">
-          <button type="button" class="btn btn-primary" data-cn-action="brew">${escapeHtml(dict.cnCopyBrew)}</button>
-          <button type="button" class="btn" data-cn-action="repo">${escapeHtml(dict.cnOpenRepo)}</button>
-        </div>`
+      replaceContent(cnPromo,
+        element('div', { class: 'cn-promo-title' }, dict.cnPromoTitle),
+        element('div', { class: 'cn-promo-desc' }, dict.cnPromoDesc),
+        element('div', { class: 'cn-promo-actions' },
+          element('button', { type: 'button', class: 'btn btn-primary', 'data-cn-action': 'brew' },
+            dict.cnCopyBrew,
+          ),
+          element('button', { type: 'button', class: 'btn', 'data-cn-action': 'repo' }, dict.cnOpenRepo),
+        ),
+      )
     } else {
       cnPromo.hidden = true
-      cnPromo.innerHTML = ''
+      cnPromo.replaceChildren()
     }
   }
 
@@ -1267,14 +1732,18 @@ function renderVitalsBand(snap) {
 
   if (memWrap) {
     if (!buckets.length) {
-      memWrap.innerHTML = `<p class="empty-inline">${escapeHtml(dict.memEmpty)}</p>`
+      replaceContent(memWrap, element('p', { class: 'empty-inline' }, dict.memEmpty))
     } else {
-      const capItems = []
-      for (const b of buckets) {
-        const shortName = dict.memShortLabels[b.kind] || b.label
-        capItems.push(`${shortName} ${Number(b.gb || 0).toFixed(1)}G`)
-      }
-      const capHtml = `<div class="mem-cap-row mono">${capItems.map((c) => `<span class="mem-cap-item">${escapeHtml(c)}</span>`).join('')}</div>`
+      const capNodes = element('div', { class: 'mem-cap-row mono' },
+        buckets.map((b) => {
+          const shortName = dict.memShortLabels[b.kind] || b.label
+          const dotColor = memColorFor(b.kind, currentSkin)
+          return element('span', { class: 'mem-cap-item' },
+            element('i', { class: 'mem-cap-dot', style: `background:${dotColor}`, 'aria-hidden': 'true' }),
+            `${shortName} ${Number(b.gb || 0).toFixed(1)}G`,
+          )
+        }),
+      )
 
       if (currentSkin === 'carbon') {
         const totalTicks = 36
@@ -1283,11 +1752,11 @@ function renderVitalsBand(snap) {
           const count = Math.max(1, Math.round((Number(b.share) || 0) * totalTicks))
           let bg = '#23211d'
           let h = 4
-          if (b.kind === 'kernelWiredAndCompressed') { bg = '#5c5850'; h = 5 }
-          else if (b.kind === 'localModelRuntime') { bg = 'linear-gradient(180deg,#ece4d6,#b5ab98)'; h = 10 }
-          else if (b.kind === 'agentAndMCPStack') { bg = 'linear-gradient(180deg,#fcebc0,#d9a74f 60%,#95671c)'; h = 9 }
-          else if (b.kind === 'generalApps') { bg = 'linear-gradient(180deg,#8d8578,#5b554c)'; h = 7 }
-          else if (b.kind === 'containersAndVMs') { bg = '#736b5e'; h = 6 }
+          if (b.kind === 'kernelWiredAndCompressed' || b.kind === 'kernel') { bg = '#5c5850'; h = 5 }
+          else if (b.kind === 'localModelRuntime' || b.kind === 'model') { bg = 'linear-gradient(180deg,#ece4d6,#b5ab98)'; h = 10 }
+          else if (b.kind === 'agentAndMCPStack' || b.kind === 'agent') { bg = 'linear-gradient(180deg,#fcebc0,#d9a74f 60%,#95671c)'; h = 9 }
+          else if (b.kind === 'generalApps' || b.kind === 'apps') { bg = 'linear-gradient(180deg,#8d8578,#5b554c)'; h = 7 }
+          else if (b.kind === 'containersAndVMs' || b.kind === 'vm') { bg = '#736b5e'; h = 6 }
           for (let i = 0; i < count && tickColors.length < totalTicks; i += 1) {
             tickColors.push({ bg, h, tip: `${b.label} ${Number(b.gb || 0).toFixed(1)} GB (${Math.round((b.share || 0) * 100)}%)` })
           }
@@ -1295,19 +1764,27 @@ function renderVitalsBand(snap) {
         while (tickColors.length < totalTicks) {
           tickColors.push({ bg: '#23211d', h: 4, tip: '' })
         }
-        const ticksHtml = tickColors
-          .map((tk) => `<i class="gold-mem-tick" style="height:${tk.h}px;background:${tk.bg}" title="${escapeHtml(tk.tip)}"></i>`)
-          .join('')
-        memWrap.innerHTML = `<div class="gold-mem-ticks" role="img" aria-label="${escapeHtml(dict.vitalsTitle)}">${ticksHtml}</div>${capHtml}`
+        const tickNodes = tickColors
+          .map((tk) => element('i', { class: 'gold-mem-tick', style: `height:${tk.h}px;background:${tk.bg}`, title: tk.tip }))
+        replaceContent(memWrap,
+          element('div', { class: 'gold-mem-ticks', role: 'img', 'aria-label': dict.vitalsTitle }, tickNodes),
+          capNodes,
+        )
       } else {
-        const segsHtml = buckets
+        const segmentNodes = buckets
           .map((b) => {
             const pct = Math.max(1, Number(((Number(b.share) || 0) * 100).toFixed(2)))
             const color = MEM_COLORS[b.kind] || 'var(--muted)'
-            return `<span class="mem-seg" style="flex:${pct} 0 3px;background:${color}" title="${escapeHtml(b.label)} ${Number(b.gb || 0).toFixed(1)} GB (${Math.round((b.share || 0) * 100)}%)"></span>`
+            return element('span', {
+              class: 'mem-seg',
+              style: `flex:${pct} 0 3px;background:${color}`,
+              title: `${b.label} ${Number(b.gb || 0).toFixed(1)} GB (${Math.round((b.share || 0) * 100)}%)`,
+            })
           })
-          .join('')
-        memWrap.innerHTML = `<div class="mem-spectrum" role="img" aria-label="${escapeHtml(dict.vitalsTitle)}">${segsHtml}</div>${capHtml}`
+        replaceContent(memWrap,
+          element('div', { class: 'mem-spectrum', role: 'img', 'aria-label': dict.vitalsTitle }, segmentNodes),
+          capNodes,
+        )
       }
     }
   }
@@ -1338,14 +1815,21 @@ function renderVitalsBand(snap) {
   if (hist.length < 2) {
     if (typeof tNow !== 'number') {
       const cpuNum = typeof mac.cpuPercent === 'number' ? Math.min(100, Math.max(4, Math.round(mac.cpuPercent))) : null
-      chartWrap.innerHTML =
-        cpuNum !== null
-          ? `<div class="thermo-fallback"><div class="thermo-track"><div class="thermo-fill" style="width:${cpuNum}%"></div></div></div>`
-          : `<p class="empty-inline">${escapeHtml(dict.noCleanNestCurve)}</p>`
+      replaceContent(chartWrap, cpuNum !== null
+          ? element('div', { class: 'thermo-fallback' },
+            element('div', { class: 'thermo-track' },
+              element('div', { class: 'thermo-fill', style: `width:${cpuNum}%` }),
+            ),
+          )
+          : element('p', { class: 'empty-inline' }, dict.noCleanNestCurve))
       return
     }
     const fillPct = Math.min(100, Math.max(4, Math.round(((tNow - 25) / 75) * 100)))
-    chartWrap.innerHTML = `<div class="thermo-fallback"><div class="thermo-track"><div class="thermo-fill" style="width:${fillPct}%"></div></div></div>`
+    replaceContent(chartWrap, element('div', { class: 'thermo-fallback' },
+      element('div', { class: 'thermo-track' },
+        element('div', { class: 'thermo-fill', style: `width:${fillPct}%` }),
+      ),
+    ))
     return
   }
 
@@ -1378,21 +1862,131 @@ function renderVitalsBand(snap) {
   const cpuColor = currentSkin === 'carbon' ? '#9e9585' : 'var(--accent-2)'
   const gradId = `tempAreaGrad-${currentSkin}`
 
-  chartWrap.innerHTML = `
-    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeHtml(dict.vitalsTitle)}">
-      <defs>
-        <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.24" />
-          <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.01" />
-        </linearGradient>
-      </defs>
-      <line x1="${padL}" y1="${yThresh}" x2="${padL + plotW}" y2="${yThresh}" stroke="var(--warn)" stroke-width="0.9" stroke-dasharray="2 2" opacity="0.45" />
-      ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="${cpuColor}" stroke-width="1" stroke-dasharray="2.5 2.5" opacity="0.72" />` : ''}
-      <path d="${tempArea}" fill="url(#${gradId})" />
-      <path d="${tempPath}" fill="none" stroke="${strokeColor}" stroke-width="1.6" stroke-linecap="round" />
-      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="4.5" fill="${strokeColor}" opacity="0.22" />
-      <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="2.3" fill="${strokeColor}" />
-    </svg>`
+  replaceContent(chartWrap, svgElement('svg', {
+    class: 'tele-svg',
+    viewBox: `0 0 ${W} ${H}`,
+    width: '100%',
+    height: H,
+    role: 'img',
+    'aria-label': dict.vitalsTitle,
+  },
+    svgElement('defs', {},
+      svgElement('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' },
+        svgElement('stop', { offset: '0%', 'stop-color': strokeColor, 'stop-opacity': '0.24' }),
+        svgElement('stop', { offset: '100%', 'stop-color': strokeColor, 'stop-opacity': '0.01' }),
+      ),
+    ),
+    svgElement('line', {
+      x1: padL,
+      y1: yThresh,
+      x2: padL + plotW,
+      y2: yThresh,
+      stroke: 'var(--warn)',
+      'stroke-width': '0.9',
+      'stroke-dasharray': '2 2',
+      opacity: '0.45',
+    }),
+    cpuPath ? svgElement('path', {
+        d: cpuPath,
+        fill: 'none',
+        stroke: cpuColor,
+        'stroke-width': '1',
+        'stroke-dasharray': '2.5 2.5',
+        opacity: '0.72',
+      }) : '',
+    svgElement('path', { d: tempArea, fill: `url(#${gradId})` }),
+    svgElement('path', { d: tempPath, fill: 'none', stroke: strokeColor, 'stroke-width': '1.6', 'stroke-linecap': 'round' }),
+    svgElement('circle', { cx: lastPt[0], cy: lastPt[1], r: '4.5', fill: strokeColor, opacity: '0.22' }),
+    svgElement('circle', { cx: lastPt[0], cy: lastPt[1], r: '2.3', fill: strokeColor }),
+  ))
+}
+
+function renderAutoSlim(snap, preview = null) {
+  const card = $('autoSlimCard')
+  if (!card) return
+  if (preview) lastAutoSlimPreview = preview
+  const snapshotAuto = snap?.vitals?.mac?.autoSlim || snap?.telemetry?.optimizer?.autoSlim
+  const mac = lastAutoSlimPreview || (snapshotAuto?.mode === 'inventory' ? null : snapshotAuto)
+  const stats = $('autoSlimStats')
+  const toggle = $('autoSlimToggle')
+  const toggleText = $('autoSlimToggleText')
+  const ledger = $('autoSlimLedger')
+  const apply = $('autoSlimApply')
+  const isPaired = $('maintenanceBentoGrid')?.dataset?.paired === 'true'
+  const dict = t()
+  const lblFree = isPaired ? dict.autoSlimFreeShort : dict.autoSlimFreeLabel
+  const lblGreen = isPaired ? dict.autoSlimGreenShort : dict.autoSlimGreenLabel
+  const lblYellow = isPaired ? dict.autoSlimYellowShort : dict.autoSlimYellowLabel
+  const metricCell = (label, value, extraClass = '', tip = '') =>
+    element('div', { class: `autoslim-metric${extraClass ? ` ${extraClass}` : ''}`, title: tip || `${label} ${value}` },
+      element('span', { class: 'autoslim-metric-lbl' }, label),
+      element('span', { class: 'autoslim-metric-val mono' }, value),
+    )
+  if (!mac) {
+    card.dataset.state = snap ? 'empty' : 'loading'
+    if (toggleText) toggleText.textContent = '--'
+    if (stats) replaceContent(stats,
+      metricCell(lblFree, '--'),
+      metricCell(lblGreen, '--'),
+      metricCell(lblYellow, '--'),
+    )
+    if (apply) {
+      apply.dataset.idle = '1'
+      apply.classList.remove('btn-primary')
+      apply.classList.add('btn-secondary')
+    }
+    return
+  }
+  card.dataset.state = 'ready'
+  const enabled = mac.enabled !== false
+  if (toggle) toggle.checked = enabled
+  if (toggleText) toggleText.textContent = enabled ? dict.autoSlimEnabled : dict.autoSlimPaused
+  const free = Number(mac.diskFreeGiB ?? mac.diskFreeBeforeGiB)
+  const reclaim = Number(mac.reclaimableBytes || 0)
+  const reclaimGb = reclaim / 1073741824
+  const hasReclaim = reclaim > 0
+  const warningCount = Number.isFinite(Number(mac.warningCount)) ? Number(mac.warningCount) : (Array.isArray(mac.warnings) ? mac.warnings.length : 0)
+  const freeFull = Number.isFinite(free) ? `${free.toFixed(1)} GiB` : '--'
+  const freeShort = Number.isFinite(free) ? (free >= 100 ? `${Math.round(free)}G` : `${free.toFixed(1)}G`) : '--'
+  const reclaimFull = `${reclaimGb.toFixed(2)} GiB`
+  const reclaimShort = reclaimGb <= 0 ? '0G' : `${reclaimGb.toFixed(1)}G`
+  if (stats) replaceContent(stats,
+    metricCell(lblFree, isPaired ? freeShort : freeFull, '', `${dict.autoSlimFreeLabel}: ${freeFull}`),
+    metricCell(lblGreen, isPaired ? reclaimShort : reclaimFull, hasReclaim ? 'is-reclaim' : '', `${dict.autoSlimGreenLabel}: ${reclaimFull}`),
+    metricCell(lblYellow, String(warningCount), warningCount > 0 ? 'is-warn' : '', `${dict.autoSlimYellowLabel}: ${warningCount}`),
+  )
+  if (ledger) ledger.textContent = dict.autoSlimLedger
+  if (apply) {
+    apply.dataset.idle = hasReclaim ? '0' : '1'
+    apply.classList.toggle('btn-primary', hasReclaim)
+    apply.classList.toggle('btn-secondary', !hasReclaim)
+    if (!apply.disabled) apply.textContent = dict.autoSlimApply
+  }
+}
+
+let autoSlimRefreshing = false
+async function refreshAutoSlim(force = false) {
+  const card = $('autoSlimCard')
+  const stats = $('autoSlimStats')
+  if (!api?.plugin || autoSlimRefreshing) return
+  if (!force && lastAutoSlimPreview && Date.now() - lastAutoSlimRefreshAt < 60000) {
+    renderAutoSlim(snapshot, lastAutoSlimPreview)
+    return
+  }
+  autoSlimRefreshing = true
+  if (card) card.dataset.state = 'loading'
+  if (stats) stats.textContent = t().autoSlimLoading
+  try {
+    const res = await api.plugin.request('doctor.autoSlim', { dryRun: true, timeBudgetSec: 9 })
+    if (!res?.ok || !res.autoSlim) throw new Error(res?.message || t().autoSlimFailed('preview'))
+    lastAutoSlimRefreshAt = Date.now()
+    renderAutoSlim(snapshot, res.autoSlim)
+  } catch (error) {
+    if (card) card.dataset.state = 'error'
+    if (stats) stats.textContent = t().autoSlimFailed(String(error?.message || '').trim())
+  } finally {
+    autoSlimRefreshing = false
+  }
 }
 
 function switchDeckTab(tab) {
@@ -1421,51 +2015,73 @@ function renderFleetAndWorkspaces(snap) {
 
   if (nodes.length > 1) {
     nodesEl.hidden = false
-    nodesEl.innerHTML = nodes
+    replaceContent(nodesEl, nodes
       .map((n) => {
         const cls = n.status === 'offline' ? 'is-offline' : n.status === 'strained' ? 'is-strained' : 'is-online'
         const stTone = n.status === 'offline' ? 'is-err' : n.status === 'strained' ? 'is-warn' : 'is-ok'
-        const metricsHtml =
+        const metricsNodes =
           n.status === 'offline'
-            ? `<div class="fleet-last">${escapeHtml(n.lastReadingText || n.note || '--')}</div>`
-            : `<div class="fleet-node-metrics">CPU ${n.cpuPercent ?? '--'}% · RAM ${n.memoryUsagePercent ?? '--'}% · ${n.activeWorktrees || 0} WT</div>`
-        return `
-          <div class="fleet-node-card ${cls}" title="${escapeHtml(n.name)}">
-            <div class="fleet-node-head">
-              <span class="fleet-node-name"><i class="guard-dot ${stTone}" style="display:inline-block;margin-right:4px"></i>${escapeHtml(n.name)}</span>
-              <span class="count-meta">${escapeHtml(dict.fleetStates[n.status] || n.status)}</span>
-            </div>
-            ${metricsHtml}
-          </div>`
-      })
-      .join('')
+            ? element('div', { class: 'fleet-last' }, n.lastReadingText || n.note || '--')
+            : element('div', { class: 'fleet-node-metrics' },
+              'CPU ',
+              n.cpuPercent ?? '--',
+              '% · RAM ',
+              n.memoryUsagePercent ?? '--',
+              '% · ',
+              element('span', { class: 'nowrap' }, `${n.activeWorktrees || 0}\u00a0WT`),
+            )
+        return element('div', { class: `fleet-node-card ${cls}`, title: n.name },
+          element('div', { class: 'fleet-node-head' },
+            element('span', { class: 'fleet-node-name' },
+              element('i', { class: `guard-dot ${stTone}`, style: 'display:inline-block;margin-right:4px' }),
+              n.name,
+            ),
+            element('span', { class: 'count-meta' }, dict.fleetStates[n.status] || n.status),
+          ),
+          metricsNodes,
+        )
+      }))
   } else {
     nodesEl.hidden = true
-    nodesEl.innerHTML = ''
+    nodesEl.replaceChildren()
   }
 
   const rows = workspaces.slice(0, 4).map((w) => {
     const isHot = w.memoryMb >= 2048 || w.cpuPct >= 80
     const dotBg = isHot ? 'var(--warn)' : 'var(--accent)'
-    const agentTag = w.topAgent ? `<span class="live-tag">${escapeHtml(w.topAgent)}</span>` : ''
+    const agentTag = w.topAgent ? element('span', { class: 'live-tag' }, w.topAgent) : ''
     const cpuTag = w.cpuPct >= 1 ? `${Number(w.cpuPct).toFixed(0)}% · ` : ''
-    return `
-      <div class="live-row">
-        <span class="live-l"><i class="s-dot" style="background:${dotBg};width:5px;height:5px;border-radius:50%;flex:none"></i><span class="live-name">${escapeHtml(w.worktreeName)}</span>${agentTag}</span>
-        <span class="live-r mono">${formatMbCompact(w.memoryMb)} · ${cpuTag}${escapeHtml(dict.wsSessLbl(w.sessionCount || 0))}</span>
-      </div>`
+    return element('div', { class: 'live-row' },
+      element('span', { class: 'live-l' },
+        element('i', { class: 's-dot', style: `background:${dotBg};width:5px;height:5px;border-radius:50%;flex:none` }),
+        element('span', { class: 'live-name' }, w.worktreeName),
+        agentTag,
+      ),
+      element('span', { class: 'live-r mono' },
+        formatMbCompact(w.memoryMb),
+        ' · ',
+        cpuTag,
+        dict.wsSessLbl(w.sessionCount || 0),
+      ),
+    )
   })
 
   if (appProc && appProc.totalMb > 0) {
     const rendHot = appProc.rendererMb >= 2200
-    rows.push(`
-      <div class="live-row">
-        <span class="live-l"><i class="s-dot" style="background:${rendHot ? 'var(--warn)' : 'var(--info)'};width:5px;height:5px;border-radius:50%;flex:none"></i><span class="live-name">${escapeHtml(dict.orcaAppLbl)}</span><span class="live-tag mono">${escapeHtml(dict.orcaProcTag(appProc.mainMb, appProc.rendererMb))}</span></span>
-        <span class="live-r mono">${formatMbCompact(appProc.totalMb)}</span>
-      </div>`)
+    rows.push(element('div', { class: 'live-row' },
+      element('span', { class: 'live-l' },
+        element('i', {
+          class: 's-dot',
+          style: `background:${rendHot ? 'var(--warn)' : 'var(--info)'};width:5px;height:5px;border-radius:50%;flex:none`,
+        }),
+        element('span', { class: 'live-name' }, dict.orcaAppLbl),
+        element('span', { class: 'live-tag mono' }, dict.orcaProcTag(appProc.mainMb, appProc.rendererMb)),
+      ),
+      element('span', { class: 'live-r mono' }, formatMbCompact(appProc.totalMb)),
+    ))
   }
 
-  listEl.innerHTML = rows.length ? rows.join('') : `<p class="empty-inline">${escapeHtml(dict.wsEmpty)}</p>`
+  replaceContent(listEl, rows.length ? rows : element('p', { class: 'empty-inline' }, dict.wsEmpty))
 }
 
 let botSubview = ''
@@ -1567,7 +2183,7 @@ function renderBotLedger(snap, dict, view) {
   const sum = snap.telemetry?.tokenLedgerSummary
   if (view !== 'layers' || !sum) {
     el.hidden = true
-    el.innerHTML = ''
+    el.replaceChildren()
     return
   }
   const turns = (Number(sum.totalBotTurns24h) || 0) + (Number(sum.totalWorkerTurns24h) || 0)
@@ -1576,11 +2192,11 @@ function renderBotLedger(snap, dict, view) {
   const line = turns <= 0 ? dict.ledgerIdle : tokens <= 0 ? dict.ledgerTurnsOnly(turns) : dict.ledgerLine(turns, formatTok(tokens))
   const pill =
     n > 0
-      ? `<span class="mismatch-pill is-hot">${escapeHtml(dict.mismatchHot(n))}</span>`
-      : `<span class="mismatch-pill is-ok">${escapeHtml(dict.mismatchClear)}</span>`
+      ? element('span', { class: 'mismatch-pill is-hot' }, dict.mismatchHot(n))
+      : element('span', { class: 'mismatch-pill is-ok' }, dict.mismatchClear)
   el.hidden = false
   el.title = dict.ledgerTip
-  el.innerHTML = `<span class="ledger-line">${escapeHtml(line)}</span>${pill}`
+  replaceContent(el, element('span', { class: 'ledger-line' }, line), pill)
 }
 
 function poolBalanceText(value) {
@@ -1609,7 +2225,7 @@ function formatPoolChip(p) {
   else if (monthly != null) detail = `${monthly}%/m`
   else if (balance) detail = balance
   const text = detail ? `${name} ${detail}` : name
-  return `<span class="bot-pool-chip">${escapeHtml(text)}</span>`
+  return element('span', { class: 'bot-pool-chip' }, text)
 }
 
 function renderBotPools(snap, view) {
@@ -1618,7 +2234,7 @@ function renderBotPools(snap, view) {
   const pools = view === 'layers' && Array.isArray(snap.telemetry?.providerPools) ? snap.telemetry.providerPools : []
   const chips = pools.map((p) => formatPoolChip(p)).filter(Boolean)
   el.hidden = chips.length === 0
-  el.innerHTML = chips.join('')
+  replaceContent(el, chips)
 }
 
 function renderUnassignedWorkers(snap, dict, view) {
@@ -1640,27 +2256,28 @@ function renderUnassignedWorkers(snap, dict, view) {
 function renderSizeBotRow(b, dict, scaleMax) {
   const fillPct = Math.min(100, Math.max(1.5, Number((((b.kb || 0) / scaleMax) * 100).toFixed(1))))
   const tickPct = Math.min(98, Number((((b.errKb || 900) / scaleMax) * 100).toFixed(1)))
-  const forkTag = b.forkCount > 0 ? `<span class="bot-fork-tag">${escapeHtml(dict.botFork(b.forkCount))}</span>` : ''
+  const forkTag = b.forkCount > 0 ? element('span', { class: 'bot-fork-tag' }, dict.botFork(b.forkCount)) : ''
   const split =
     Number(b.zstdKb) > 0 || Number(b.textBlobKb) > 0
-      ? `<div class="bot-split">${escapeHtml(dict.botBlobSplit(Number(b.payloadKb || 0).toFixed(1), Number(b.zstdKb || 0).toFixed(1), Number(b.textBlobKb || 0).toFixed(1)))}</div>`
+      ? element('div', { class: 'bot-split' },
+        dict.botBlobSplit(Number(b.payloadKb || 0).toFixed(1), Number(b.zstdKb || 0).toFixed(1), Number(b.textBlobKb || 0).toFixed(1)),
+      )
       : ''
-  return `
-    <div class="bot-row is-${escapeHtml(b.status)}">
-      <div class="bot-row-top">
-        <span class="bot-ident">
-          <span class="bot-name">${escapeHtml(b.name)}</span>
-          <span class="bot-agent-tag">${escapeHtml(b.agent)}</span>
-          ${forkTag}
-        </span>
-        <span class="bot-metric">${escapeHtml(dict.botMetric(Number(b.kb || 0).toFixed(1), b.items))}</span>
-      </div>
-      ${split}
-      <div class="bot-track">
-        <div class="bot-fill" style="width:${fillPct}%"></div>
-        <div class="bot-thresh-tick" style="left:${tickPct}%" title="${escapeHtml(dict.botLimitTip(b.errKb))}"></div>
-      </div>
-    </div>`
+  return element('div', { class: `bot-row is-${b.status}` },
+    element('div', { class: 'bot-row-top' },
+      element('span', { class: 'bot-ident' },
+        element('span', { class: 'bot-name' }, b.name),
+        element('span', { class: 'bot-agent-tag' }, b.agent),
+        forkTag,
+      ),
+      element('span', { class: 'bot-metric' }, dict.botMetric(Number(b.kb || 0).toFixed(1), b.items)),
+    ),
+    split,
+    element('div', { class: 'bot-track' },
+      element('div', { class: 'bot-fill', style: `width:${fillPct}%` }),
+      element('div', { class: 'bot-thresh-tick', style: `left:${tickPct}%`, title: dict.botLimitTip(b.errKb) }),
+    ),
+  )
 }
 
 function compactModelId(raw) {
@@ -1718,24 +2335,33 @@ function renderLayerBotRow(b, dict, scaleMax) {
   const reason = mismatches.length ? dict.layerReasons[mismatches[0].id] || mismatches[0].reason || mismatches[0].id : ''
   const cmd = mismatches.map((m) => m && m.suggestedCommand).find(Boolean) || ''
   const copyBtn = cmd
-    ? `<button type="button" class="btn-layer-copy" data-copy-cmd="${escapeHtml(cmd)}">${escapeHtml(dict.layerCopy)}</button>`
+    ? element('button', { type: 'button', class: 'btn-layer-copy', 'data-copy-cmd': cmd }, dict.layerCopy)
     : ''
-  return `
-    <div class="bot-row is-layer${mismatches.length ? ' is-mismatch' : ''}" data-bot-name="${escapeHtml(b.name)}">
-      <div class="bot-row-top">
-        <span class="bot-ident">
-          <span class="bot-name">${escapeHtml(b.name)}</span>
-        </span>
-        <span class="bot-metric">${escapeHtml(metric)}</span>
-      </div>
-      <div class="layer-badges">
-        <span class="layer-badge" title="Agent">${escapeHtml(b.agent || 'agent')}</span>
-        <span class="layer-badge${modelHot ? ' badge-mismatch' : ''}${modelDrifted && activeCompact ? ' is-drift-badge' : ''}" title="${escapeHtml(tipModel)}">${escapeHtml(modelText)}</span>
-        <span class="layer-badge${effortHot ? ' badge-mismatch' : ''}" title="${escapeHtml(effortDrifted ? effort : 'Effort')}">${escapeHtml(effort || dict.layerEffortDefault)}</span>
-      </div>
-      <div class="bot-track bot-token-track"><div class="bot-fill" style="width:${fillPct}%"></div></div>
-      ${reason ? `<div class="layer-reason-row"><span class="layer-reason">${escapeHtml(reason)}</span>${copyBtn}</div>` : ''}
-    </div>`
+  return element('div', { class: `bot-row is-layer${mismatches.length ? ' is-mismatch' : ''}`, 'data-bot-name': b.name },
+    element('div', { class: 'bot-row-top' },
+      element('span', { class: 'bot-ident' }, element('span', { class: 'bot-name' }, b.name)),
+      element('span', { class: 'bot-metric' }, metric),
+    ),
+    element('div', { class: 'layer-badges' },
+      element('span', { class: 'layer-badge', title: 'Agent' }, b.agent || 'agent'),
+      element('span', {
+        class: `layer-badge${modelHot ? ' badge-mismatch' : ''}${modelDrifted && activeCompact ? ' is-drift-badge' : ''}`,
+        title: tipModel,
+      },
+        modelText,
+      ),
+      element('span', {
+        class: `layer-badge${effortHot ? ' badge-mismatch' : ''}`,
+        title: effortDrifted ? effort : 'Effort',
+      },
+        effort || dict.layerEffortDefault,
+      ),
+    ),
+    element('div', { class: 'bot-track bot-token-track' },
+      element('div', { class: 'bot-fill', style: `width:${fillPct}%` }),
+    ),
+    reason ? element('div', { class: 'layer-reason-row' }, element('span', { class: 'layer-reason' }, reason), copyBtn) : '',
+  )
 }
 
 function renderBotChatsChart(snap) {
@@ -1757,7 +2383,7 @@ function renderBotChatsChart(snap) {
 
   if (!bots.length) {
     footEl.hidden = true
-    listEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.botChatsEmpty)}</p>`
+    replaceContent(listEl, element('p', { class: 'empty-inline' }, dict.botChatsEmpty))
     return
   }
 
@@ -1768,11 +2394,11 @@ function renderBotChatsChart(snap) {
       const kind = b.tokenReportKind || 'idle'
       return kind === 'turns_only' ? Number(b.turns24h) || 0 : Number(b.contextTokens24h) || 0
     }))
-    listEl.innerHTML = visible.map((b) => renderLayerBotRow(b, dict, scaleMax)).join('')
+    replaceContent(listEl, visible.map((b) => renderLayerBotRow(b, dict, scaleMax)))
   } else {
     const maxKb = Math.max(...bots.map((b) => Number(b.kb) || 0))
     const scaleMax = Math.max(960, maxKb * 1.08)
-    listEl.innerHTML = visible.map((b) => renderSizeBotRow(b, dict, scaleMax)).join('')
+    replaceContent(listEl, visible.map((b) => renderSizeBotRow(b, dict, scaleMax)))
   }
 
   if (ordered.length > 6) {
@@ -1790,7 +2416,11 @@ function pad2(n) {
 function formatCronMoment(job) {
   const mins = (job.minutes || []).map((m) => `:${pad2(m)}`).join('/')
   if (job.hourly) {
-    return job.hourSpec === '*' ? mins : `${job.hourSpec}h ${mins}`
+    const spec = String(job.hourSpec || '').trim()
+    if (!spec || spec === '*') return mins
+    if (/^hourly$/i.test(spec)) return `hourly ${mins}`
+    if (/[a-zA-Z]$/.test(spec)) return `${spec} ${mins}`
+    return `${spec}h ${mins}`
   }
   const h = /^\d+$/.test(String(job.hourSpec || '')) ? pad2(Number(job.hourSpec)) : job.hourSpec
   return `${h}:${pad2(job.minutes?.[0] ?? 0)}`
@@ -1861,7 +2491,7 @@ function renderAutomationRuler(snap) {
 
   if (!auto) {
     metaEl.textContent = '--'
-    wrapEl.innerHTML = `<p class="empty-inline">${escapeHtml(dict.autoEmpty)}</p>`
+    replaceContent(wrapEl, element('p', { class: 'empty-inline' }, dict.autoEmpty))
     return
   }
 
@@ -1889,30 +2519,46 @@ function renderAutomationRuler(snap) {
     }
   }
 
-  const ticksHtml = [0, 15, 30, 45, 59]
+  const tickNodes = [0, 15, 30, 45, 59]
     .map((m) => {
       const x = xOfMin(m)
-      return `<line x1="${x}" y1="${baseY}" x2="${x}" y2="${baseY + 5}" stroke="var(--line)" stroke-width="1" /><text class="svg-axis-lbl" x="${x}" y="${H - 3}" text-anchor="middle">:${pad2(m)}</text>`
+      return [
+        svgElement('line', { x1: x, y1: baseY, x2: x, y2: baseY + 5, stroke: 'var(--line)', 'stroke-width': '1' }),
+        svgElement('text', { class: 'svg-axis-lbl', x, y: H - 3, 'text-anchor': 'middle' }, ':', pad2(m)),
+      ]
     })
-    .join('')
 
-  const nowHtml =
+  const nowNodes =
     nowMin !== null
       ? (() => {
           const nx = xOfMin(nowMin)
-          return `<polygon points="${nx - 3},3 ${nx + 3},3 ${nx},7" fill="var(--accent)" /><line x1="${nx}" y1="7" x2="${nx}" y2="${baseY}" stroke="var(--accent)" stroke-width="1" opacity="0.45" />`
+          return [
+            svgElement('polygon', { points: `${nx - 3},3 ${nx + 3},3 ${nx},7`, fill: 'var(--accent)' }),
+            svgElement('line', {
+              x1: nx,
+              y1: '7',
+              x2: nx,
+              y2: baseY,
+              stroke: 'var(--accent)',
+              'stroke-width': '1',
+              opacity: '0.45',
+            }),
+          ]
         })()
       : ''
 
-  const pinsHtml = pins
+  const pinNodes = pins
     .map(({ job, m, stack }) => {
       const x = xOfMin(m)
       const cy = Math.max(6, baseY - 7 - stack * 6.5)
       const isCollide = collideSet.has(m)
       const color = isCollide ? 'var(--err)' : job.agent === 'pi' ? 'var(--ok)' : 'var(--info)'
-      return `<g><title>${escapeHtml(job.name)} (${escapeHtml(job.rrule)})</title><line x1="${x}" y1="${cy}" x2="${x}" y2="${baseY}" stroke="${color}" stroke-width="1" opacity="0.55" /><circle cx="${x}" cy="${cy}" r="2.8" fill="${color}" /></g>`
+      return svgElement('g', {},
+        svgElement('title', {}, job.name, ' (', job.rrule, ')'),
+        svgElement('line', { x1: x, y1: cy, x2: x, y2: baseY, stroke: color, 'stroke-width': '1', opacity: '0.55' }),
+        svgElement('circle', { cx: x, cy, r: '2.8', fill: color }),
+      )
     })
-    .join('')
 
   const periodsMeta = dict.cronPeriods || [
     { key: 'morning', name: '早', range: '06–12' },
@@ -1953,59 +2599,92 @@ function renderAutomationRuler(snap) {
 
   const counts = periodsMeta.map((p) => buckets[p.key].length)
   const maxCnt = Math.max(0, ...counts)
-  const scheduleHtml = (auto.cronJobs || []).length
+  const scheduleNodes = (auto.cronJobs || []).length
     ? (() => {
-        const heatHtml = periodsMeta
+        const heatNodes = periodsMeta
           .map((p, i) => {
             const cnt = counts[i]
             const pct = maxCnt > 0 ? Math.round((cnt / maxCnt) * 100) : 0
             const cls = `${cnt === 0 ? ' is-empty' : ''}${cnt > 0 && cnt === maxCnt ? ' is-peak' : ''}`
-            return `<div class="period-heat-cell${cls}" title="${escapeHtml(p.name)} (${escapeHtml(p.range)}): ${cnt}"><span>${escapeHtml(p.name)}</span><span class="period-heat-cnt">${cnt}</span>${cnt > 0 ? `<i class="period-heat-fill" style="width:${pct}%"></i>` : ''}</div>`
+            return element('div', { class: `period-heat-cell${cls}`, title: `${p.name} (${p.range}): ${cnt}` },
+              element('span', {}, p.name),
+              element('span', { class: 'period-heat-cnt' }, cnt),
+              cnt > 0 ? element('i', { class: 'period-heat-fill', style: `width:${pct}%` }) : '',
+            )
           })
-          .join('')
 
-        const bandsHtml = periodsMeta
+        const bandNodes = periodsMeta
           .map((p) => {
             const list = buckets[p.key]
             const isPeak = list.length > 0 && list.length === maxCnt
             const bandCls = `${list.length === 0 ? ' is-empty' : ''}${isPeak ? ' is-peak' : ''}`
-            const rowsHtml = list.length
+            const jobRows = list.length
               ? list
                   .map(
                     (e) =>
-                      `<div class="period-job-row" title="${escapeHtml(e.job.name)} · ${escapeHtml(e.job.rrule)}"><i class="cron-dot${e.isCollide ? ' is-collide' : ''}" aria-hidden="true"></i><span class="period-job-time">${escapeHtml(e.timeStr)}</span><span class="period-job-name">${escapeHtml(e.job.name)}</span>${e.dayBadge ? `<span class="period-job-day">${escapeHtml(e.dayBadge)}</span>` : ''}</div>`,
+                      element('div', { class: 'period-job-row', title: `${e.job.name} · ${e.job.rrule}` },
+                        element('i', { class: `cron-dot${e.isCollide ? ' is-collide' : ''}`, 'aria-hidden': 'true' }),
+                        element('span', { class: 'period-job-time' }, e.timeStr),
+                        element('span', { class: 'period-job-name' }, e.job.name),
+                        e.dayBadge ? element('span', { class: 'period-job-day' }, e.dayBadge) : '',
+                      ),
                   )
-                  .join('')
-              : `<span class="period-empty-txt">${escapeHtml(dict.cronPeriodIdle)}</span>`
-            return `<div class="period-band${bandCls}"><div class="period-tag"><span class="period-tag-name">${escapeHtml(p.name)}</span><span class="period-tag-range">${escapeHtml(p.range)}</span></div><div class="period-rows">${rowsHtml}</div></div>`
+              : element('span', { class: 'period-empty-txt' }, dict.cronPeriodIdle)
+            return element('div', { class: `period-band${bandCls}` },
+              element('div', { class: 'period-tag' },
+                element('span', { class: 'period-tag-name' }, p.name),
+                element('span', { class: 'period-tag-range' }, p.range),
+              ),
+              element('div', { class: 'period-rows' }, jobRows),
+            )
           })
-          .join('')
 
-        const cadenceHtml = cadenceJobs.length
-          ? `<div class="period-band"><div class="period-tag"><span class="period-tag-name">${escapeHtml(dict.cronCadenceName)}</span><span class="period-tag-range">${escapeHtml(dict.cronCadenceRange)}</span></div><div class="cadence-chips">${cadenceJobs
-              .map(
+        const cadenceNodes = cadenceJobs.length
+          ? element('div', { class: 'period-band' },
+            element('div', { class: 'period-tag' },
+              element('span', { class: 'period-tag-name' }, dict.cronCadenceName),
+              element('span', { class: 'period-tag-range' }, dict.cronCadenceRange),
+            ),
+            element('div', { class: 'cadence-chips' },
+              cadenceJobs.map(
                 ({ job, isCollide }) =>
-                  `<span class="cadence-item" title="${escapeHtml(job.name)} · ${escapeHtml(job.rrule)}"><i class="cron-dot${isCollide ? ' is-collide' : ''}" aria-hidden="true"></i><span class="mono">${escapeHtml(formatCronMoment(job))}</span><span class="cadence-name">${escapeHtml(job.name)}</span></span>`,
-              )
-              .join('')}</div></div>`
+                  element('span', { class: 'cadence-item', title: `${job.name} · ${job.rrule}` },
+                    element('i', { class: `cron-dot${isCollide ? ' is-collide' : ''}`, 'aria-hidden': 'true' }),
+                    element('span', { class: 'mono' }, formatCronMoment(job)),
+                    element('span', { class: 'cadence-name' }, job.name),
+                  ),
+              ),
+            ),
+          )
           : ''
 
-        return `<div class="period-heat-bar">${heatHtml}</div><div class="period-bands">${bandsHtml}${cadenceHtml}</div>`
+        return [
+          element('div', { class: 'period-heat-bar' }, heatNodes),
+          element('div', { class: 'period-bands' }, bandNodes, cadenceNodes),
+        ]
       })()
     : ''
 
   const extraCron = auto.cronCount - (auto.cronJobs || []).length
-  const noteHtml = extraCron > 0 ? `<p class="cron-note">${escapeHtml(dict.extraCron(extraCron))}</p>` : ''
+  const noteNodes = extraCron > 0 ? element('p', { class: 'cron-note' }, dict.extraCron(extraCron)) : ''
 
-  wrapEl.innerHTML = `
-    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeHtml(dict.deckTabCron(auto.cronCount))}">
-      <line x1="${padL}" y1="${baseY}" x2="${padL + rulerW}" y2="${baseY}" stroke="var(--line)" stroke-width="1.2" />
-      ${ticksHtml}
-      ${nowHtml}
-      ${pinsHtml}
-    </svg>
-    ${scheduleHtml}
-    ${noteHtml}`
+  replaceContent(wrapEl,
+    svgElement('svg', {
+      class: 'tele-svg',
+      viewBox: `0 0 ${W} ${H}`,
+      width: '100%',
+      height: H,
+      role: 'img',
+      'aria-label': dict.deckTabCron(auto.cronCount),
+    },
+      svgElement('line', { x1: padL, y1: baseY, x2: padL + rulerW, y2: baseY, stroke: 'var(--line)', 'stroke-width': '1.2' }),
+      tickNodes,
+      nowNodes,
+      pinNodes,
+    ),
+    scheduleNodes,
+    noteNodes,
+  )
 }
 
 function renderDeckTabs(snap) {
@@ -2051,45 +2730,46 @@ function renderOptimizerSettings(snap) {
   if (toolbarEl) {
     if (warnCnt === 0) {
       toolbarEl.hidden = true
-      toolbarEl.innerHTML = ''
+      toolbarEl.replaceChildren()
     } else {
       toolbarEl.hidden = false
-      toolbarEl.innerHTML = `
-        <div class="opt-tune-row">
-          <span class="opt-tune-done" style="color:var(--text-2)">${escapeHtml(dict.settingsManualHint)}</span>
-          <button type="button" class="btn" data-copy-settings="1">${escapeHtml(dict.copySettingsBtn)}</button>
-        </div>`
+      replaceContent(toolbarEl, element('div', { class: 'opt-tune-row' },
+        element('span', { class: 'opt-tune-done', style: 'color:var(--text-2)' }, dict.settingsManualHint),
+        element('button', { type: 'button', class: 'btn', 'data-copy-settings': '1' }, dict.copySettingsBtn),
+      ))
     }
   }
 
   const settingsListEl = $('optimizerSettingsList')
   if (settingsListEl) {
-    const warnHtml = warnChecks
+    const warnNodes = warnChecks
       .map(
-        (c) => `
-          <div class="opt-setting-row is-warn">
-            <span class="opt-setting-glyph" aria-hidden="true">!</span>
-            <div class="opt-setting-body">
-              <div class="opt-setting-top">
-                <span>${escapeHtml(c.title)}</span>
-                <span class="opt-setting-cur">${escapeHtml(c.current)}</span>
-              </div>
-              <div class="opt-setting-rec">${escapeHtml(dict.optSettingRec)}: ${escapeHtml(c.recommended)}</div>
-              <div class="opt-setting-path">${escapeHtml(c.path)}</div>
-            </div>
-          </div>`,
+        (c) => element('div', { class: 'opt-setting-row is-warn' },
+          element('span', { class: 'opt-setting-glyph', 'aria-hidden': 'true' }, '!'),
+          element('div', { class: 'opt-setting-body' },
+            element('div', { class: 'opt-setting-top' },
+              element('span', {}, c.title),
+              element('span', { class: 'opt-setting-cur' }, c.current),
+            ),
+            element('div', { class: 'opt-setting-rec' }, dict.optSettingRec, ': ', c.recommended),
+            element('div', { class: 'opt-setting-path' }, c.path),
+          ),
+        ),
       )
-      .join('')
-    const okNoteHtml =
+    const okNoteNodes =
       okCnt > 0
-        ? `<p class="opt-settings-ok-note">${escapeHtml(warnCnt > 0 ? dict.optSettingsOtherOk(okCnt) : dict.optSettingsAllOk(okCnt))}</p>`
+        ? element('p', { class: 'opt-settings-ok-note' },
+          warnCnt > 0 ? dict.optSettingsOtherOk(okCnt) : dict.optSettingsAllOk(okCnt),
+        )
         : ''
     const native = opt?.metrics?.nativeDiskCleanup
-    const nativeHtml =
+    const nativeNodes =
       native?.active && native.note
-        ? `<p class="opt-settings-ok-note">${escapeHtml(native.note)}</p>`
+        ? element('p', { class: 'opt-settings-ok-note' }, native.note)
         : ''
-    settingsListEl.innerHTML = nativeHtml + warnHtml + okNoteHtml
+    const manualNodes = (opt?.manualActions || [])
+      .map((a) => element('p', { class: 'opt-settings-ok-note' }, a.message))
+    replaceContent(settingsListEl, nativeNodes, manualNodes, warnNodes, okNoteNodes)
   }
 }
 
@@ -2100,13 +2780,23 @@ function renderConsultSection(snap) {
   const proposeBtn = $('proposeBotBtn')
   if (!botMeta || !proposeBtn) return
 
-  if (wk.doctorBotExists && wk.doctorBotName) {
+  const notice = $('botRouteNotice')
+  if (notice) {
+    notice.textContent = wk.handoff?.blockedReason || ''
+    notice.hidden = !wk.handoff?.blockedReason
+  }
+  const fallback = wk.handoff?.targetBot ?? wk.fallbackBotName
+  if (wk.handoff?.blockedReason) {
+    botMeta.className = 'bot-route-pill'
+    botMeta.textContent = dict.botLocalOnly
+    proposeBtn.hidden = true
+  } else if (wk.doctorBotExists && wk.doctorBotName) {
     botMeta.className = 'bot-route-pill is-online'
     botMeta.textContent = dict.botOnline(wk.doctorBotName)
     proposeBtn.hidden = true
-  } else if (wk.fallbackBotName) {
+  } else if (fallback) {
     botMeta.className = 'bot-route-pill'
-    botMeta.textContent = dict.botFallback(wk.fallbackBotName)
+    botMeta.textContent = dict.botFallback(fallback)
     proposeBtn.hidden = false
     proposeBtn.disabled = proposingBot
     proposeBtn.textContent = proposingBot ? dict.proposeBusy : snap.proposeBotRequestedAt ? dict.proposeSent : dict.proposeDefault
@@ -2129,23 +2819,23 @@ function renderDimensions(snap) {
 
   const list = $('dimsList')
   if (!list) return
-  list.innerHTML = (snap.dimensions || [])
+  replaceContent(list, (snap.dimensions || [])
     .map((d) => {
       const isOpen = openDimensions.has(d.id)
-      const detailsHtmlList = (d.details || []).map((line) => `<li>${escapeHtml(line)}</li>`).join('')
-      return `
-        <details class="dim-item" id="dim-${escapeHtml(d.id)}" data-dim="${escapeHtml(d.id)}" data-status="${escapeHtml(d.status)}" ${isOpen ? 'open' : ''}>
-          <summary class="dim-summary">
-            <span class="dim-glyph is-${escapeHtml(d.status)}" aria-hidden="true">${statusGlyph(d.status)}</span>
-            <span class="dim-title-wrap">
-              <span class="dim-title">${escapeHtml(d.title)}</span>
-              <span class="dim-sub">${escapeHtml(d.summary)}</span>
-            </span>
-          </summary>
-          <ul class="dim-details">${detailsHtmlList || `<li>${escapeHtml(dict.dimNoDetails)}</li>`}</ul>
-        </details>`
-    })
-    .join('')
+      const detailItems = (d.details || []).map((line) => element('li', {}, line))
+      return element('details', { class: 'dim-item', id: `dim-${d.id}`, 'data-dim': d.id, 'data-status': d.status, open: isOpen },
+        element('summary', { class: 'dim-summary' },
+          element('span', { class: `dim-glyph is-${d.status}`, 'aria-hidden': 'true' }, statusGlyph(d.status)),
+          element('span', { class: 'dim-title-wrap' },
+            element('span', { class: 'dim-title' }, d.title),
+            element('span', { class: 'dim-sub' }, d.summary),
+          ),
+        ),
+        element('ul', { class: 'dim-details' },
+          detailItems.length ? detailItems : element('li', {}, dict.dimNoDetails),
+        ),
+      )
+    }))
 }
 
 function shortDaemonName(label) {
@@ -2171,19 +2861,33 @@ function renderGuardsFooter(snap) {
       `Orca ${rt.pid ? `PID ${rt.pid}` : 'OK'}`,
       ...daemons.map((d) => `${shortDaemonName(d.label)}: ok`),
     ]
-    el.innerHTML = `
-      <span title="${escapeHtml(tipParts.join(' · '))}"><i class="guard-dot" style="display:inline-block;margin-right:5px"></i>${escapeHtml(dict.daemonsOnline(daemons.length, mac.cleannestInstalled !== false ? orphans : null))}</span>
-      <span>${escapeHtml(diskStr)}</span>`
+    replaceContent(el,
+      element('span', { title: tipParts.join(' · ') },
+        element('i', { class: 'guard-dot', style: 'display:inline-block;margin-right:5px' }),
+        dict.daemonsOnline(daemons.length, mac.cleannestInstalled !== false ? orphans : null),
+      ),
+      element('span', {}, diskStr),
+    )
     return
   }
 
   const pills = [
-    `<span class="guard-pill"><i class="guard-dot ${rtOk ? '' : 'is-err'}"></i>Orca ${rt.pid ? `PID ${rt.pid}` : dict.orcaOffline}</span>`,
-    ...badDaemons.map((d) => `<span class="guard-pill"><i class="guard-dot is-warn"></i>${escapeHtml(shortDaemonName(d.label))}</span>`),
-    ...(hasOrphans ? [`<span class="guard-pill"><i class="guard-dot is-warn"></i>${escapeHtml(dict.orphansLabel(orphans))}</span>`] : []),
-    `<span class="guard-pill">${escapeHtml(diskStr)}</span>`,
+    element('span', { class: 'guard-pill' },
+      element('i', { class: `guard-dot ${rtOk ? '' : 'is-err'}` }),
+      'Orca ',
+      rt.pid ? `PID ${rt.pid}` : dict.orcaOffline,
+    ),
+    ...badDaemons.map((d) => element('span', { class: 'guard-pill' },
+      element('i', { class: 'guard-dot is-warn' }),
+      shortDaemonName(d.label),
+    )),
+    ...(hasOrphans ? [element('span', { class: 'guard-pill' },
+      element('i', { class: 'guard-dot is-warn' }),
+      dict.orphansLabel(orphans),
+    )] : []),
+    element('span', { class: 'guard-pill' }, diskStr),
   ]
-  el.innerHTML = pills.join('')
+  replaceContent(el, pills)
 }
 
 function renderAll(snap) {
@@ -2210,7 +2914,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.7.0'
+    const ver = snap.pluginVersion || '1.8.4'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -2223,6 +2927,8 @@ function renderAll(snap) {
   renderHeroPod(snap)
   renderFindings(snap)
   renderVitalsBand(snap)
+  renderAutoSlim(snap)
+  void refreshAutoSlim()
   renderDeckTabs(snap)
   renderOptimizerSettings(snap)
   renderWorktreeHygiene(snap)
@@ -2315,6 +3021,7 @@ async function doRescan() {
     })
     const next = await Promise.race([rescanPromise, timeoutPromise])
     renderAll(next)
+    void refreshAutoSlim(true)
     showBanner('ok', t().rescanOk(next.summary.passedDimensions, next.summary.totalDimensions))
   } catch (err) {
     const msg = String(err?.message || err || '')
@@ -2456,6 +3163,13 @@ async function copyQuiet(text, okMsg) {
   showBanner('ok', dict.copyFallback, text)
 }
 
+function handoffBlocked() {
+  const reason = snapshot?.vitals?.workers?.handoff?.blockedReason
+  if (!reason) return false
+  showBanner('err', reason)
+  return true
+}
+
 async function doConsult(symptom, findingId, options = {}) {
   if (!api?.plugin) return
   const dict = t()
@@ -2468,6 +3182,7 @@ async function doConsult(symptom, findingId, options = {}) {
     return
   }
 
+  if (handoffBlocked()) return
   if (fid) {
     if (consultingFindings.has(fid)) return
     consultingFindings.add(fid)
@@ -2477,19 +3192,20 @@ async function doConsult(symptom, findingId, options = {}) {
     try {
       const res = await api.plugin.request('doctor.consult', { symptom: clean, findingId: fid, force })
       if (res?.ok) {
-        const recFromSnap = res.snapshot?.consultedFindings?.[fid]
+        const resolvedId = res.findingId || fid
+        const recFromSnap = res.snapshot?.consultedFindings?.[resolvedId]
         const nextRec = recFromSnap || {
-          key: `finding:${fid}`,
-          findingId: fid,
+          key: `finding:${resolvedId}`,
+          findingId: resolvedId,
           targetBot: res.targetBot || '',
           dispatchedAt: res.dispatchedAt || Date.now(),
           chatId: res.chatId ?? null,
           subject: clean.slice(0, 60),
         }
-        localConsultedFindings.set(fid, nextRec)
+        localConsultedFindings.set(resolvedId, nextRec)
         if (res.snapshot) renderAll(res.snapshot)
         else if (snapshot) {
-          snapshot = { ...snapshot, consultedFindings: { ...(snapshot.consultedFindings || {}), [fid]: nextRec } }
+          snapshot = { ...snapshot, consultedFindings: { ...(snapshot.consultedFindings || {}), [resolvedId]: nextRec } }
           renderFindings(snapshot)
         }
         showBanner('ok', res.message)
@@ -2551,12 +3267,12 @@ async function doOpenConsultChat(targetBot, chatId) {
 }
 
 async function doProposeBot() {
-  if (proposingBot || !api?.plugin) return
+  if (proposingBot || !api?.plugin || handoffBlocked()) return
   proposingBot = true
   if (snapshot) renderConsultSection(snapshot)
   try {
     const res = await api.plugin.request('doctor.proposeBot')
-    if (snapshot && res?.requestedAt) snapshot.proposeBotRequestedAt = res.requestedAt
+    if (snapshot && res?.ok && res.requestedAt) snapshot.proposeBotRequestedAt = res.requestedAt
     showBanner(res?.ok ? 'ok' : 'err', res?.message || t().proposeDoneDefault)
   } catch (err) {
     showBanner('err', t().proposeCallErr(err?.message || err))
@@ -2603,7 +3319,7 @@ $('heroSmoothSub')?.addEventListener('click', () => {
   const det = $('optimizerSettingsDetails')
   if (det instanceof HTMLDetailsElement) {
     det.open = true
-    det.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    scrollToItem(det)
   }
 })
 
@@ -2703,7 +3419,7 @@ $('dimInspector')?.addEventListener('click', (e) => {
         lastRenderedLaterOpen = true
         laterDetails.open = true
       }
-      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      scrollToItem(card)
       return
     }
     const dimsDrawer = $('dimsDetails')
@@ -2713,7 +3429,7 @@ $('dimInspector')?.addEventListener('click', (e) => {
       const target = document.getElementById(`dim-${dimId}`)
       if (target instanceof HTMLDetailsElement) {
         target.open = true
-        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        scrollToItem(target)
       }
     }
   }
@@ -2723,6 +3439,18 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && activeInspectorDim) {
     activeInspectorDim = ''
     if (snapshot) renderHeaderAndMatrix(snapshot)
+  }
+})
+
+$('batchOptimizeBar')?.addEventListener('click', (e) => {
+  const fixAllBtn = e.target.closest('[data-fix-all]')
+  if (fixAllBtn) {
+    void doFixAll()
+    return
+  }
+  const restoreBtn = e.target.closest('[data-restore-dismissed]')
+  if (restoreBtn) {
+    void doRestoreDismissed()
   }
 })
 
@@ -2744,6 +3472,19 @@ $('findingsBody')?.addEventListener('click', (e) => {
   const restoreBtn = e.target.closest('[data-restore-dismissed]')
   if (restoreBtn) {
     void doRestoreDismissed()
+    return
+  }
+  const toggleMoreBtn = e.target.closest('[data-toggle-more]')
+  if (toggleMoreBtn && toggleMoreBtn.dataset.toggleMore) {
+    const key = toggleMoreBtn.dataset.toggleMore
+    const willOpen = !openMoreKeys.has(key)
+    if (willOpen) openMoreKeys.add(key)
+    else openMoreKeys.delete(key)
+    toggleMoreBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false')
+    toggleMoreBtn.textContent = `${t().more} ${willOpen ? '▴' : '▾'}`
+    const card = toggleMoreBtn.closest('.tri-card, .tri-later-item')
+    const details = card?.querySelector('details.tri-more')
+    if (details) details.open = willOpen
     return
   }
   const copyCmdBtn = e.target.closest('[data-copy-cmd]')
@@ -2841,6 +3582,40 @@ $('dimsList')?.addEventListener(
 
 applyStaticLabels()
 
+const autoSlimToggle = $('autoSlimToggle')
+const autoSlimApply = $('autoSlimApply')
+if (autoSlimToggle) {
+  autoSlimToggle.addEventListener('change', async () => {
+    const previous = !autoSlimToggle.checked
+    autoSlimToggle.disabled = true
+    try {
+      const res = await api?.plugin?.request('doctor.autoSlim', { action: autoSlimToggle.checked ? 'enable' : 'disable' })
+      if (!res?.ok) throw new Error(res?.message || t().autoSlimFailed('toggle'))
+      if (res?.snapshot) renderAll(res.snapshot)
+      void refreshAutoSlim(true)
+    } catch (error) {
+      autoSlimToggle.checked = previous
+      if ($('autoSlimCard')) $('autoSlimCard').dataset.state = 'error'
+      showBanner('error', t().autoSlimFailed(String(error?.message || '').trim()))
+    } finally { autoSlimToggle.disabled = false; applyStaticLabels() }
+  })
+}
+if (autoSlimApply) {
+  autoSlimApply.addEventListener('click', async () => {
+    autoSlimApply.disabled = true
+    autoSlimApply.textContent = t().autoSlimApplying
+    try {
+      const res = await api?.plugin?.request('doctor.autoSlim', { action: 'apply' })
+      if (!res?.ok) throw new Error(res?.message || t().autoSlimFailed('apply'))
+      if (res?.snapshot) renderAll(res.snapshot)
+      const skipReason = /disabled/i.test(String(res.skipReason || '')) ? t().autoSlimPaused : ''
+      showBanner('ok', res.skipped ? t().autoSlimSkipped(skipReason) : t().autoSlimDone)
+      void refreshAutoSlim(true)
+    } catch (err) { showBanner('error', t().autoSlimFailed(String(err?.message || '').trim())) }
+    finally { autoSlimApply.disabled = false; applyStaticLabels() }
+  })
+}
+
 if (api?.plugin) {
   const sendHeartbeat = (visible) => {
     void api.plugin.request('doctor.heartbeat', { visible }).catch(() => undefined)
@@ -2864,7 +3639,7 @@ if (api?.plugin) {
     })
     .catch((err) => {
       if ($('findingsBody')) {
-        $('findingsBody').innerHTML = `<p class="empty-note">${escapeHtml(t().snapshotErr(err?.message || err))}</p>`
+        replaceContent($('findingsBody'), element('p', { class: 'empty-note' }, t().snapshotErr(err?.message || err)))
       }
     })
 }

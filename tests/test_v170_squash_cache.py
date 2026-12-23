@@ -27,34 +27,11 @@ const vm = require('node:vm')
 const doctorPath = process.argv[2]
 const source = fs.readFileSync(doctorPath, 'utf8')
 const els = {}
-function makeEl() {
-  return {
-    hidden: false,
-    open: false,
-    innerHTML: '',
-    textContent: '',
-    className: '',
-    dataset: {},
-    style: {},
-    classList: { contains() { return false }, toggle() {}, add() {}, remove() {} },
-    addEventListener() {},
-    removeEventListener() {},
-    querySelectorAll() { return [] },
-    closest() { return null },
-    setAttribute() {},
-    getAttribute(name) { return this.dataset[name] || '' },
-  }
-}
-const documentElement = makeEl()
 const sandbox = {
   els,
   document: {
-    documentElement,
+    documentElement: { dataset: {}, classList: { contains: () => false, toggle() {}, add() {}, remove() {} } },
     visibilityState: 'visible',
-    getElementById(id) {
-      if (!els[id]) els[id] = makeEl()
-      return els[id]
-    },
     addEventListener() {},
     removeEventListener() {},
     querySelectorAll() { return [] },
@@ -69,6 +46,8 @@ const sandbox = {
 }
 sandbox.globalThis = sandbox
 vm.createContext(sandbox)
+const fixture = require('node:path').resolve(doctorPath, '../../tests/panel_dom.cjs')
+vm.runInContext(fs.readFileSync(fixture, 'utf8'), sandbox)
 vm.runInContext(source, sandbox, { filename: doctorPath })
 const snap = {
   language: 'en',

@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.7.0",
-  "description": "Companion SRE bay for Orca v1.4.308+ multi-bot fleets: zero-token diagnostics, lost group-reply recovery, Home Chat text-vs-zstd sizing, dual-skin HUD, and allowlisted self-healing (EN/简体中文). Orca v1.4.308+ 多 Bot 舰队伴生 SRE 舱：零 Token 只读体检、群聊漏显找回、主聊天文本与 zstd 体积、双皮肤与白名单自愈。",
+  "version": "1.8.4",
+  "description": "Seven read-only checks for Orca with brush-calligraphy SSS–C token rank, Auto-Slim zero-token disk hygiene, work-tab alerts (warning at 40 MiB, critical at 80 MiB) and zero-.pyc integrity protection. 7 项只读检查，内置毛笔书法 SSS–C 算力天梯、Auto-Slim 红绿分级 0-Token 磁盘自愈、工作页 40 MiB 预警与 80 MiB 严重告警及零 .pyc 完整性保护。",
   "author": {
     "name": "n9896027",
     "url": "https://github.com/n9896027"
@@ -15,25 +15,25 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Doctor for Orca v1.7.0: companion SRE bay for Orca v1.4.308+ multi-bot fleets, 3-layer bot config, dual-skin HUD"
+    "alt": "Doctor for Orca dual-skin HUD with brush-calligraphy SS token rank badge, Auto-Slim disk hygiene and seven read-only checks"
   },
   "screenshots": [
     {
       "path": "assets/screenshot-en.png",
-      "alt": "Doctor for Orca English dual-skin Precision Telemetry HUD with inline 7-dim inspector and 4-period cron view",
-      "caption": "English Dark · Forged Carbon & Obsidian skins, 5.9× worktime leverage, inline 7-dim inspector & 4-period cron",
+      "alt": "Doctor sidebar in English showing brush-calligraphy SS token rank, Auto-Slim ledger, 40/80 MiB work-tab audit and bot activity",
+      "caption": "English · Brush-calligraphy SSS–C token rank, Auto-Slim 0-token disk hygiene and seven read-only checks.",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-zh.png",
-      "alt": "Doctor for Orca 简体中文黑曜与锻造碳金双皮肤遥测面板、原地维度快检卡与早中晚夜定时视图",
-      "caption": "简体中文深色 · 黑曜 ⇄ 锻造碳金双皮肤切换、人机算力杠杆、7 维原地快检与早中晚夜定时调度",
+      "alt": "Doctor 简体中文侧栏展示毛笔书法 SS 算力印记、Auto-Slim 自动瘦身、工作页体积检测与 7 维巡检",
+      "caption": "简体中文 · 游戏成就级毛笔书法 SSS–C 算力天梯、Auto-Slim 磁盘自愈与 40/80 MiB 工作页止血。",
       "theme": "dark"
     },
     {
       "path": "assets/screenshot-light.png",
-      "alt": "Doctor for Orca native macOS light appearance bilingual telemetry panels with paired fleet and CleanNest fallback",
-      "caption": "Light Theme · Native light appearance (EN / 中文), paired fleet vitals, inline inspector & POSIX fallback",
+      "alt": "Doctor in light mode showing high-contrast brush-calligraphy SS rank badge, Auto-Slim hygiene and paired server telemetry",
+      "caption": "Light mode · High-contrast brush rank emblem, Auto-Slim hygiene and paired fleet telemetry. 浅色模式下的高对比毛笔印记与多机巡检。",
       "theme": "light"
     }
   ],

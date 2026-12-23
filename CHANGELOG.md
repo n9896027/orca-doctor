@@ -1,5 +1,46 @@
 # Changelog
 
+## [1.8.4] - 2026-12-23
+
+### Changed
+- **Brush-Calligraphy `SSS–C` Hero Hierarchy / 游戏成就级毛笔书法 `SSS–C` 算力主视觉**: Rebuilt the hero card into a three-tier visual hierarchy inside the 380px sidebar (compact tactical leverage/smoothness header, centerpiece offline SVG brush-calligraphy rank emblem with staggered `SS`/`SSS` strokes, dry-brush feibai texture, vermilion seal chop and sword-guard 6-grade scale, plus an engine-share evidence footer) tuned for Obsidian, Forged Carbon Gold, and Light themes. Glyph vectors are extracted offline from open-source Ma Shan Zheng (SIL OFL 1.1). / 重构 380px 侧栏首屏三层信息主次：顶栏压缩为紧凑双栏战术副表头，中枢突出离线矢量毛笔书法 `SSS–C` 大印记（错落连携挥毫、枯笔飞白、朱砂篆印角章与段位专属金属浮雕）+ 头衔战绩与紧凑六档剑格进度尺，底栏收敛为 6 引擎占比与幂律底注，全面适配黑曜、碳金与浅色模式。
+- **Refreshed Anonymized Store Showcase (`assets/*.png`) / 脱敏商店高清图刷新**: Re-rendered `cover.png`, `screenshot-zh.png`, `screenshot-en.png`, and `screenshot-light.png` at `1600×1000` using strictly anonymized engineering fixtures with PNG metadata stripped. / 使用 100% 脱敏通用工程数据重绘 4 张 `1600×1000` 商店高清展示图并剥离所有 PNG 辅助元数据块。
+
+### Summary of v1.8.0–v1.8.4 Highlights
+- **Machine-wide Deduplicated Token Rank / 全机去重 Token 算力天梯**: Six-engine deduplicated accounting with rolling 30-day monthly run rate, exact local-day peak, and six-grade `SSS–C` calligraphy achievement scale.
+- **Auto-Slim 0-Token Disk Hygiene / Auto-Slim 红绿分级磁盘自动自愈**: Strict allowlist cleanup for idle build caches, Playwright N-1 caches, unreferenced Hugging Face blobs, and retired MLX KV caches with a 100-entry JSONL audit ledger.
+- **Work-Tab Bloat & Clean-Tab Handoff / 工作页体积检测与纯净页止血**: Measures the larger of the Orca journal and sampled Antigravity DB + WAL (warning at 40 MiB, critical at 80 MiB), with one-click `HANDOFF.md` prompt copy and clean-tab launch. / 对比 Orca 日志与底层 Antigravity SQLite + WAL 采样体积（40 MiB 预警、80 MiB 严重告警），支持一键复制 `HANDOFF.md` 交接提示并新开纯净页。
+- **Zero-`.pyc` Plugin Integrity Protection / Python 3.14 零 `.pyc` 完整性保护**: Enforces `sys.dont_write_bytecode = True`, `python3 -B`, and `PYTHONDONTWRITEBYTECODE=1` across worker, CLI, and precheck entrypoints to prevent plugin integrity hash drift.
+
+## [1.8.3] - 2026-12-23
+
+### Added
+- **Daily peak and five-grade leverage scale / 单日高峰与五档算力标尺**: Token indexing now keeps local-calendar-day totals, reports the exact peak day, and classifies monthly leverage from S through D with bilingual labels.
+- **Work-tab alert compatibility**: Existing large-work-tab thresholds remain a warning at 40 MiB and a critical alert at 80 MiB.
+- **工作页告警兼容**: 既有工作页体积阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
+
+## [1.8.2] - 2026-12-23
+
+### Added
+- **Machine-wide token leverage telemetry / 全机 AI 算力杠杆**: Adds deduplicated six-engine token accounting, rolling 30-day monthly estimates, and bilingual tier bands with bounded incremental indexing.
+- **Work-tab alert compatibility**: Existing large-work-tab thresholds remain a warning at 40 MiB and a critical alert at 80 MiB.
+- **工作页告警兼容**: 既有工作页体积阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
+
+
+## [1.8.1] - 2026-12-23
+
+### Added
+- **Auto-Slim Disk Hygiene / 磁盘自动瘦身守护**: Adds a strict allowlist for idle build caches, Playwright N-1 caches, unreferenced Hugging Face blobs, and retired MLX KV caches. Cleanup is previewable, auditable in a 100-entry JSONL ledger, and never removes source, Git metadata, distribution output, or complete model directories. / 为闲置构建缓存、Playwright N-1 缓存、无引用 Hugging Face 残块与退役 MLX KV 缓存提供严格白名单。清理支持预览并写入最近 100 条 JSONL 台账，绝不删除源码、Git 元数据、发布产物或完整模型目录。
+- **Six-hour precheck integration / 6 小时巡检接入**: Preserves the existing fleet-lint signal and mobile alert cooldown contract while fail-open applying green cache hygiene under an 8-second budget. / 保留现有 fleet-lint 信号和移动告警冷却协议，在 8 秒预算内以故障开放策略执行绿灯缓存清理。
+- **Work-tab alert compatibility / 工作页告警兼容**: Existing large-work-tab thresholds remain a 40 MiB warning and an 80 MiB critical alert. / 既有工作页体积阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
+
+## [1.8.0] - 2026-12-17
+
+### Added
+- **Large work tabs / 工作页体积提醒**: Warns at 40 MiB and reports a critical alert at 80 MiB, using the larger of the Orca journal size and the sampled Antigravity conversation DB plus WAL size. Backend coverage is limited to this SQLite store. An incomplete scan shows a warning. / 取 Orca 日志体积与 Antigravity 会话 DB 加 WAL 采样体积中的较大值，40 MiB 预警、80 MiB 严重告警。底层文件检查覆盖该 SQLite 存储；扫描不完整时会提示。
+- **Manual handoff / 手动交接**: Copy the HANDOFF.md prompt and open a clean chat in the same workspace when its launch settings are available. The button requests Chat mode without a prompt. Orca may fall back to a terminal. / 可复制 HANDOFF.md 交接提示，有可用启动配置时可在同工作区新开对话。请求以聊天模式启动，不自动提交提示词。Orca 可能回退到终端。
+- **Home Chat audit fields / 主聊天审计字段**: Audit JSON reports the session ID, activity, size and scan status for external consumers. / 审计 JSON 提供主聊天的会话 ID、活动、体积和扫描状态，供外部工具使用。
+
 ## [1.7.0] - 2026-12-14
 
 ### Added
@@ -11,7 +52,7 @@
 ### Added
 - **3-Layer Bot Configuration (`Agent × Model × Effort`)**: Bot Gauges show each bot's launch model, launch effort, and the home-session active model and effort, including drift when the live home session no longer matches the pinned launch model.
 - **24h context token ledger**: Read-only rollup of per-turn `journal_items` `body.contextUsage.used` over the last 24 hours (reported, estimated, or turns-only when a provider returns zero token estimates), plus unassigned child-worktree workers grouped by provider. Counts are cumulative context-window reads, not billed tokens. Message text is never read into the ledger.
-- **Generic 3-layer mismatch alerts**: Five fleet heuristics (retired Argon, high-frequency heavy Carbon, extreme effort, unpinned Grok/Codex/Claude models, and home-session model drift) highlight the offending layer and offer a copyable `orca bot set` command. Rules use agent, model, effort, and 24h turn counts only.
+- **Generic 3-layer mismatch alerts**: Five fleet heuristics (retired models, frequent use of compute-heavy models, extreme effort, unpinned Grok/Codex/Claude models, and home-session model drift) highlight the offending layer and offer a copyable `orca bot set` command. Rules use agent, model, effort, and 24h turn counts only.
 - **Bot Gauges sub-view**: `3-Layer & Tokens` and `Chat Size` in both Obsidian and Forged Carbon skins, in English and Simplified Chinese. Chat Size keeps the existing KB / zstd bars and the Show all toggle.
 
 ### Changed
@@ -34,19 +75,19 @@
 ## [1.4.5] - 2026-12-12
 
 ### Changed
-- **Refreshed Store & README Showcase Assets (`assets/*.png`)**: Replaced legacy `v1.1.1` screenshots (`cover.png`, `screenshot-en.png`, `screenshot-zh.png`, `screenshot-light.png`) and `orca-plugin.json` gallery captions with authentic `1600×1000` renders of the shipped Dual-Skin Precision HUD (`A1 Obsidian Halo` ⇄ `A3 Forged Carbon Gold`), showcasing human-vs-AI worktime leverage, the 7-dimension labeled micro-key inline inspector, the 4-period (`Morning / Noon / Evening / Night`) cron schedule view, and bilingual dark/light appearances.
+- **Refreshed Store & README Showcase Assets (`assets/*.png`)**: Replaced legacy `v1.1.1` screenshots (`cover.png`, `screenshot-en.png`, `screenshot-zh.png`, `screenshot-light.png`) and `orca-plugin.json` gallery captions with authentic `1600×1000` renders of the shipped Dual-Skin Precision HUD (`Obsidian Halo` ⇄ `Forged Carbon Gold`), showcasing human-vs-AI worktime leverage, the 7-dimension labeled micro-key inline inspector, the 4-period (`Morning / Noon / Evening / Night`) cron schedule view, and bilingual dark/light appearances.
 - **Documentation Sync**: Updated `README.md` with material-skin toggle instructions (`◆ 黑曜` / `◆ 碳金`) and a consolidated `v1.4.4–v1.4.5` capability summary alongside the release highlights.
 
 ## [1.4.4] - 2026-12-12
 
 ### Added
-- **Precision HUD Dual-Skin Interface (`A1 Obsidian Halo` ⇄ `A3 Forged Carbon Gold`)**: Re-engineered the `366px` sidebar UI into a borderless Precision HUD featuring a persistent `doctor.setSkin` theme switcher (`◆ 黑曜` / `◆ 碳金`). `A1` aligns with CleanNest's obsidian halo & 3D pearl slider track; `A3` features 2×2 twill carbon-fiber weave, brushed gunmetal bevels, platinum-champagne gradient numerals, 24/36-tick 18K gold machined scales, and a brushed gunmetal & 18K champagne-rimmed self-heal button. Deduplicated process memory readouts, unified stuck-automation + safe-cleanup actions into one primary CTA, collapsed healthy daemons to a single footer line, and merged Workspaces / Bot Gauges / Cron Schedule into a 3-in-1 segmented deck.
+- **Precision HUD Dual-Skin Interface (`Obsidian Halo` ⇄ `Forged Carbon Gold`)**: Re-engineered the `366px` sidebar UI into a borderless Precision HUD featuring a persistent `doctor.setSkin` theme switcher (`◆ 黑曜` / `◆ 碳金`). Obsidian aligns with CleanNest's obsidian halo & 3D pearl slider track; Forged Carbon features 2×2 twill carbon-fiber weave, brushed gunmetal bevels, platinum-champagne gradient numerals, 24/36-tick 18K gold machined scales, and a brushed gunmetal & 18K champagne-rimmed self-heal button. Deduplicated process memory readouts, unified stuck-automation + safe-cleanup actions into one primary CTA, collapsed healthy daemons to a single footer line, and merged Workspaces / Bot Gauges / Cron Schedule into a 3-in-1 segmented deck.
 - **7-Dimension Labeled Micro-Keys & Inline Dimension Inspector**: Replaced ambiguous top-bar LED dashes with a 7-column labeled micro-key strip (`守护 / 聊天 / 调度 / 插件 / 守则 / 权限 / 散热` | `Core / Chat / Cron / Plug / SOUL / MCP / Mac`) that expands, switches, or dismisses an inline diagnostic inspector (`#dimInspector`) in place with direct one-click fix or card-locate actions.
 - **4-Period Cron Schedule View & RFC 5545 iCal `RRULE` Support**: Extended `_parse_cron_schedule` to parse Orca's native `FREQ=DAILY/WEEKLY/HOURLY/MINUTELY` iCal rules alongside 5-field cron expressions, and organized the Cron tab into a lightweight 4-period busyness bar plus ascending Morning (`06–12`), Afternoon (`12–18`), Evening (`18–24`), Night (`00–06`), and 24h loop lists.
 - **Human vs. AI Worktime & Parallel Ratio Telemetry**: Added read-only `_collect_orca_usage_stats` parsing numeric aggregates (`firstEventAt`, `totalAgentTimeMs`, `totalAgentsSpawned`, `totalPRsCreated`) from local `orca-stats.json` (never emitting `countedPRs` URLs) and surfaced the human-vs-agent ratio (`5.2d → 30.6d · 5.9×`) directly inside the hero dual-core pod.
 
 ### Fixed
-- **Calibrate Mobile Group Snapshot Limit to Real 4 MiB (4096 KB) Payload Cap**: Verified against Orca `v1.4.305` IPC limits (`4,194,304` bytes / 4.0 MiB in `reply_too_large`). Raised `GROUP_FROZEN_MOBILE_LAST40_ERR_KB` from `1500 KB` to `4096 KB` (with a `3072 KB` pre-warning tier and `4096 KB` scroll-back threshold), eliminating false-positive critical errors on healthy 2–3 MB groups.
+- **Calibrate Mobile Group Snapshot Limit to Real 4 MiB (4096 KB) Payload Cap**: Verified against Orca `v1.4.305` IPC limits (`4,194,304` bytes / 4.0 MiB in `reply_too_large`). Raised `GROUP_FROZEN_MOBILE_LAST40_ERR_KB` from `1500 KB` to `4096 KB` (with a `3072 KB` pre-warning tier and `4096 KB` scroll-back threshold), eliminating false-positive critical errors on healthy 2–3 MiB groups.
 - **Always Show Version Pill in Sidebar Header**: `#versionPill` was previously overwritten with polling seconds (`15s`) in `panel/doctor.js` and hidden below `378px` in `panel/doctor.css`, making it invisible in Orca's default `366px` sidebar. It now stays visible in a clean neutral badge beside the title (`Doctor v1.4.4`) while keeping poll interval info in its tooltip.
 - **Stale Panel Reopen Guidance on Scan Timeout / Channel Close**: When the plugin is upgraded or restarted while an older panel instance remains open, clicking Scan now detects disconnected/timed-out IPC channels (28s guard) and explicitly instructs the user to click Orca's top-right `Doctor` toolbar button to close and reopen the panel.
 - **Decluttered Sidebar UI & Triage Cards**: Removed the redundant verdict box at the top of the panel, aggregated stuck/broken automation runs into compact summary chips, shortened card hints/steps to eliminate duplicate text walls, and collapsed passed client-smoothness items into a single summary line with warning-first display.
@@ -93,7 +134,7 @@
 - **Active Group Member Session Bloat Check (PR #6)**: `home_chat_bloat` audits every active `bot-group-member-*` session (excluding `formerSessionIds`) strictly read-only, with tool `output_blob` size breakdown and separate cloud / local `pi` thresholds.
 - **Root-Cause Cards with Steps and Folded Evidence**: Findings now carry `summary`, `steps`, `groupKey`, and `metric`. The action queue merges findings that share a cause into one card (for example, all bloated members of the same group), shows a one-line summary with a size meter per member, lists ordered manual steps with **Copy steps**, and folds raw evidence by default.
 - **Quick-Fix Bar**: Pending safe online optimizations (such as rotated logs and old DB backups) surface at the top of the action queue with a single **Fix now** button.
-- **48h Trend Tracking and Early Warnings**: The worker records session DB (+WAL) and renderer memory at most every 30 minutes in plugin storage (14-day retention). After 6 hours of history it shows `Session DB 48h +N MB` and raises warnings when the session DB grows ≥ 80 MB/day or the renderer grows ≥ 500 MB to ≥ 1500 MB, keeping summary and dimension counts consistent.
+- **48h Trend Tracking and Early Warnings**: The worker records session DB (+WAL) and renderer memory at most every 30 minutes in plugin storage (14-day retention). After 6 hours of history it shows `Session DB 48h +N MiB` and raises warnings when the session DB grows ≥ 80 MiB/day or the renderer grows ≥ 500 MiB to ≥ 1500 MiB, keeping summary and dimension counts consistent.
 - **Anonymized Orca Issue Draft for Swallowed Group Replies**: `group_reply_swallowed` findings include a ready-to-file issue draft (Orca and macOS versions, hit counts, timing deltas) with **no group names, bot names, or message text**, available via **Copy issue draft**.
 
 ## [1.2.2] - 2026-12-10

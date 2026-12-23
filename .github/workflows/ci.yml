@@ -16,9 +16,13 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
           persist-credentials: false
 
@@ -28,30 +32,45 @@ jobs:
           python-version: "3.11"
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: "22"
 
-      - name: Cache Orca package
-        id: orca-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/orca-deb
-          key: orca-deb-${{ env.ORCA_VERSION }}-linux-x64
+      - name: Install the test runner
+        run: python3 -m pip install --disable-pip-version-check pytest==8.4.2
 
-      - name: Download Orca package
-        if: steps.orca-cache.outputs.cache-hit != 'true'
+      # Review test names before updating the exact counts and sorted identity digests.
+      - name: Run Python tests with a disconnected Orca CLI
         run: |
-          mkdir -p "$RUNNER_TEMP/orca-deb"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/orca-deb/orca.deb" \
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/offline-bin"
+          printf '#!/bin/sh\nexit 127\n' > "$RUNNER_TEMP/offline-bin/orca"
+          chmod +x "$RUNNER_TEMP/offline-bin/orca"
+          export PATH="$RUNNER_TEMP/offline-bin:$PATH"
+          export ORCA_DOCTOR_ORCA_BIN="$RUNNER_TEMP/offline-bin/orca"
+          export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+          status=0
+          : > "$RUNNER_TEMP/pytest.xml"
+          python3 -m pytest -q -ra --junitxml="$RUNNER_TEMP/pytest.xml" || status=$?
+          python3 scripts/check_test_counts.py junit "$RUNNER_TEMP/pytest.xml" --expected 177 \
+            --identity-sha256 9771aa0f4d48d820889fd2eccedd34192f85fd33d21083903931d5afb2fb1c5b
+          if (( status != 0 )); then exit "$status"; fi
+          python3 -m unittest discover -s tests -v
+
+      - name: Prepare the Orca CLI
+        run: |
+          set -euo pipefail
+          # Local macOS replays use the installed CLI without installing the plugin.
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            command -v orca
+            exit 0
+          fi
+          deb="$RUNNER_TEMP/orca.deb"
+          curl -fsSL --retry 3 -o "$deb" \
             "https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-ide_${ORCA_VERSION}_amd64.deb"
-
-      - name: Verify and expose Orca CLI
-        run: |
-          deb="$RUNNER_TEMP/orca-deb/orca.deb"
-          actual="$(openssl dgst -sha512 -binary "$deb" | base64 -w0)"
-          if [ "$actual" != "$ORCA_DEB_SHA512" ]; then
-            echo "::error::orca-ide_${ORCA_VERSION}_amd64.deb does not match ORCA_DEB_SHA512."
+          actual="$(openssl dgst -sha512 -binary "$deb" | openssl base64 -A)"
+          if [[ "$actual" != "$ORCA_DEB_SHA512" ]]; then
+            echo "::error::Orca package SHA-512 mismatch"
             exit 1
           fi
           dpkg-deb -x "$deb" "$RUNNER_TEMP/orca"
@@ -59,18 +78,23 @@ jobs:
           ln -s "$RUNNER_TEMP/orca/opt/Orca/resources/bin/orca-ide" "$RUNNER_TEMP/bin/orca"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Run Python unit tests
-        run: python3 -m unittest discover -s tests -v
-
       - name: Verify release metadata & README sync
         run: bash scripts/sync-release-metadata.sh --check
 
-      - name: Run Orca plugin validator & TypeScript tests
+      - name: Generate plugin types and validate the manifest
         run: |
           orca --version
           orca plugin types .
           orca plugin validate . --json
-          orca plugin test .
+
+      - name: Check individual plugin tests and the TAP summary
+        run: |
+          set -euo pipefail
+          status=0
+          orca plugin test . | tee "$RUNNER_TEMP/plugin.tap" || status=$?
+          python3 scripts/check_test_counts.py tap "$RUNNER_TEMP/plugin.tap" --expected 50 \
+            --identity-sha256 1a9e516fd5a5a989e2feb0f1b349efb61740cbcbc82a59b66bebb6aa8b2700ce
+          exit "$status"
 
       - name: Validate manifest rules, assets & privacy boundaries
         run: |

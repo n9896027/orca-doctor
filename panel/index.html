@@ -13,7 +13,7 @@
           <div class="title-group">
             <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
             <h1>Doctor</h1>
-            <span class="ver-pill" id="versionPill">v1.7.0</span>
+            <span class="ver-pill" id="versionPill">v1.8.4</span>
           </div>
           <div class="top-actions">
             <span class="badge" id="statusBadge" data-state="neutral">--</span>
@@ -31,28 +31,65 @@
       <div class="banner" id="feedbackBanner" role="status" hidden></div>
 
       <main class="content">
-        <!-- 首屏双核主仪表（算力杠杆 + 流畅度 + 材质标尺） -->
+        <!-- 首屏成就主仪表（战术副表头 + 毛笔段位主舞台 + 证据底栏） -->
         <section class="hero-pod-shell" id="optimizerSection" aria-labelledby="optimizerTitle">
           <div class="hero-pod-in">
-            <div class="hero-pair">
-              <div class="hero-col">
-                <div class="hero-kicker" id="heroLeverageKicker">AI 算力杠杆</div>
-                <div class="num-hero mono" id="heroLeverageVal">--</div>
-                <div class="hero-sub mono" id="heroWorktimeSub">--</div>
+            <div class="hero-tactical-bar">
+              <div class="hero-pair">
+                <div class="hero-col">
+                  <div class="hero-kicker" id="heroLeverageKicker">AI 算力杠杆</div>
+                  <div class="num-hero mono" id="heroLeverageVal">--</div>
+                  <div class="hero-sub mono" id="heroWorktimeSub">--</div>
+                </div>
+                <div class="hero-col is-right">
+                  <div class="hero-kicker" id="optimizerTitle">客户端流畅度</div>
+                  <div class="num-hero mono" id="optimizerScorePill" data-level="moderate">--<small>/100</small></div>
+                  <button type="button" class="hero-sub-btn mono" id="heroSmoothSub" title="点击查看流畅度与设置详情">--</button>
+                </div>
               </div>
-              <div class="hero-col is-right">
-                <div class="hero-kicker" id="optimizerTitle">客户端流畅度</div>
-                <div class="num-hero mono" id="optimizerScorePill" data-level="moderate">--<small>/100</small></div>
-                <button type="button" class="hero-sub-btn mono" id="heroSmoothSub" title="点击查看流畅度与设置详情">--</button>
+              <div id="heroScaleWrap" class="hero-scale-wrap"></div>
+            </div>
+            <div class="machine-token-usage" id="machineTokenUsage" aria-live="polite">
+              <div class="machine-token-hero">
+                <div class="rank-badge-stage" id="machineTokenBadgeStage" data-grade="none" role="img" aria-label="Rank pending"></div>
+                <div class="machine-token-narrative">
+                  <div class="machine-token-tier" id="machineTokenTier">--</div>
+                  <div class="machine-token-kicker" id="machineTokenLabel">全机 Token 月均</div>
+                  <div class="machine-token-main mono" id="machineTokenMain">扫描中… / Scanning…</div>
+                  <div class="machine-token-grade-scale" id="machineTokenGradeScale" aria-label="SSS SS S A B C"></div>
+                </div>
+              </div>
+              <div class="machine-token-bars" id="machineTokenBars"></div>
+              <div class="machine-token-meta">
+                <span class="machine-token-status mono" id="machineTokenStatus">--</span>
+                <span class="machine-token-note" id="machineTokenNote">本机全引擎去重实测 · 按全球 ~2500 万 AI 开发者幂律分布估算</span>
               </div>
             </div>
-            <div id="heroScaleWrap" class="hero-scale-wrap"></div>
             <div class="hero-foot mono" id="heroFootMeta">
               <span id="heroFootLeft">--</span>
               <span id="heroFootRight">--</span>
             </div>
           </div>
         </section>
+
+        <div class="maintenance-bento-grid" id="maintenanceBentoGrid" data-paired="false">
+          <section class="autoslim-card" id="autoSlimCard" aria-labelledby="autoSlimTitle">
+            <div class="autoslim-head">
+              <div class="autoslim-title-row">
+                <h2 id="autoSlimTitle"></h2>
+                <span class="autoslim-pill mono" id="autoSlimKicker"></span>
+              </div>
+              <label class="autoslim-toggle"><span id="autoSlimToggleText"></span><input id="autoSlimToggle" type="checkbox" aria-label="Enable Auto-Slim" /><i></i></label>
+            </div>
+            <div class="autoslim-stats" id="autoSlimStats"></div>
+            <div class="autoslim-foot">
+              <span class="autoslim-ledger" id="autoSlimLedger"></span>
+              <button type="button" class="btn btn-secondary btn-compact" id="autoSlimApply"></button>
+            </div>
+          </section>
+
+          <section class="heal-strip-shell" id="batchOptimizeBar" aria-label="Batch Safe Optimize" hidden></section>
+        </div>
 
         <!-- 合并自愈与异常分拣区 -->
         <section class="section-triage" id="findingsSection" aria-label="Action Queue">
@@ -153,6 +190,7 @@
               <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
             </summary>
             <div class="util-body">
+              <p id="botRouteNotice" class="wt-note" role="status" hidden></p>
               <form class="consult-form" id="consultForm">
                 <label class="sr-only" for="symptomInput" id="symptomLabel">Describe an unknown symptom</label>
                 <input

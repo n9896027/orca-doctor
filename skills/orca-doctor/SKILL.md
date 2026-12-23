@@ -41,16 +41,18 @@ Supported allowlisted actions:
 - `add_once_deadline:<automationId>`
 - `stagger_pi_schedule:<automationId>`
 - `cancel_stuck_automation_run:<automationId>:<runId>`
-- `stop_external_worker:<dispatchId>:<terminalHandle>`
+- `stop_external_worker:<dispatchId>:<terminalHandle>` (explicit per-worker request, preserve the terminal unless current ownership and exit are confirmed)
 - `disable_faulty_plugin:<pluginKey>` (refuses to disable `local.doctor` / `n9896027.doctor`)
 - `append_soul_no_reply_rule:<botFolder>`
-- `tighten_codex_global_mcp:<mcpName>` (creates `.bak.YYYYMMDD` backup and verifies with `codex mcp list --json`, rolling back on failure)
+- `tighten_codex_global_mcp:<mcpName>` (creates a unique private backup and verifies with `codex mcp list --json`, rolling back on failure unless another edit intervened)
+- `open_clean_tab:<sessionId>` (user-clicked launch of a matching clean chat tab in the same workspace via `orca agent launch --surface chat --focus`, never passing an auto-run `--prompt`)
 
 ### 4. Investigate Unknown Failures
 Consult [references/orca-internals.md](references/orca-internals.md) for table schemas and runtime paths. Always **report root cause and lowest-risk options for user confirmation before mutating non-allowlisted config**, and never kill active worktrees without checking `orca worktree ps --since 2h`.
 
 ## Hard Security Boundaries
 
-- **Never write directly to Orca SQLite**: `orcad` owns in-memory and WAL state; all DB reads in Doctor must use `?mode=ro`, never mutate `orchestration.db` / `profile-state.db` / `agent-session-domain.db` (online or offline) or quit/relaunch Orca to bypass DB locks, and all runtime mutations must go through official `orca` CLI commands.
+- **Never write directly to Orca SQLite**: `orcad` owns in-memory and WAL state; all DB reads in Doctor must use `?mode=ro`, never mutate `orchestration.db` / `profile-state.db` / `agent-session-domain.db` (online or offline) or quit/relaunch Orca to bypass DB locks, and never retry with `immutable=1`.
+- **Optimization boundaries**: Workspace cleanup is preview-only. Review host rules manually. Other actions include moving old logs and backups to Trash, hiding eligible repos on older hosts, releasing reclaimable workers and sending `SIGTERM` to verified orphan helpers.
 - **Zero credential access**: Never read or emit `.env*`, `.secrets`, `vault` / `secret` directories, `MEMORY.md`, private keys, or API tokens; always sanitize outputs through `redact_text()`.
 - **Do not interrupt active workers**: Inspect `orca worktree ps --since 2h` before touching any terminal or process.

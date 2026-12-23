@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { DoctorSnapshot } from './protocol'
-import { appendTrendSample, avvia, computeTrend, deactivate } from './worker'
+import { applyDismissedFindings, appendTrendSample, avvia, computeTrend, deactivate } from './worker'
 
 let activeWorker: TestWorker | null = null
 
@@ -161,12 +161,22 @@ test('error findings emit danger statusBar tone and deduplicate notifications ac
 test('doctor.fix executes allowlisted fix, triggers rescan, handles failure truthfully, and prevents reentrancy', async () => {
   const host = makeHost()
   let fixed = false
-  let releaseSlowFix: (() => void) | null = null
+  let releaseSlowFix!: () => void
 
   const warnSnap = makeSnapshot({
     status: 'warning',
-    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 1, fixableCount: 1 },
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 2, fixableCount: 2 },
     findings: [
+      {
+        id: 'auto-dup-failing',
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: 'Duplicate trigger',
+        evidence: 'fixture',
+        fixable: true,
+        fixAction: 'dedupe_automation_triggers:fail_case',
+        fixLabel: 'Dedupe',
+      },
       {
         id: 'auto-dup',
         dimension: 'automation_health',
@@ -224,12 +234,59 @@ test('doctor.fix executes allowlisted fix, triggers rescan, handles failure trut
   assert.equal(r2.ok, false)
   assert.ok(r2.message.includes('进行中'))
 
-  releaseSlowFix?.()
+  releaseSlowFix()
   const r1 = await p1
   assert.equal(r1.ok, true)
   assert.equal(r1.snapshot?.status, 'healthy')
   assert.ok(activeWorker.posts.some((p) => p.event === 'doctor.updated'))
 })
+
+for (const route of ['configured', 'automatic', 'dedicated']) {
+  for (const name of ['metered-builder', 'DSH', 'Forge', 'lead-coordinator']) {
+    test(`manual handoff admission for ${route} route with ${name}`, async () => {
+      const dedicated = route === 'dedicated'
+      const host = makeHost({ consultBot: route === 'automatic' ? '' : name })
+      const snap = makeSnapshot()
+      snap.vitals.workers = {
+        ...snap.vitals.workers,
+        fallbackBotName: route === 'configured' ? 'fleet-local' : name,
+        doctorBotExists: dedicated,
+        doctorBotName: dedicated ? 'orca-doctor' : null,
+      }
+      const sent: string[] = []
+      activeWorker = await mountWorker({
+        default: (orca) => avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+            assert.ok(args.includes('handoff'))
+            sent.push(args[args.indexOf('--to') + 1])
+            return { stdout: '{"ok":true}', stderr: '', exitCode: 0 }
+          },
+        }),
+        deactivate,
+      }, { host })
+      const preview = await activeWorker.request('doctor.snapshot')
+      const consult = await activeWorker.request('doctor.consult', { symptom: 'Check status', force: true })
+      const proposal = await activeWorker.request('doctor.proposeBot')
+      const expected = dedicated ? 'orca-doctor' : name === 'lead-coordinator' ? name : ''
+      assert.equal(preview.vitals.workers.handoff?.targetBot, expected)
+      assert.equal(consult.targetBot, expected)
+      assert.equal(consult.ok, Boolean(expected))
+      assert.equal(proposal.ok, expected === 'lead-coordinator')
+      assert.deepEqual(sent, dedicated ? ['bot:orca-doctor'] : expected ? ['bot:lead-coordinator', 'bot:lead-coordinator'] : [])
+      if (dedicated) assert.equal(proposal.alreadyRequested, true)
+      if (!expected) {
+        assert.equal(consult.message, preview.vitals.workers.handoff?.blockedReason)
+        assert.equal(proposal.message, consult.message)
+        assert.match(consult.message, /本地诊断.*免费或包月.*orca-doctor/)
+        assert.deepEqual(consult.snapshot?.dimensions, snap.dimensions)
+        assert.equal(host.data().storage['doctor.consultRecords'], undefined)
+        assert.equal(host.data().storage['doctor.proposeBotRequestedAt'], undefined)
+      }
+    })
+  }
+}
 
 test('doctor.consult routes to fallback bot when doctor bot absent and to orca-doctor when present; proposeBot deduplicates', async () => {
   const host = makeHost()
@@ -556,7 +613,7 @@ test('doctor.heartbeat toggles fast polling, doctor.testAlert sends notification
 test('doctor.optimize and optimize command execute optimize_all:safe, return steps, and respect fixLock', async () => {
   const host = makeHost({ language: 'zh' })
   let optimized = false
-  let releaseSlowOpt: (() => void) | null = null
+  let releaseSlowOpt!: () => void
 
   activeWorker = await mountWorker(
     {
@@ -626,7 +683,7 @@ test('doctor.optimize and optimize command execute optimize_all:safe, return ste
                     appliedCount: 1,
                     totalReclaimedMb: 12.5,
                     steps: [{ action: 'trim_rotated_logs:auto', ok: true, message: '已归档', reclaimedMb: 12.5 }],
-                    message: '已完成 1/1 项在线安全优化（累计释放 12.5 MB）',
+                    message: '已完成 1/1 项在线安全优化（累计释放 12.5 MiB）',
                   }),
                   stderr: '',
                   exitCode: 0,
@@ -661,7 +718,7 @@ test('doctor.optimize and optimize command execute optimize_all:safe, return ste
   assert.equal(concurrentFix.ok, false)
   assert.ok(concurrentFix.message.includes('进行中'))
 
-  releaseSlowOpt?.()
+  releaseSlowOpt()
   const optRes = await optPromise
   assert.equal(optRes.ok, true)
   assert.equal(optRes.action, 'optimize_all:safe')
@@ -681,7 +738,7 @@ test('doctor.consult deduplicates in-flight & cooldown finding dispatches, persi
   let wallMs = 1796654000000
   let showFindings = true
   let sendSeq = 0
-  let releaseFirstSend: (() => void) | null = null
+  let releaseFirstSend!: () => void
   const cliCalls: Array<{ args: string[]; stdinText?: string }> = []
 
   const findingA = {
@@ -791,7 +848,7 @@ test('doctor.consult deduplicates in-flight & cooldown finding dispatches, persi
   assert.equal(rOtherFinding.ok, true)
   assert.equal(rOtherFinding.alreadyDispatched, false)
 
-  releaseFirstSend?.()
+  releaseFirstSend()
   const rFirst = await pFirst
   assert.equal(rFirst.ok, true)
   assert.equal(rFirst.alreadyDispatched, false)
@@ -1157,7 +1214,7 @@ test('trend early warnings are injected after 24h growth and keep summary counts
   assert.equal(second.summary.warningCount, 2)
   const sessionFinding = second.findings.find((f) => f.id === 'trend-session-db-growth')!
   assert.ok((sessionFinding.steps || []).length >= 2)
-  assert.ok(sessionFinding.title.includes('+225 MB'))
+  assert.ok(sessionFinding.title.includes('+225 MiB'))
   const stored = host.data().storage['doctor.trendSamples'] as unknown[]
   assert.equal(stored.length, 2)
 })
@@ -1170,13 +1227,13 @@ test('doctor.dismissFinding hides non-fixable findings, updates status bar, auto
       status: 'warning',
       summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 1, fixableCount: 0 },
       dimensions: [
-        { id: 'daemon_health', label: '守护进程', status: 'passed', summary: '正常' },
-        { id: 'chat_health', label: '聊天', status: 'warning', summary: '偏高' },
-        { id: 'automation_health', label: '调度', status: 'passed', summary: '正常' },
-        { id: 'plugin_health', label: '插件', status: 'passed', summary: '正常' },
-        { id: 'policy_health', label: '守则', status: 'passed', summary: '正常' },
-        { id: 'permission_health', label: '权限', status: 'passed', summary: '正常' },
-        { id: 'runtime_health', label: '散热', status: 'passed', summary: '正常' },
+        { id: 'daemon_health', title: '守护进程', status: 'ok', summary: '正常', details: [] },
+        { id: 'chat_health', title: '聊天', status: 'warning', summary: '偏高', details: [] },
+        { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+        { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+        { id: 'policy_health', title: '守则', status: 'ok', summary: '正常', details: [] },
+        { id: 'permission_health', title: '权限', status: 'ok', summary: '正常', details: [] },
+        { id: 'runtime_health', title: '散热', status: 'ok', summary: '正常', details: [] },
       ],
       findings: [
         {
@@ -1186,6 +1243,8 @@ test('doctor.dismissFinding hides non-fixable findings, updates status bar, auto
           title: 'Bot 主聊天体积偏高',
           evidence: `current=${currentKb}KB`,
           fixable: false,
+          fixAction: null,
+          fixLabel: null,
           metric: { currentKb, limitKb: 900 },
         },
       ],
@@ -1250,13 +1309,13 @@ test('doctor.dismissFinding supports trend warnings and rerun_automation finding
     status: 'warning',
     summary: { passedDimensions: 4, totalDimensions: 7, errorCount: 0, warningCount: 3, fixableCount: 2 },
     dimensions: [
-      { id: 'runtime_watchdog', label: '守护', status: 'warning', summary: '会话库增长' },
-      { id: 'home_chat_bloat', label: '聊天', status: 'ok', summary: '正常' },
-      { id: 'automation_health', label: '调度', status: 'warning', summary: '失败与卡死' },
-      { id: 'plugin_health', label: '插件', status: 'ok', summary: '正常' },
-      { id: 'soul_and_group_hygiene', label: '守则', status: 'ok', summary: '正常' },
-      { id: 'mcp_privilege_boundary', label: '权限', status: 'ok', summary: '正常' },
-      { id: 'mac_vitals_and_orphans', label: '散热', status: 'ok', summary: '正常' },
+      { id: 'runtime_watchdog', title: '守护', status: 'warning', summary: '会话库增长', details: [] },
+      { id: 'home_chat_bloat', title: '聊天', status: 'ok', summary: '正常', details: [] },
+      { id: 'automation_health', title: '调度', status: 'warning', summary: '失败与卡死', details: [] },
+      { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+      { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+      { id: 'mcp_privilege_boundary', title: '权限', status: 'ok', summary: '正常', details: [] },
+      { id: 'mac_vitals_and_orphans', title: '散热', status: 'ok', summary: '正常', details: [] },
     ],
     findings: [
       {
@@ -1264,7 +1323,7 @@ test('doctor.dismissFinding supports trend warnings and rerun_automation finding
         dimension: 'runtime_watchdog',
         severity: 'warning',
         title: 'Orca 会话库增长过快',
-        evidence: 'session=715MB',
+        evidence: 'session=715 MiB',
         fixable: false,
         fixAction: null,
         fixLabel: null,
@@ -1288,7 +1347,7 @@ test('doctor.dismissFinding supports trend warnings and rerun_automation finding
         evidence: 'stuck',
         fixable: true,
         fixAction: 'cancel_stuck_automation_run:22222222-2222-4333-8444-555555555555:run-1',
-        fixLabel: '清理僵尸运行',
+        fixLabel: '取消停滞的运行',
       },
     ],
   })
@@ -1431,8 +1490,9 @@ test('audit snapshot keeps 3-layer token ledger fields', async () => {
 function renderDoctorPanel(language: string, snap: Record<string, unknown>) {
   const panelPath = resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.js')
   const source = readFileSync(panelPath, 'utf8')
-  const els: Record<string, ReturnType<typeof makePanelEl>> = {}
+  const els: Record<string, HTMLElement> = {}
   const sandbox = {
+    orca: {},
     els,
     document: {
       documentElement: {
@@ -1440,7 +1500,6 @@ function renderDoctorPanel(language: string, snap: Record<string, unknown>) {
         dataset: {},
         lang: '',
       },
-      getElementById: (id: string) => els[id] || (els[id] = makePanelEl()),
       querySelectorAll: () => [],
       addEventListener() {},
       removeEventListener() {},
@@ -1457,42 +1516,143 @@ function renderDoctorPanel(language: string, snap: Record<string, unknown>) {
   }
   ;(sandbox as { globalThis?: unknown }).globalThis = sandbox
   const ctx = createContext(sandbox)
+  const fixture = resolve(dirname(panelPath), '../tests/panel_dom.cjs')
+  runInContext(readFileSync(fixture, 'utf8'), ctx, { filename: fixture })
   runInContext(source, ctx, { filename: panelPath })
   runInContext(`renderBotChatsChart(${JSON.stringify(snap)})`, ctx)
   return { els, ctx }
 }
 
-function makePanelEl() {
-  const classes: Record<string, boolean> = {}
-  const attrs: Record<string, string> = {}
-  const el = {
-    hidden: false,
-    textContent: '',
-    innerHTML: '',
-    title: '',
-    dataset: {} as Record<string, string>,
-    classList: {
-      toggle(name: string, on?: boolean) {
-        classes[name] = on ?? !classes[name]
-      },
-      add(name: string) {
-        classes[name] = true
-      },
-      remove(name: string) {
-        classes[name] = false
-      },
-      contains: (name: string) => Boolean(classes[name]),
-    },
-    setAttribute(key: string, value: string) {
-      attrs[key] = value
-    },
-    getAttribute: (key: string) => attrs[key] ?? null,
-    addEventListener() {},
-    querySelectorAll: () => [],
-    closest: () => null,
+test('panel retains diagnostics and blocks both consultation forms and proposals before the bridge', async () => {
+  const snap = makeSnapshot()
+  const message = 'Local diagnostics only. Choose a subscription bot.'
+  snap.vitals.workers.handoff = { targetBot: '', blockedReason: message }
+  const { ctx, els } = renderDoctorPanel('en-US', { ...snap })
+  const calls: string[] = []
+  ctx.orca.plugin = { request: async (name: string) => { calls.push(name) } }
+  runInContext(`snapshot = ${JSON.stringify(snap)}; renderConsultSection(snapshot); renderFindings(snapshot)`, ctx)
+  const localReport = els.findingsBody.innerHTML
+  await runInContext("doConsult('Check')", ctx)
+  await runInContext("doConsult('Check', 'sample', {force: true})", ctx)
+  await runInContext('doProposeBot()', ctx)
+  assert.deepEqual(calls, [])
+  assert.equal(els.feedbackBanner.textContent, message)
+  assert.equal(els.botRouteNotice.textContent, message)
+  assert.equal(els.proposeBotBtn.hidden, true)
+  assert.equal(els.findingsBody.innerHTML, localReport)
+  runInContext("snapshot.vitals.workers.handoff = { targetBot: 'lead-coordinator', blockedReason: '' }; renderConsultSection(snapshot)", ctx)
+  assert.equal(els.botRouteNotice.hidden, true)
+  assert.equal(els.proposeBotBtn.hidden, false)
+  assert.ok(els.botStateMeta.textContent?.includes('lead-coordinator'))
+})
+
+test('panel preserves literal text and attribute boundaries for findings, banners and chart labels', () => {
+  const label = 'A "quoted" <sample> & B'
+  const snap = {
+    ...makeSnapshot(),
+    findings: [{ id: 'item', severity: 'error', title: label, evidence: label, copyCommands: [{ text: label }] }],
+    telemetry: { automations: { cronCount: 1, cronJobs: [{ name: label, rrule: 'daily', minutes: [15] }] } },
   }
-  return el
-}
+  const { ctx, els } = renderDoctorPanel('en-US', snap)
+  runInContext(`snapshot = ${JSON.stringify(snap)}; renderFindings(snapshot); renderAutomationRuler(snapshot)`, ctx)
+  runInContext(`showBanner('ok', ${JSON.stringify(label)}, ${JSON.stringify(label)})`, ctx)
+  assert.equal(els.feedbackBanner.textContent, label + label)
+  assert.ok(els.feedbackBanner.innerHTML.includes('<code class="banner-code">'))
+  assert.ok(els.findingsBody.innerHTML.includes('data-copy-cmd="A &quot;quoted&quot; &lt;sample&gt; &amp; B"'))
+  assert.ok(els.autoRulerWrap.textContent?.includes(label))
+  assert.equal(runInContext("formatCronMoment({ hourly: true, hourSpec: 'hourly', minutes: [5] })", ctx), 'hourly :05')
+  assert.equal(runInContext("formatCronMoment({ hourly: true, hourSpec: '2', minutes: [15] })", ctx), '2h :15')
+  for (const el of [els.feedbackBanner, els.findingsBody, els.autoRulerWrap]) {
+    assert.ok(el.innerHTML.includes('&lt;sample&gt;'))
+    assert.ok(!el.innerHTML.includes('<sample>'))
+  }
+  runInContext("showBanner('ok', '')", ctx)
+  assert.equal(els.feedbackBanner.innerHTML, '')
+})
+
+test('panel renders six-grade scale and localized daily peak beside monthly tokens', () => {
+  const scale = ['SSS', 'SS', 'S', 'A', 'B', 'C'] as const
+  const cases = [
+    {
+      monthlyTokens: 35_000_000_000, grade: 'SSS',
+      zhVal: '350.0 亿/月', enVal: '35.0B/mo',
+      zhTitle: 'SSS: ≥300亿/月', enTitle: 'SSS: ≥30B/mo',
+      tier: { zh: 'SSS级 全时无人舰队 · 全球 Top <0.01%', en: 'SSS-Tier 24/7 Unattended Fleet · Global Top <0.01%' },
+    },
+    {
+      monthlyTokens: 15_700_000_000, grade: 'SS',
+      zhVal: '157.0 亿/月', enVal: '15.7B/mo',
+      zhTitle: 'SS: 80–300亿/月', enTitle: 'SS: 8B–30B/mo',
+      tier: { zh: 'SS级 自治舰队 · 全球 Top 0.01%–0.1%', en: 'SS-Tier Autonomous Fleet · Global Top 0.01%–0.1%' },
+    },
+    {
+      monthlyTokens: 3_000_000_000, grade: 'S',
+      zhVal: '30.0 亿/月', enVal: '3.0B/mo',
+      zhTitle: 'S: 15–80亿/月', enTitle: 'S: 1.5B–8B/mo',
+      tier: { zh: 'S级 多路并行编排 · 全球 Top 0.1%–1%', en: 'S-Tier Parallel Orchestrator · Global Top 0.1%–1%' },
+    },
+    {
+      monthlyTokens: 600_000_000, grade: 'A',
+      zhVal: '6.0 亿/月', enVal: '600.0M/mo',
+      zhTitle: 'A: 3–15亿/月', enTitle: 'A: 300M–1.5B/mo',
+      tier: { zh: 'A级 重度开发单兵 · 全球 Top 1%–5%', en: 'A-Tier Heavy Agentic Builder · Global Top 1%–5%' },
+    },
+    {
+      monthlyTokens: 100_000_000, grade: 'B',
+      zhVal: '1.0 亿/月', enVal: '100.0M/mo',
+      zhTitle: 'B: 0.5–3亿/月', enTitle: 'B: 50M–300M/mo',
+      tier: { zh: 'B级 日常编码主力 · 全球 Top 5%–25%', en: 'B-Tier Daily Coding Mainstay · Global Top 5%–25%' },
+    },
+    {
+      monthlyTokens: 10_000_000, grade: 'C',
+      zhVal: '1000.0 万/月', enVal: '10.0M/mo',
+      zhTitle: 'C: &lt;0.5亿/月', enTitle: 'C: &lt;50M/mo',
+      tier: { zh: 'C级 轻度对话辅助 · 全球常规 75%', en: 'C-Tier Light Chat & Assist · Global Mainstream 75%' },
+    },
+  ]
+  for (const item of cases) {
+    const snap = {
+      ...makeSnapshot(),
+      telemetry: {
+        machineTokenUsage: {
+          status: 'ok', partial: false, totalTokens: 1_000_000_000, outputTokens: 1,
+          monthlyTokens: item.monthlyTokens, monthlyYi: item.monthlyTokens / 1e8, monthlyBillions: item.monthlyTokens / 1e9,
+          peakDailyTokens: 125_000_000, peakDailyYi: 1.25, peakDailyBillions: 0.125,
+          peakDailyDate: '2026-12-22', grade: item.grade, gradeScale: [...scale],
+          tier: item.tier,
+          activeSpanDays: 30, engines: [], note: { zh: 'note', en: 'note' },
+        },
+      },
+    }
+    const zhPanel = renderDoctorPanel('zh-CN', snap)
+    runInContext(`snapshot = ${JSON.stringify(snap)}; renderMachineTokenUsage(snapshot)`, zhPanel.ctx)
+    assert.ok(zhPanel.els.machineTokenMain.textContent?.includes(item.zhVal))
+    assert.ok(zhPanel.els.machineTokenMain.textContent?.includes('高峰 1.3 亿/天'))
+    assert.ok(zhPanel.els.machineTokenMain.innerHTML.includes('title="Peak date 2026-12-22"'))
+    assert.equal(zhPanel.els.machineTokenBadgeStage.dataset.grade, item.grade)
+    assert.ok(zhPanel.els.machineTokenBadgeStage.innerHTML.includes('class="rank-brush-svg"'))
+    assert.equal(zhPanel.els.machineTokenBadgeStage.getAttribute('aria-label'), `${item.grade} · ${item.tier.zh}`)
+    assert.equal(zhPanel.els.machineTokenTier.getAttribute('aria-label'), item.tier.zh)
+    const zhExpectedTitle = item.tier.zh.split(' · ')[0].replace(new RegExp(`^${item.grade}级\\s*`), '')
+    const zhExpectedPct = item.tier.zh.split(' · ')[1]
+    assert.ok(zhPanel.els.machineTokenTier.innerHTML.includes(`<span class="rank-title">${zhExpectedTitle}</span>`))
+    assert.ok(zhPanel.els.machineTokenTier.innerHTML.includes(`<span class="rank-pct">${zhExpectedPct.replaceAll('<', '&lt;')}</span>`))
+    assert.ok(!zhPanel.els.machineTokenTier.textContent?.includes(`${item.grade}级`))
+    assert.equal(zhPanel.els.machineTokenGradeScale.textContent, 'SSSSSSABC')
+    assert.ok(zhPanel.els.machineTokenGradeScale.innerHTML.includes(`class="machine-token-grade is-active" title="${item.zhTitle}">${item.grade}</span>`))
+
+    const enPanel = renderDoctorPanel('en-US', snap)
+    runInContext(`snapshot = ${JSON.stringify(snap)}; renderMachineTokenUsage(snapshot)`, enPanel.ctx)
+    assert.ok(enPanel.els.machineTokenMain.textContent?.includes(item.enVal))
+    assert.equal(enPanel.els.machineTokenBadgeStage.dataset.grade, item.grade)
+    assert.equal(enPanel.els.machineTokenBadgeStage.getAttribute('aria-label'), `${item.grade} · ${item.tier.en}`)
+    assert.equal(enPanel.els.machineTokenTier.getAttribute('aria-label'), item.tier.en)
+    const enExpectedTitle = item.tier.en.split(' · ')[0].replace(new RegExp(`^${item.grade}-Tier\\s*`), '')
+    assert.ok(enPanel.els.machineTokenTier.innerHTML.includes(`<span class="rank-title">${enExpectedTitle.replaceAll('&', '&amp;')}</span>`))
+    assert.ok(!enPanel.els.machineTokenTier.textContent?.includes(`${item.grade}-Tier`))
+    assert.ok(enPanel.els.machineTokenGradeScale.innerHTML.includes(`class="machine-token-grade is-active" title="${item.enTitle}">${item.grade}</span>`))
+  }
+})
 
 test('panel switches 3-layer tokens and chat size in both languages without pii', () => {
   const probeEmail = 'person' + '@' + 'example.com'
@@ -1736,4 +1896,392 @@ test('layer layout keeps full bot names and shows model drift without pii', () =
   assert.ok(html.includes('high -&gt; max'))
   assert.ok(!html.includes(probeEmail))
   assert.ok(!html.includes('/Users/'))
+})
+
+test('open_clean_tab work-tab bloat finding stays out of batch heal, supports dismiss/reopen, and renders dual buttons', async () => {
+  const host = makeHost({ language: 'zh' })
+  const executedActions: string[] = []
+  let currentKb = 50 * 1024
+  const buildSnap = () =>
+    makeSnapshot({
+      status: 'warning',
+      summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 1, fixableCount: 1 },
+      dimensions: [
+        { id: 'runtime_watchdog', title: '守护', status: 'ok', summary: '正常', details: [] },
+        { id: 'home_chat_bloat', title: '聊天', status: 'warning', summary: '工作页体积偏高', details: [] },
+        { id: 'automation_health', title: '调度', status: 'ok', summary: '正常', details: [] },
+        { id: 'plugin_health', title: '插件', status: 'ok', summary: '正常', details: [] },
+        { id: 'soul_and_group_hygiene', title: '守则', status: 'ok', summary: '正常', details: [] },
+        { id: 'mcp_privilege_boundary', title: '权限', status: 'ok', summary: '正常', details: [] },
+        { id: 'mac_vitals_and_orphans', title: '散热', status: 'ok', summary: '正常', details: [] },
+      ],
+      findings: [
+        {
+          id: 'work-tab-bloat-abc12345',
+          dimension: 'home_chat_bloat',
+          severity: 'warning',
+          title: 'Demo Tab 上下文与媒体库体积偏高 (50.0 MiB)',
+          hint: '先复制交接词在原页保存 HANDOFF.md，再点按钮按相同配置新建对话并关闭旧页',
+          evidence: 'session=abc12345, effective=50.0 MiB',
+          fixable: true,
+          fixAction: 'open_clean_tab:abc12345-6789-0000-1111-222233334444',
+          fixLabel: '按相同配置新建对话',
+          copyCommands: [
+            {
+              id: 'copy-handoff-md',
+              label: '复制交接提示 (HANDOFF.md)',
+              text: 'Save HANDOFF.md',
+            },
+          ],
+          metric: { currentKb, limitKb: 40960 },
+        },
+      ],
+    })
+
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              return { stdout: JSON.stringify(buildSnap()), stderr: '', exitCode: 1 }
+            }
+            if (args.includes('fix')) {
+              const idx = args.indexOf('--action')
+              if (idx >= 0 && args[idx + 1]) executedActions.push(args[idx + 1]!)
+              return { stdout: JSON.stringify({ ok: true, action: args[idx + 1], message: 'ok' }), stderr: '', exitCode: 0 }
+            }
+            return { stdout: '{}', stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+
+  const snap = await activeWorker.request('doctor.snapshot')
+  const zh = renderDoctorPanel('zh-CN', { ...snap })
+  runInContext(`renderFindings(${JSON.stringify(snap)})`, zh.ctx)
+  assert.equal(zh.els.findingsBody.innerHTML.includes('一键自愈'), false)
+  assert.ok(zh.els.findingsBody.innerHTML.includes('tri-quick-actions'))
+  assert.ok(zh.els.findingsBody.innerHTML.includes('按相同配置新建对话'))
+  assert.ok(zh.els.findingsBody.innerHTML.includes('复制交接提示 (HANDOFF.md)'))
+
+  const staleAction = await activeWorker.request('doctor.fix', { action: 'open_clean_tab:closed-session' })
+  assert.equal(staleAction.ok, false)
+  assert.equal(executedActions.length, 0)
+
+  const dismissed = await activeWorker.request('doctor.dismissFinding', { ids: ['work-tab-bloat-abc12345'] })
+  assert.equal(dismissed.dismissedCount, 1)
+  assert.equal(dismissed.snapshot?.findings.length, 0)
+
+  currentKb = 75 * 1024
+  const reopened = await activeWorker.request('doctor.rescan')
+  assert.equal(reopened.dismissedCount, 0)
+  assert.equal(reopened.findings.length, 1)
+  assert.equal(executedActions.length, 0)
+})
+
+test('explicit work-tab actions cannot cross the optimizer or whitespace aliases', async () => {
+  const actions: string[] = []
+  activeWorker = await mountWorker({
+    default: (orca) => avvia(orca, {
+      cliScriptPath: '/tmp/fixture.py',
+      runCli: async (args) => {
+        if (args.includes('audit')) return { stdout: JSON.stringify(makeSnapshot()), stderr: '', exitCode: 0 }
+        if (args.includes('fix')) actions.push(args[args.indexOf('--action') + 1]!)
+        return { stdout: '{"ok":true}', stderr: '', exitCode: 0 }
+      },
+    }),
+    deactivate,
+  }, { host: makeHost(), events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] })
+  await activeWorker.request('doctor.snapshot')
+  const bypass = await activeWorker.request('doctor.optimize', { action: 'open_clean_tab:closed-session' })
+  const alias = await activeWorker.request('doctor.fix', { action: 'open_clean_tab :closed-session' })
+  assert.equal(bypass.ok, false)
+  assert.equal(alias.ok, false)
+  assert.equal(actions.length, 0)
+})
+
+test('dismissals cannot hide incomplete scans or escalation from 79 to 80 MiB', () => {
+  const id = 'work-tab-bloat-fixture'
+  const warning = { id: 'work-tab-scan-incomplete', dimension: 'home_chat_bloat', title: 'Incomplete',
+    evidence: '', severity: 'warning' as const, fixable: false, fixAction: null, fixLabel: null }
+  const critical = { ...warning, id, severity: 'error' as const, fixable: true,
+    fixAction: 'open_clean_tab:fixture', metric: { currentKb: 81920, limitKb: 81920 } }
+  const snap = makeSnapshot({ status: 'error', findings: [critical, warning] })
+  const view = applyDismissedFindings(snap, {
+    [id]: { dismissedAt: 1, metricKb: 79 * 1024 },
+    [warning.id]: { dismissedAt: 1 },
+  })
+  assert.equal(view.findings.length, 2)
+  assert.equal(view.status, 'error')
+})
+
+test('work-tab handoff escapes markup and keeps the two actions distinct on a critical card', () => {
+  const untrusted = '"><img src=x onerror="fixture">'
+  const card = { id: 'work-tab-bloat-fixture', dimension: 'home_chat_bloat', severity: 'error' as const,
+    title: untrusted, evidence: untrusted, fixable: true, fixLabel: 'Open Clean Tab',
+    fixAction: 'open_clean_tab:fixture', copyCommands: [{ id: 'copy-handoff-md', label: 'Copy', text: untrusted }] }
+  const snap = makeSnapshot({ findings: [card] })
+  const panel = renderDoctorPanel('en-US', { ...snap })
+  runInContext(`renderFindings(${JSON.stringify(snap)})`, panel.ctx)
+  const html = panel.els.findingsBody.innerHTML
+  assert.equal(html.includes('<img'), false)
+  assert.ok(html.includes('&quot;&gt;&lt;img'))
+  assert.equal(html.split('data-fix="open_clean_tab:fixture"').length, 2)
+  assert.equal(html.split('data-copy-cmd=').length, 2)
+})
+
+test('external terminals and old cleanup previews are never batched', () => {
+  const card = { id: 'external-worker-stuck-test', dimension: 'runtime_watchdog', severity: 'warning' as const,
+    title: 'External', evidence: 'fixture', fixable: true, fixLabel: 'Verify',
+    fixAction: 'stop_external_worker:ctx_aaaa:term_aaaa' }
+  const base = makeSnapshot({ findings: [card] })
+  const snap = { ...base, telemetry: { ...base.telemetry, optimizer: {
+    autoActions: [{ action: 'run_workspace_cleanup:auto', title: 'Stale preview' }],
+    manualActions: [{ message: 'Skipped <preview>' }],
+  } } }
+  const panel = renderDoctorPanel('en-US', { ...base })
+  const state = JSON.stringify(snap)
+  assert.equal(runInContext(`triageFindings(${state}).autoItems.length`, panel.ctx), 0)
+  runInContext(`renderFindings(${state}); renderOptimizerSettings(${state})`, panel.ctx)
+  assert.ok(panel.els.findingsBody.innerHTML.includes('data-fix="stop_external_worker:ctx_aaaa:term_aaaa"'))
+  assert.ok(panel.els.optimizerSettingsList.innerHTML.includes('Skipped &lt;preview&gt;'))
+})
+
+test('consultation fields cannot add Markdown or lines to subject and body', async () => {
+  const raw = '[more](https://example.invalid)\r\n# next\u2028`code`<img>\u202e'
+  const item = { id: 'id' + raw, dimension: 'runtime_watchdog', severity: 'warning' as const,
+    title: 'Finding' + raw, evidence: '', fixable: false, fixAction: null, fixLabel: null }
+  let body = ''
+  let subject = ''
+  activeWorker = await mountWorker({
+    default: (orca) => avvia(orca, {
+      cliScriptPath: '/tmp/fixture.py',
+      runCli: async (args, _timeout, stdinText) => {
+        if (args.includes('audit')) return { stdout: JSON.stringify(makeSnapshot({ findings: [item] })), stderr: '', exitCode: 0 }
+        if (args.includes('send')) {
+          body = stdinText ?? ''
+          subject = args[args.indexOf('--subject') + 1]!
+        }
+        return { stdout: '{"ok":true}', stderr: '', exitCode: 0 }
+      },
+    }),
+    deactivate,
+  }, { host: makeHost(), events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] })
+  await activeWorker.request('doctor.snapshot')
+  const request = { symptom: 'Symptom' + raw, findingId: item.id }
+  assert.equal((await activeWorker.request('doctor.consult', request)).ok, true)
+  assert.ok(subject.includes('Symptom') && body.includes('Finding') && body.includes('Symptom'))
+  assert.equal(body.split('\n').length, 5)
+  assert.equal(subject.includes('\n'), false)
+  for (const value of [subject, body]) {
+    assert.equal(/\]\(|https:|<img>|`code`|[\r\u2028\u202e]/.test(value), false)
+  }
+  assert.equal((await activeWorker.request('doctor.consult', request)).alreadyDispatched, true)
+})
+
+test('dismissing the only bloat warning still shows the incomplete scan in the panel', () => {
+  const snap = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 1, fixableCount: 0 },
+    dimensions: [{ id: 'home_chat_bloat', title: 'Chats', status: 'warning', details: [],
+      homeChatScan: 'incomplete', homeChatScanReason: 'missing_live_work', summary: 'Missing <live_work>' }],
+    findings: [{ id: 'chat-bloat-test', dimension: 'home_chat_bloat', title: 'Large',
+      evidence: '', severity: 'warning', fixable: false, fixAction: null, fixLabel: null }],
+  })
+  const view = applyDismissedFindings(snap, { 'chat-bloat-test': { dismissedAt: 1 } })
+  assert.equal(view.status, 'warning')
+  assert.equal(view.summary.passedDimensions, 6)
+  assert.equal(view.dimensions[0].status, 'warning')
+  assert.equal(view.dimensions[0].homeChatScanReason, 'missing_live_work')
+  const panel = renderDoctorPanel('en-US', { ...view })
+  runInContext(`renderFindings(${JSON.stringify(view)})`, panel.ctx)
+  assert.ok(panel.els.findingsBody.innerHTML.includes('Missing &lt;live_work&gt;'))
+  assert.ok(!panel.els.findingsBody.innerHTML.includes('nominal-ribbon'))
+})
+
+const auditTime = 1796654000000
+const autoId = '11111111-2222-4333-8444-555555555555'
+const shortFail = 'auto-fail-11111111-5'
+const fullFail = `auto-fail-${autoId}-5`
+const failCard = {
+  id: fullFail, legacyId: shortFail, dimension: 'automation_health', title: 'Failed',
+  severity: 'warning' as const, evidence: '', fixable: true, fixLabel: 'Retry', fixAction: `rerun_automation:${autoId}`,
+}
+
+function previousConsult(id: string, age = 1000) {
+  return { key: `finding:${id}`, findingId: id, dispatchedAt: auditTime - age, targetBot: 'coordinator',
+    subject: 'Original', chatId: 'chat:fixture' }
+}
+
+async function mountLedger(findings: DoctorSnapshot['findings'], storage: Parameters<typeof mockHost>[0] = {}) {
+  const host = mockHost({ results: { 'statusBar.update': { ok: true } }, ...storage })
+  let sends = 0
+  activeWorker = await mountWorker({
+    default: (orca) => avvia(orca, {
+      cliScriptPath: '/tmp/fixture.py', orcaBin: '/tmp/fake_orca', now: () => auditTime,
+      runCli: async (args) => {
+        if (args.includes('audit')) return { stdout: JSON.stringify(makeSnapshot({ findings })), stderr: '', exitCode: 1 }
+        if (args.includes('send')) sends++
+        return { stdout: '{"ok":true}', stderr: '', exitCode: 0 }
+      },
+    }),
+    deactivate,
+  }, { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] })
+  const snap = await activeWorker.request('doctor.snapshot')
+  return { host, worker: activeWorker, snap, sends: () => sends }
+}
+
+test('legacy dismissals and consultations migrate once before pruning and retain their metadata', async () => {
+  const old = previousConsult(shortFail)
+  const older = previousConsult(fullFail, 2000)
+  const dismissal = { dismissedAt: auditTime - 1000, metricKb: 345 }
+  const { host, worker, snap, sends } = await mountLedger([failCard], { storage: {
+    'doctor.dismissedFindings': { [shortFail]: dismissal },
+    'doctor.consultRecords': { [older.key]: older, [old.key]: old },
+  } })
+  assert.equal(snap.dismissedCount, 1)
+  assert.deepEqual(host.data().storage['doctor.dismissedFindings'], { [fullFail]: dismissal })
+  const expected = { [`finding:${fullFail}`]: previousConsult(fullFail) }
+  assert.deepEqual(host.data().storage['doctor.consultRecords'], expected)
+  for (const findingId of [shortFail, fullFail]) {
+    const reply = await worker.request('doctor.consult', { findingId, symptom: 'Failed' })
+    assert.equal(reply.findingId, fullFail)
+    assert.equal(reply.alreadyDispatched, true)
+    assert.equal(reply.chatId, old.chatId)
+  }
+  const fresh = await worker.request('doctor.rescan')
+  assert.equal(fresh.consultedFindings?.[fullFail]?.subject, 'Original')
+  assert.deepEqual(host.data().storage['doctor.consultRecords'], expected)
+  assert.equal(sends(), 0)
+})
+
+test('full records work with a short-ID snapshot and new requests persist canonical keys', async () => {
+  const { host, worker, snap, sends } = await mountLedger([{ ...failCard, id: shortFail, legacyId: undefined }], {
+    storage: { 'doctor.dismissedFindings': { [fullFail]: { dismissedAt: 1 } },
+      'doctor.consultRecords': { [`finding:${fullFail}`]: previousConsult(fullFail) } },
+  })
+  assert.equal(snap.dismissedCount, 1)
+  const restored = await worker.request('doctor.restoreDismissed')
+  assert.equal(restored.snapshot?.findings[0].id, fullFail)
+  assert.equal((await worker.request('doctor.consult', { findingId: shortFail, symptom: 'Failed' })).alreadyDispatched, true)
+  assert.equal(sends(), 0)
+  assert.equal((await worker.request('doctor.dismissFinding', { id: shortFail })).dismissedCount, 1)
+  assert.deepEqual(host.data().storage['doctor.dismissedFindings'], { [fullFail]: { dismissedAt: auditTime } })
+  assert.equal((await worker.request('doctor.consult', { findingId: shortFail, symptom: 'Failed', force: true })).ok, true)
+  assert.equal(sends(), 1)
+  assert.deepEqual(Object.keys(host.data().storage['doctor.consultRecords'] as object), [`finding:${fullFail}`])
+})
+
+test('ambiguous aliases cannot hide cards, route even forced consultations or revive after a collision', async () => {
+  const otherId = autoId.slice(0, -1) + '6'
+  const other = { ...failCard, id: `auto-fail-${otherId}-5`, fixAction: `rerun_automation:${otherId}` }
+  const rows = [failCard, other]
+  const { worker, snap, sends } = await mountLedger(rows, { storage: {
+    'doctor.dismissedFindings': { [shortFail]: { dismissedAt: 1 } },
+    'doctor.consultRecords': { [`finding:${shortFail}`]: previousConsult(shortFail) },
+  } })
+  assert.equal(snap.findings.length, 2)
+  assert.deepEqual(snap.consultedFindings, {})
+  assert.equal((await worker.request('doctor.dismissFinding', { id: shortFail })).ok, false)
+  assert.equal((await worker.request('doctor.consult', { findingId: shortFail, symptom: 'Failed', force: true })).ok, false)
+  assert.equal(sends(), 0)
+  const exact = await worker.request('doctor.dismissFinding', { id: fullFail })
+  assert.deepEqual(exact.snapshot?.findings.map((f) => f.id), [other.id])
+  rows.shift()
+  const next = await worker.request('doctor.rescan')
+  assert.equal(next.dismissedCount, 0)
+  assert.deepEqual(next.consultedFindings, {})
+})
+
+test('an inventory collision suppresses legacy aliases even with just one visible warning', async () => {
+  const { worker, snap } = await mountLedger([{ ...failCard, legacyIdAmbiguous: true }], { storage: {
+    'doctor.dismissedFindings': { [shortFail]: { dismissedAt: 1 } },
+  } })
+  assert.equal(snap.dismissedCount, 0)
+  assert.equal((await worker.request('doctor.consult', { findingId: shortFail, symptom: 'Fail' })).ok, false)
+  assert.equal((await worker.request('doctor.consult', { findingId: 'auto-fail-11111111-6', symptom: 'Fail' })).ok, false)
+})
+
+test('dispatch aliases share the in-flight lock and keep long terminal handles intact', async () => {
+  const did = 'ctx_' + 'a'.repeat(64)
+  const terminal = 'term_' + 'b'.repeat(80)
+  const id = `external-worker-stuck-${did}:${terminal}`
+  const legacyId = `external-worker-stuck-${did.slice(0, 12)}`
+  const { worker, host, sends } = await mountLedger([{ ...failCard, id: legacyId, legacyId: undefined,
+    fixAction: `stop_external_worker:${did}:${terminal}` }])
+  const results = await Promise.all([legacyId, id].map((findingId) =>
+    worker.request('doctor.consult', { findingId, symptom: 'Stuck' })))
+  assert.equal(sends(), 1)
+  assert.equal(results.filter((r) => r.alreadyDispatched).length, 1)
+  assert.deepEqual(Object.keys(host.data().storage['doctor.consultRecords'] as object), [`finding:${id}`])
+  assert.equal((await worker.request('doctor.dismissFinding', { id: legacyId })).dismissedCount, 1)
+  assert.deepEqual(Object.keys(host.data().storage['doctor.dismissedFindings'] as object), [id])
+})
+
+test('a legacy prefix without a full action target cannot authorize a dismissal or consultation', async () => {
+  const { worker, snap, sends } = await mountLedger([{ ...failCard, id: shortFail, legacyId: undefined,
+    fixAction: null, fixable: false }], { storage: { 'doctor.dismissedFindings': { [shortFail]: { dismissedAt: 1 } } } })
+  assert.equal(snap.dismissedCount, 0)
+  assert.equal((await worker.request('doctor.dismissFinding', { id: shortFail })).ok, false)
+  assert.equal((await worker.request('doctor.consult', { findingId: shortFail, symptom: 'Failed' })).ok, false)
+  assert.equal(sends(), 0)
+})
+
+test('stuck runs, duplicate triggers and one-shot watches retain distinct consultation keys', async () => {
+  const pairs = [
+    ['auto-stuck', 'cancel_stuck_automation_run', '-run_1234', '-run_123456789', ':run_123456789'],
+    ['auto-dup-on', 'dedupe_automation_triggers', '', '', ''],
+    ['auto-once-no-by', 'add_once_deadline', '', '', ''],
+  ].map(([kind, action, shortEnd, fullEnd, arg]) => ({
+    id: `${kind}-${autoId}${fullEnd}`, old: `${kind}-11111111${shortEnd}`, action: `${action}:${autoId}${arg}`,
+  }))
+  const { worker, snap, sends } = await mountLedger(pairs.map((p) => ({
+    ...failCard, id: p.old, legacyId: undefined, fixAction: p.action,
+  })), { storage: { 'doctor.consultRecords': Object.fromEntries(pairs.map(({ old }) => [
+    `finding:${old}`, { targetBot: 'coordinator', subject: old, dispatchedAt: auditTime - 100 },
+  ])) } })
+  for (const { id, old } of pairs) {
+    assert.equal(snap.consultedFindings?.[id]?.subject, old)
+    assert.equal((await worker.request('doctor.consult', { findingId: old, symptom: 'Help' })).alreadyDispatched, true)
+  }
+  assert.equal(sends(), 0)
+})
+
+test('old snapshots detect shared automation prefixes across different run numbers', async () => {
+  const otherId = autoId.slice(0, -1) + '6'
+  const { worker, snap } = await mountLedger([
+    { ...failCard, id: shortFail, legacyId: undefined },
+    { ...failCard, id: 'auto-fail-11111111-9', legacyId: undefined, fixAction: `rerun_automation:${otherId}` },
+  ], { storage: { 'doctor.dismissedFindings': { [shortFail]: { dismissedAt: 1 } } } })
+  assert.equal(snap.dismissedCount, 0)
+  assert.equal((await worker.request('doctor.dismissFinding', { id: shortFail })).ok, false)
+  assert.equal((await worker.request('doctor.dismissFinding', { id: fullFail })).dismissedCount, 1)
+})
+
+test('a partial scan without findings names the problem in the status bar', async () => {
+  const host = makeHost({ language: 'en' })
+  const reason = 'Scan incomplete. Missing journal_items.live_work.'
+  const snap = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 0, fixableCount: 0 },
+    dimensions: [{ id: 'home_chat_bloat', title: 'Chats', status: 'warning', details: [],
+      homeChatScan: 'incomplete', homeChatScanReason: 'missing_live_work', summary: reason }],
+  })
+  activeWorker = await mountWorker({
+    default: (orca) => avvia(orca, {
+      cliScriptPath: '/tmp/fixture.py', orcaBin: '/tmp/fake_orca',
+      runCli: async () => ({ stdout: JSON.stringify(snap), stderr: '', exitCode: 1 }),
+    }),
+    deactivate,
+  }, { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] })
+  await activeWorker.request('doctor.snapshot')
+  const calls = host.callsOf('statusBar.update') as Array<{ tone: string; text: string; tooltip: string }>
+  const bar = calls.at(-1)!
+  assert.equal(bar.tone, 'warning')
+  assert.equal(bar.text, 'Doctor incomplete')
+  assert.equal(bar.tooltip, reason)
 })

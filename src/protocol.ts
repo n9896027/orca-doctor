@@ -22,6 +22,9 @@ export interface DoctorFindingMetric {
 
 export interface DoctorFinding {
   id: string
+  /** Historical exact key and any collision observed before filtering findings. */
+  legacyId?: string
+  legacyIdAmbiguous?: boolean
   dimension: string
   severity: FindingSeverity
   title: string
@@ -71,6 +74,9 @@ export interface DoctorTrendState {
 }
 
 export interface DoctorDimension {
+  homeChatScan?: 'complete' | 'incomplete'
+  homeChatScanReason?: 'missing_live_work' | 'missing_home_record' | 'backend_incomplete' |
+    'work_tabs_incomplete' | 'database_unavailable' | 'unsupported_journal_schema' | 'sqlite_error' | null
   id: string
   title: string
   status: DimensionStatus
@@ -105,6 +111,8 @@ export interface DoctorWorkersVitals {
   doctorBotExists: boolean
   doctorBotName: string | null
   fallbackBotName?: string | null
+  /** Preview only. The worker resolves settings again before sending. */
+  handoff?: { targetBot: string; blockedReason: string }
 }
 
 export interface DoctorMacVitals {
@@ -141,7 +149,9 @@ export interface DoctorMemoryBucket {
 
 export interface DoctorBotChatLoad {
   name: string
+  folder?: string
   agent: string
+  homeSessionId?: string
   items: number
   kb: number
   /** Plain journal payload, excluding tool blobs. */
@@ -153,6 +163,14 @@ export interface DoctorBotChatLoad {
   /** Tool blobs that are not zstd. */
   textBlobKb?: number
   blobShare?: number
+  backendDbMb?: number
+  idleMinutes?: number
+  lastActivityAt?: number
+  liveWork?: number | null
+  lastState?: string | null
+  lastOutcome?: string | null
+  isIdle?: boolean
+  copyCommand?: string
   warnKb: number
   errKb: number
   status: DimensionStatus
@@ -172,6 +190,24 @@ export interface DoctorBotChatLoad {
   peakContextTokens24h?: number
   tokenReportKind?: 'reported' | 'estimated' | 'turns_only' | 'idle'
   mismatches?: DoctorBotLayerMismatch[]
+}
+
+export interface DoctorWorkTabLoad {
+  sessionId: string
+  label: string
+  ownerKind: 'bot_thread' | 'workspace_tab'
+  botName?: string | null
+  agent: string
+  model?: string | null
+  items: number
+  journalKb: number
+  backendDbMb: number
+  effectiveMb: number
+  idleMinutes: number
+  liveWork: number | null
+  lastState?: string | null
+  isIdle: boolean
+  status: DimensionStatus
 }
 
 export interface DoctorBotLayerMismatch {
@@ -342,6 +378,7 @@ export interface DoctorOptimizerState {
   tunableSettingsCount?: number
   metrics: DoctorOptimizerMetrics
   autoActions: DoctorOptimizerAction[]
+  manualActions?: Array<{ id: string; message: string; previewCommand: string; manualCommand: string }>
   settingChecks: DoctorOptimizerSettingCheck[]
 }
 
@@ -415,10 +452,47 @@ export interface DoctorUsageStats {
   totalPRsCreated: number
 }
 
+export interface DoctorMachineTokenEngine {
+  id: string
+  totalTokens: number
+  outputTokens: number
+  window30dTokens?: number
+  share?: number
+  estimatedTokens?: boolean
+}
+
+export interface DoctorMachineTokenUsage {
+  status: 'ok' | 'empty' | 'partial' | 'error'
+  partial: boolean
+  totalTokens: number
+  outputTokens: number
+  window30dTokens?: number
+  earliestEventMs?: number
+  earliest30dMs?: number
+  latestEventMs?: number
+  activeSpanDays: number
+  samplePeriodShort?: boolean
+  monthlyTokens: number
+  monthlyYi: number
+  monthlyBillions: number
+  peakDailyTokens: number
+  peakDailyYi: number
+  peakDailyBillions: number
+  peakDailyDate: string | null
+  grade: 'SSS' | 'SS' | 'S' | 'A' | 'B' | 'C'
+  gradeScale: Array<'SSS' | 'SS' | 'S' | 'A' | 'B' | 'C'>
+  tier: { zh: string; en: string }
+  tierZh?: string
+  tierEn?: string
+  note: { zh: string; en: string }
+  engines: DoctorMachineTokenEngine[]
+}
+
 export interface DoctorTelemetry {
   macHistory: DoctorMacSample[]
   memoryBuckets: DoctorMemoryBucket[]
   botChats: DoctorBotChatLoad[]
+  workTabs?: DoctorWorkTabLoad[]
   groupChats?: DoctorGroupChatLoad[]
   automations: DoctorAutomationTelemetry
   orcaProcess?: DoctorOrcaProcessVitals | null
@@ -427,6 +501,7 @@ export interface DoctorTelemetry {
   optimizer?: DoctorOptimizerState | null
   trend?: DoctorTrendState | null
   usageStats?: DoctorUsageStats | null
+  machineTokenUsage?: DoctorMachineTokenUsage | null
   worktreeHygiene?: DoctorWorktreeHygiene | null
   tokenLedgerSummary?: DoctorTokenLedgerSummary | null
   unassignedWorkers24h?: DoctorUnassignedWorkerLoad[]
@@ -464,12 +539,14 @@ export interface DoctorSnapshot {
   cliCommand?: string
 }
 
-export interface DoctorDismissedRecord {
+export type DoctorDismissedRecord = {
+  ambiguous?: boolean
   dismissedAt: number
   metricKb?: number | null
 }
 
-export interface DoctorConsultRecord {
+export type DoctorConsultRecord = {
+  ambiguous?: boolean
   key: string
   findingId?: string | null
   targetBot: string
@@ -483,6 +560,16 @@ export interface DoctorFixResponse {
   action: string
   message: string
   snapshot: DoctorSnapshot | null
+}
+
+export interface DoctorAutoSlimResponse {
+  ok: boolean
+  action: string
+  message: string
+  snapshot: DoctorSnapshot | null
+  autoSlim?: Record<string, unknown>
+  skipped?: boolean
+  skipReason?: string
 }
 
 export interface DoctorConsultResponse {
@@ -518,13 +605,14 @@ export interface DoctorTestAlertResponse {
 
 declare module 'orca' {
   interface PluginRequests {
-    'doctor.snapshot': { input?: { locale?: string } | null; output: DoctorSnapshot }
+    'doctor.snapshot': { input: { locale?: string } | null | undefined; output: DoctorSnapshot }
     'doctor.rescan': { output: DoctorSnapshot }
-    'doctor.heartbeat': { input?: { visible?: boolean } | null; output: { ok: boolean; pollMode: 'fast' | 'slow'; intervalSeconds: number } }
+    'doctor.heartbeat': { input: { visible?: boolean } | null | undefined; output: { ok: boolean; pollMode: 'fast' | 'slow'; intervalSeconds: number } }
     'doctor.setLanguage': { input: { language: DoctorLang }; output: DoctorSnapshot }
     'doctor.setSkin': { input: { skin: DoctorSkin }; output: { skin: DoctorSkin } }
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
-    'doctor.optimize': { input?: { action?: string } | null; output: DoctorOptimizeResponse }
+    'doctor.autoSlim': { input: { action?: 'enable' | 'disable' | 'apply'; dryRun?: boolean; timeBudgetSec?: number }; output: DoctorAutoSlimResponse }
+    'doctor.optimize': { input: { action?: string } | null | undefined; output: DoctorOptimizeResponse }
     'doctor.consult': { input: { symptom: string; findingId?: string; force?: boolean }; output: DoctorConsultResponse }
     'doctor.openConsultChat': { input: { targetBot: string; chatId: string }; output: DoctorOpenConsultChatResponse }
     'doctor.proposeBot': { output: DoctorProposeBotResponse }

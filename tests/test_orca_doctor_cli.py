@@ -61,6 +61,8 @@ function makeContext(language) {
     clearTimeout: noop,
   }
   vm.createContext(sandbox)
+  const fixture = require('node:path').resolve(doctorPath, '../../tests/panel_dom.cjs')
+  vm.runInContext(fs.readFileSync(fixture, 'utf8'), sandbox)
   vm.runInContext(source, sandbox, { filename: doctorPath })
   return sandbox
 }
@@ -114,19 +116,19 @@ for (const language of ['en-US', 'zh-CN']) {
   const multiTri = ctx.triageFindings({
     findings: [finding('multi-b', 'Fleet Bot B', 5.1), finding('multi-c', 'Fleet Bot C', 7.5)],
   })
-  const singleLine = ctx.lostReplyHtml(singleTri.later[0])
-  const multiLines = multiTri.later.map((g) => ctx.lostReplyHtml(g))
-  const singleHtml = ctx.renderLaterTier(singleTri, {})
-  const multiHtml = ctx.renderLaterTier(multiTri, {})
+  const singleLine = ctx.renderLostReply(singleTri.later[0]).outerHTML
+  const multiLines = multiTri.later.map((g) => ctx.renderLostReply(g).outerHTML)
+  const singleHtml = ctx.renderLaterTier(singleTri, {}).outerHTML
+  const multiHtml = ctx.renderLaterTier(multiTri, {}).outerHTML
 
   const youSingleTri = ctx.triageFindings({ findings: [finding('you-single', 'Fleet Bot D', 3.2, 'error')] })
   const youMultiTri = ctx.triageFindings({
     findings: [finding('you-multi-e', 'Fleet Bot E', 2.5, 'error'), finding('you-multi-f', 'Fleet Bot F', 4.8, 'error')],
   })
-  const youSingleLine = ctx.lostReplyHtml(youSingleTri.you[0])
-  const youMultiLines = youMultiTri.you.map((g) => ctx.lostReplyHtml(g))
-  const youSingleHtml = ctx.renderYouCard(youSingleTri.you[0], {})
-  const youMultiHtml = ctx.renderYouCard(youMultiTri.you[0], {})
+  const youSingleLine = ctx.renderLostReply(youSingleTri.you[0]).outerHTML
+  const youMultiLines = youMultiTri.you.map((g) => ctx.renderLostReply(g).outerHTML)
+  const youSingleHtml = ctx.renderYouCard(youSingleTri.you[0], {}).outerHTML
+  const youMultiHtml = ctx.renderYouCard(youMultiTri.you[0], {}).outerHTML
 
   out[language] = {
     single: {
@@ -696,7 +698,10 @@ class TestOrcaDoctorCli(unittest.TestCase):
             legacy = collect("1.4.307")
             legacy_ids = {a["id"] for a in legacy["autoActions"]}
             self.assertIn("hide_stale_repos", legacy_ids)
-            self.assertIn("run_workspace_cleanup", legacy_ids)
+            self.assertNotIn("run_workspace_cleanup", legacy_ids)
+            self.assertIn("run_workspace_cleanup", {a["id"] for a in legacy["manualActions"]})
+            self.assertEqual(legacy["manualActions"][0]["preview"], cleanup)
+            self.assertNotIn("action", legacy["manualActions"][0])
             self.assertFalse(legacy["metrics"]["nativeDiskCleanup"]["active"])
 
             with mock.patch.object(cli, "_orca_native_disk_cleanup_active", return_value=True), mock.patch.object(
@@ -752,42 +757,16 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(noop_res["appliedCount"], 0)
             self.assertEqual(noop_res["steps"], [])
 
-    def test_open_sqlite_ro_falls_back_to_immutable_when_wal_shm_missing(self) -> None:
+    def test_open_sqlite_ro_refuses_immutable_fallback_on_live_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            db_path = Path(td) / "sample.db"
-            conn = sqlite3.connect(db_path)
-            conn.execute("CREATE TABLE t (v INTEGER)")
-            conn.execute("INSERT INTO t VALUES (42)")
-            conn.commit()
-            conn.close()
+            db_path = Path(td) / "path?#.db"
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("CREATE TABLE t (v INTEGER)")
+            with mock.patch.object(cli.sqlite3, "connect",
+                                   side_effect=sqlite3.OperationalError("restart in progress")) as connect:
+                self.assertIsNone(cli._open_sqlite_ro(db_path))
+            connect.assert_called_once_with(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)
 
-            orig_connect = sqlite3.connect
-
-            class _FailingRoConn:
-                def execute(self, *_args, **_kwargs):
-                    raise sqlite3.OperationalError("unable to open database file")
-
-                def close(self) -> None:
-                    pass
-
-            def fake_connect(database, *args, **kwargs):
-                if isinstance(database, str) and "immutable=1" not in database and "mode=ro" in database:
-                    return _FailingRoConn()
-                return orig_connect(database, *args, **kwargs)
-
-            with mock.patch.object(cli.sqlite3, "connect", side_effect=fake_connect):
-                c_ok = cli._open_sqlite_ro(db_path)
-                self.assertIsNotNone(c_ok)
-                assert c_ok is not None
-                val = c_ok.execute("SELECT v FROM t").fetchone()[0]
-                c_ok.close()
-                self.assertEqual(val, 42)
-
-                # Refuse immutable=1 whenever non-empty -wal exists
-                wal_path = Path(f"{db_path}-wal")
-                wal_path.write_bytes(b"pending-wal-frames")
-                c_refused = cli._open_sqlite_ro(db_path)
-                self.assertIsNone(c_refused)
 
     def _setup_group_swallowed_fixture(
         self,
@@ -1200,7 +1179,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
         now_ms = int(time.time() * 1000)
         created = now_ms - 15 * 60 * 1000
         op = f"{created}-abcdefabcdefabcd"
-        secret = "PRIVATE_LOST_REPLY_SENTINEL_SHOULD_NOT_ENTER_THE_AUDIT"
+        secret = "example-not-a-real-secret-only-for-testing-placeholder"
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_group_swallowed_fixture(
                 Path(td),
@@ -1257,7 +1236,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
         now_ms = int(time.time() * 1000)
         recent = now_ms - 15 * 60 * 1000
         stale = now_ms - 7 * 3600 * 1000
-        secret = "PRIVATE_UNPOSTED_REPLY_SENTINEL_SHOULD_NOT_ENTER_THE_AUDIT"
+        secret = "placeholder-not-a-real-secret-only-for-testing-placeholder"
         long_prose = json.dumps({"body": {"text": secret + " and enough characters to pass the minimum."}})
         short_prose = json.dumps({"body": {"text": "short"}})
         noreply = json.dumps({"body": {"text": "NO_REPLY"}})
@@ -1478,6 +1457,27 @@ class TestOrcaDoctorCli(unittest.TestCase):
             cleannest_metrics_db=root / "missing.sqlite3",
         )
 
+    def test_handoff_fallback_excludes_restricted_names_and_aliases_without_hiding_diagnostics(self) -> None:
+        for name in ("metered-builder", " DSH ", "fOrGe"):
+            for folder in ("bot", "ordinary"):
+                with self.subTest(name=name, folder=folder), tempfile.TemporaryDirectory() as td:
+                    bots = [{"name": name, "folder": folder}, {"name": "alias", "folder": name}]
+                    paths = self._setup_group_bloat_fixture(Path(td), profile_bots=bots)
+                    for home_only in (False, True):
+                        _, _, vitals = cli._check_home_chat_bloat(paths, home_only=home_only)
+                        self.assertIsNone(vitals["fallbackBotName"])
+                        self.assertEqual(len(vitals["botChats"]), 2)
+
+    def test_handoff_scan_preserves_dedicated_and_eligible_coordinator_priority(self) -> None:
+        bots = [{"name": "Forge"}, {"name": "fleet-local"}, {"name": "lead-coordinator", "folder": "bot"},
+                {"name": "orca-doctor"}]
+        for count, expected in ((2, "fleet-local"), (3, "lead-coordinator"), (4, "lead-coordinator")):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as td:
+                paths = self._setup_group_bloat_fixture(Path(td), profile_bots=bots[:count])
+                _, _, vitals = cli._check_home_chat_bloat(paths)
+                self.assertEqual(vitals["fallbackBotName"], expected)
+                self.assertEqual(vitals["doctorBotName"], "orca-doctor" if count == 4 else None)
+
     def test_group_member_bloat_detects_warn_error_and_ignores_former_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_group_bloat_fixture(
@@ -1622,7 +1622,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(gchats[-1]["status"], "ok")
 
     def test_home_chat_bloat_ranks_text_against_zstd_and_copies_new_chat(self) -> None:
-        secret = "HOME_BLOB_SECRET_MUST_NOT_LEAK"
+        secret = "dummy-placeholder-testing-data"
         payload = json.dumps({"text": secret + ("x" * 40)})
         zstd_blob = b"\x28\xb5\x2f\xfd" + (b"z" * (500 * 1024))
         plain_blob = b"tool-plain" + (b"p" * (30 * 1024))
@@ -1753,7 +1753,9 @@ class TestOrcaDoctorCli(unittest.TestCase):
 
             fail = run_case({"id": "run-1", "runNumber": 5, "status": "dispatch_failed", "error": "Agent process exited with code 1"})
             self.assertEqual(len(fail), 1)
-            self.assertEqual(fail[0]["id"], f"auto-fail-{aid[:8]}-5")
+            self.assertEqual(fail[0]["id"], f"auto-fail-{aid}-5")
+            self.assertEqual(fail[0]["legacyId"], f"auto-fail-{aid[:8]}-5")
+            self.assertFalse(fail[0]["legacyIdAmbiguous"])
             self.assertTrue(fail[0]["fixable"])
             self.assertEqual(fail[0]["fixAction"], f"rerun_automation:{aid}")
             self.assertIn("Run #5", fail[0]["summary"])
@@ -1837,8 +1839,11 @@ class TestOrcaDoctorCli(unittest.TestCase):
                 paths = self._setup_group_bloat_fixture(Path(td), profile_bots=base_bots, **cfg)
                 dim, findings, vitals = cli._check_home_chat_bloat(paths, lang="en")
                 self.assertEqual(dim["id"], "home_chat_bloat")
-                self.assertEqual(dim["status"], "ok")
+                self.assertEqual(dim["status"], "warning")
+                self.assertEqual(dim["homeChatScan"], "incomplete")
+                self.assertEqual(dim["homeChatScanReason"], "missing_live_work")
                 self.assertEqual(findings, [])
+                self.assertIsNone(vitals["botChats"][0]["liveWork"])
                 self.assertIn("botChats", vitals)
                 self.assertIn("groupChats", vitals)
 
@@ -1900,6 +1905,10 @@ class TestOrcaDoctorCli(unittest.TestCase):
             for snap in (snap_zh, snap_en):
                 self.assertEqual(snap["summary"]["totalDimensions"], 7)
                 self.assertEqual(len(snap["dimensions"]), 7)
+                chat = next(d for d in snap["dimensions"] if d["id"] == "home_chat_bloat")
+                self.assertEqual(chat["homeChatScan"], "incomplete")
+                self.assertEqual(chat["homeChatScanReason"], "missing_live_work")
+                self.assertNotEqual(chat["status"], "ok")
                 self.assertEqual(len(snap["telemetry"]["botChats"]), 1)
                 self.assertEqual(snap["telemetry"]["botChats"][0]["name"], "CoordBot")
                 self.assertEqual(len(snap["telemetry"]["groupChats"]), 1)
@@ -2068,19 +2077,19 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(f["groupKey"], "group-frozen-page-bloat")
             self.assertFalse(f["fixable"])
             self.assertNotIn("offlineAction", f)
-            self.assertIn("exceeds 4 MB", f["title"])
+            self.assertIn("exceeds 4 MiB", f["title"])
             self.assertGreaterEqual(f["metric"]["currentKb"], 4096.0)
             # Title number must match the meter (no "over limit" claim below the limit)
             self.assertGreaterEqual(f["metric"]["currentKb"], f["metric"]["limitKb"])
 
-        # Total snapshot weight alone (older page 2.9 MB below the 4 MiB Mobile limit) is a detail line, not a finding
+        # Total snapshot weight alone (older page 2.9 MiB below the 4 MiB Mobile limit) is a detail line, not a finding
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_frozen_group_fixture(Path(td), group_name="WarnGroup", msg_records=build(2900))
             findings, details = cli._check_group_frozen_payload_bloat(paths, lang="en")
             self.assertEqual(findings, [])
             self.assertTrue(details)
 
-        # First-screen frozen payload at 2.7 MB (below 3 MiB warn / 4 MiB limit) is not a false alarm
+        # First-screen frozen payload at 2.7 MiB (below 3 MiB warn / 4 MiB limit) is not a false alarm
         with tempfile.TemporaryDirectory() as td:
             first_screen_ok = [
                 (
@@ -2135,7 +2144,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             f = findings[0]
             self.assertEqual(f["severity"], "error")
             self.assertEqual(f["groupKey"], "group-frozen-bloat")
-            self.assertIn("超手机端 4 MB 上限", f["title"])
+            self.assertIn("超手机端 4 MiB 上限", f["title"])
             joined = "\n".join(f["steps"])
             self.assertIn("继续聊约", joined)
             self.assertIn("HealGroup", joined)
@@ -2283,7 +2292,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
         )
 
     def test_group_member_bloat_never_advises_removal_that_would_break_mobile(self) -> None:
-        # 20 heavy turns (~90 KB each, ~1.8 MB) all inside the newest 40 messages -> removal would overflow Mobile
+        # 20 heavy turns (~90 KB each, ~1.8 MiB) all inside the newest 40 messages -> removal would overflow Mobile
         with tempfile.TemporaryDirectory() as td:
             paths = self._setup_member_freeze_fixture(
                 Path(td), member_turns_at=list(range(40, 60)), total_msgs=60, per_turn_kb=90
@@ -2321,7 +2330,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "unsafe")
             self.assertIn("do not remove", f["steps"][0])
-            self.assertIn("4.3 MB", f["steps"][0])
+            self.assertIn("4.3 MiB", f["steps"][0])
             frozen = [x for x in findings if x["id"].startswith("group-frozen-bloat-")]
             self.assertEqual(len(frozen), 1)
 
@@ -2394,12 +2403,12 @@ class TestOrcaDoctorCli(unittest.TestCase):
     def test_panel_doctor_surfaces_lost_reply_summary_in_warning_tier(self) -> None:
         """panel/doctor.js must show the lost-reply excerpt on the card face.
 
-        Regression for the v1.5.0 release-gate P1: ``lostReplyHtml(g)`` was only
+        Regression for the v1.5.0 release-gate P1: ``renderLostReply(g)`` was only
         mounted in ``renderYouCard`` (the error tier) while every
         ``group-reply-unposted`` finding is emitted with ``severity: "warning"``
         and therefore renders through ``renderLaterTier``.  A single-item card
         must show the summary line once, a merged card must not repeat it on top
-        of ``rowsHtml``, and no message prose may reach the rendered HTML.
+        of ``renderRows``, and no message prose may reach the rendered HTML.
         """
         doctor_js = PANEL_DIR / "doctor.js"
         self.assertTrue(doctor_js.is_file(), f"missing {doctor_js}")
@@ -2480,9 +2489,9 @@ class BotLayerLedgerTests(unittest.TestCase):
 
     def _build(self, root: Path, *, turn_column: bool) -> tuple[cli.DoctorPaths, int, str]:
         now_ms = 1_700_000_000_000
-        secret = "PRIVATE_TURN_PROSE_LEAK"
+        secret = "example-data-only-tests"
         probe_email = "person" + "@" + "example.com"
-        probe_path = "/Users/example-user/private"
+        probe_path = "/Users/example/private"
         (root / "bots").mkdir()
         (root / "logs").mkdir()
         prof = root / "profiles" / "local-default"
@@ -2820,6 +2829,17 @@ class BotLayerLedgerTests(unittest.TestCase):
         self.assertEqual(vitals["tokenLedgerSummary"]["totalBotTurns24h"], 0)
         self.assertTrue(any(f.get("groupKey") == "bot-3layer-mismatch" for f in findings))
         self.assertNotIn(secret, json.dumps(vitals))
+
+    def test_public_labels_block_custom_home_and_standard_user_paths(self) -> None:
+        with mock.patch.object(Path, "home", return_value=Path("/data/example")):
+            for label in ("/data/example", "plan /DATA/example/private", "/Users/example/private",
+                          r"C:\Users\example\private", "api_key", "Bearer", "storage_state",
+                          "authProvenance", "token", "sk-", "user@example.invalid"):
+                with self.subTest(label=label):
+                    self.assertEqual(cli._public_label(label), "")
+            self.assertEqual(cli._public_label("provider/model"), "provider/model")
+        with mock.patch.object(Path, "home", return_value=Path("/")):
+            self.assertEqual(cli._public_label("provider/model"), "provider/model")
 
     def test_provider_pools_strip_private_fields_and_skip_missing_bin(self) -> None:
         probe_email = "person" + "@" + "example.com"
