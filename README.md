@@ -6,9 +6,9 @@
 
 [Install in Orca · 在 Orca 中安装](orca://plugins/n9896027.doctor?catalog=community) · [Plugin Store · 插件商店](https://orca.dev/plugins/n9896027/orca-doctor) · [English](#english) · [简体中文](#简体中文) · [Release notes · 更新记录](#release-highlights)
 
-最新正式版 / Latest release: [v1.8.5](https://github.com/n9896027/orca-doctor/releases/tag/v1.8.5)
+最新正式版 / Latest release: [v1.8.6](https://github.com/n9896027/orca-doctor/releases/tag/v1.8.6)
 
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.8.5-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.8.6-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 
 ```bash
@@ -190,20 +190,17 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 <a id="release-highlights"></a>
 <!-- release-highlights:start -->
-### What's New in v1.8.5 (2026-12-23)
+### What's New in v1.8.6 (2026-12-24)
 
 #### Added
-- **Six-Tier Noble-Title Vermilion Seals (`帝 / 王 / 公 / 侯 / 伯 / 子`) / 六档毛笔算力认证专属爵位朱印**: Upgraded the offline SVG brush-calligraphy rank emblem (`SSS–C`) with six distinct pure-vector noble-title vermilion seal chops (`SSS` 帝 with restrained double frame, `SS` 王, `S` 公, `A` 侯, `B` 伯, `C` 子), zero `<text>` or external font dependencies, semantic `data-seal` attributes, and tuned light/dark cinnabar contrast. / 为 `SSS–C` 六档离线毛笔书法算力徽章配备六枚纯矢量专属爵位朱印（`SSS` 帝双框御印、`SS` 王、`S` 公、`A` 侯、`B` 伯、`C` 子），零 `<text>` 与外部字体依赖，明暗主题均保持清晰高对比。
-- **4-Level Calm Matrix Noise Reduction / 顶部 7 维微键 4 级静默降噪**: Introduced a calm `advisory` state (`ok` / `advisory` / `warning` / `error`) so pure trend observations, incomplete scans, light build caches, and minor orphan counts stay visually quiet without glowing yellow frames, while real faults and actionable fixes remain highlighted. / 顶部 7 维微键新增 `advisory`（可稍后）静默观察态，纯趋势观察、扫描不完整与轻度缓存/孤儿不再亮黄框发黄光，实质故障与可立即修复项保持清晰警示。
+- **Permanent Mute for Codex-Managed High-Privilege MCPs / Codex 托管高权限 MCP 一键永久静默**: High-privilege Codex global MCP alerts now offer a **Mute forever** (`永久静默`) button on the merged self-heal strip. A muted server stays off the cards and out of the self-heal count across rescans, Orca restarts, and later `config.toml` rewrites, and it is restored from the existing muted-items (`N 已忽略 ↺`) control. / 高权限 Codex 全局 MCP 告警新增「永久静默」按钮：静默后在重扫、Orca 重启及 `config.toml` 再次被改写后都不再出卡片、不计入一键自愈数量，可通过既有「已忽略 ↺」入口随时恢复检测。
+- **Revert Tracking After Codex Desktop Rebuilds / 桌面端重建后的反弹提示**: When a server that Doctor already disabled comes back because the Codex desktop app rebuilt its section, the card now says when it was disabled, why it returned, and that it can be disabled again or muted for good. / 当已禁用的服务被 Codex 桌面端重建而重新出现时，卡片会说明上次禁用时间、复发原因，以及可再次禁用或永久静默。
 
 #### Changed
-- **Auto-Slim 0-Token Disk Hygiene Card UX / Auto-Slim 磁盘自动瘦身卡片去黑话与双态优化**: Replaced internal color jargon with clear `Free / Slim / Review` (`可用 / 可瘦 / 待确认`) labels and descriptive tooltips. When lossless reclaimable space is above zero, the manual action button displays the exact size (`Slim now · 1.8G` / `立即无损瘦身 · 1.8G`); at `0G`, the button hides cleanly in favor of a calm status line (`All clear · Auto-slim active` / `无需手动 · 自动守护中`). / 将三格标签改为直白的 `可用 / 可瘦 / 待确认`（`Free / Slim / Review`）；有可瘦空间时按钮直接展示可回收容量，为 `0G` 时自动收起按钮并展示极简守护状态行。
-- **Refreshed Bilingual Store Metadata, README & Showcase Assets (`assets/*.png`) / 双语文档与全脱敏商店图焕新**: Highlighted the SSS–C Token Rank Certification table and Auto-Slim 0-Token Disk Hygiene across `README.md` and `orca-plugin.json`, and re-rendered all four `1600×1000` anonymized showcase images with PNG metadata stripped. / 在 `README.md` 与商店页元信息首屏突出六档算力认证对照表与 Auto-Slim 0-Token 自动瘦身，并无头重渲 4 张 `1600×1000` 全脱敏高清商店图。
+- **Clearer Merged Self-Heal Strip / 合并自愈条更清楚**: The merged strip now lists every Codex-managed MCP item with its own mute button and explains why a returned item came back, while the work-tab bloat guard (warning at 40 MiB, critical at 80 MiB) stays a separate per-item action, so the strip only batches what Doctor can really fix. / 合并自愈条现在逐项列出 Codex 托管的 MCP 及其静默按钮，并说明复发项为何回来；工作页体积守护（40 MiB 预警、80 MiB 严重告警）仍为独立的单项操作，合并条只批处理 Doctor 能真正修好的项。
 
 #### Fixed
-- **Work-Tab Clean-Tab Dismissal & Persistent Rotation / 工作页新建对话即收起与持久化防复弹**: Clicking **Open Clean Tab** on a bloated work-tab alert (warning at 40 MiB, critical at 80 MiB) now immediately dismisses the card and persists its rotated session state and byte size so rescans do not re-emit the alert unless the old tab grows significantly again or crosses into critical severity; launch failures keep the card with an explicit error hint. / 点击膨胀工作页（40 MiB 预警 / 80 MiB 严重告警）的「按相同配置新建对话」成功后立即收起卡片并持久化记录轮换状态与当时字节体积，防止刷新复弹；若旧页继续显著膨胀或升级为严重告警则重新预警，失败时保留卡片并显示失败原因。
-- **4-Tier Reliable Clipboard Cascade & Non-Blocking Linux `xclip` / 4 级可靠一键复制与跨平台系统剪贴板兜底**: Added a verified clipboard cascade (host native API -> `navigator.clipboard` -> `copy`-event verified offscreen `textarea` -> `trusted-worker` `doctor.copyText` piping via `stdin` to `pbcopy` / `wl-copy` / `xclip` / `xsel` / `clip` without shell interpolation, plus an auto-select manual fallback box). Dedicated `spawn(..., { stdio: ['pipe', 'ignore', 'ignore'] })` eliminates Linux X11 `xclip` pipe-hang timeouts. / 新增 4 级一键复制链路并由后端无 shell 拼接经 `stdin` 写入系统剪贴板（沙箱帧优先 Worker 实码确认，彻底消除「剪贴板不可用」误报与 Linux `xclip` 管道挂起），终极兜底提供点击自动全选文本框。
-- **Truthful MCP Incomplete-Scan Summary / 修正 MCP 扫描不全误导文案**: When `mcp_privilege_boundary` reports only incomplete verification entries and zero real boundary violations, its dimension summary now states `Partial MCP verification (no boundary violations)` / `部分 MCP 配置未完成核验（未检出越权）` instead of claiming boundary violations. / 仅存在未完成核验配置且零真实越权时，维度摘要不再误报「越权边界告警」。
+- **Atomic High-Privilege MCP Self-Heal / 高权限 MCP 原子自愈与字节级回滚**: Disabling a Codex global MCP, one item at a time or through **Self-Heal N items**, now writes atomically with a private backup, proves the rewrite before touching the file, and restores the exact previous bytes whenever `codex` does not confirm the result. Quoted or commented section headers and CRLF files are handled without disturbing neighbouring tables or comments, and the scan reads the `CODEX_HOME` Codex actually uses. / 禁用 Codex 全局 MCP（单条或「一键自愈 N 项」）现在原子写入并留私有备份，写入前先自证结果，`codex` 未确认时按原字节回滚；支持带引号或注释的节头与 CRLF 文件，不破坏相邻配置与注释，并读取 Codex 实际使用的 `CODEX_HOME`。
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->

@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "doctor",
   "name": "Doctor for Orca",
-  "version": "1.8.5",
+  "version": "1.8.6",
   "description": "SSS–C brush-calligraphy token rank certification (Emperor-to-Viscount 帝/王/公/侯/伯/子 seals), Auto-Slim 0-token safe disk hygiene, and work-tab bloat recovery (warning at 40 MiB, critical at 80 MiB, instant dismiss + OS clipboard fallback). Seven read-only checks with calm 4-level noise reduction and zero-.pyc integrity protection. 内置六档毛笔算力认证（SSS–C 帝/王/公/侯/伯/子专属朱印）、Auto-Slim 0-Token 磁盘自动瘦身（可用/可瘦/待确认双态守护）、工作页膨胀止血（40 MiB 预警 / 80 MiB 严重告警，新建对话即收起 + 跨平台真剪贴板复制）与 7 项只读检查（4 级静默降噪 + 零 .pyc 完整性保护）。",
   "author": {
     "name": "n9896027",
