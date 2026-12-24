@@ -1434,6 +1434,17 @@ html[data-skin="carbon"] .heal-strip {
   overflow: hidden;
 }
 
+.heal-note {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 /* 唯一主行动钮（A1 珠光黑曜胶囊 vs A3 18K 缎面铸金块，并排态全宽 26px 贴底） */
 .btn-heal {
   margin-top: auto;

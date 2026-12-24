@@ -211,6 +211,9 @@ def get_paths() -> DoctorPaths:
     cn_bin = os.environ.get("ORCA_DOCTOR_CLEANNEST_BIN", "").strip()
     if not cn_bin:
         cn_bin = "/Applications/CleanNest.app/Contents/Helpers/cleannest"
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if not os.path.isabs(codex_home) or not os.path.isfile(os.path.join(codex_home, "config.toml")):
+        codex_home = str(home / ".codex")
     return DoctorPaths(
         orca_bin=orca_bin,
         cleannest_bin=cn_bin,
@@ -218,7 +221,7 @@ def get_paths() -> DoctorPaths:
             os.environ.get("ORCA_DOCTOR_SUPPORT_DIR") or (home / "Library" / "Application Support" / "Orca")
         ),
         orca_bots_dir=Path(os.environ.get("ORCA_DOCTOR_BOTS_DIR") or (home / ".orca" / "bots")),
-        codex_config_path=Path(os.environ.get("ORCA_DOCTOR_CODEX_CONFIG") or (home / ".codex" / "config.toml")),
+        codex_config_path=Path(os.environ.get("ORCA_DOCTOR_CODEX_CONFIG") or os.path.join(codex_home, "config.toml")),
         cleannest_metrics_db=Path(
             os.environ.get("ORCA_DOCTOR_CLEANNEST_DB")
             or (home / "Library" / "Application Support" / "CleanNest" / "metrics.sqlite3")
@@ -227,9 +230,9 @@ def get_paths() -> DoctorPaths:
     )
 
 
-def _run_cmd(cmd: list[str], timeout: float = 10) -> tuple[int, str, str]:
+def _run_cmd(cmd: list[str], timeout: float = 10, env: dict[str, str] | None = None) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False, env=env)
         return p.returncode, p.stdout, p.stderr
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, "", str(exc)
@@ -476,30 +479,40 @@ def find_duplicate_triggers(on_list: Any) -> list[dict[str, Any]]:
     return dups
 
 
+_RE_TOML_HEADER = re.compile(r"^\[\[?[^\]]+\]\]?\s*(?:#.*)?$")
+_RE_CODEX_MCP_HEADER = re.compile(
+    r"""^\[\s*mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))(\.[^\]]*)?\]\s*(?:#.*)?$"""
+)
+_RE_CODEX_ENABLED = re.compile(r"""^["']?enabled["']?\s*=\s*(true|false)\b""", re.IGNORECASE)
+_RE_CODEX_ENABLED_KEY = re.compile(r"""^["']?enabled["']?\s*=""")
+
+
+def _codex_mcp_header(line: str) -> tuple[str, bool] | None:
+    """Return (server name, is_subtable) for a [mcp_servers.*] header, else None."""
+    m = _RE_CODEX_MCP_HEADER.match(line)
+    if not m:
+        return None
+    return (m.group(1) or m.group(2) or m.group(3)), bool(m.group(4))
+
+
 def parse_codex_mcp_sections(text: str) -> dict[str, dict[str, Any]]:
     """Safely parse top-level [mcp_servers.<name>] headers and only their enabled flag."""
     result: dict[str, dict[str, Any]] = {}
     cur_name: str | None = None
-    in_subtable = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if line.startswith("[") and not line.startswith("[["):
-            if line.startswith("[mcp_servers.") and line.endswith("]"):
-                inner = line[len("[mcp_servers.") : -1].strip()
-                if "." in inner:
-                    # Skip sub-tables such as [mcp_servers.foo.env] and never inspect their values
-                    cur_name = None
-                    in_subtable = True
-                else:
-                    cur_name = inner.strip('"').strip("'")
-                    in_subtable = False
+        if line.startswith("["):
+            cur_name = None
+            if _RE_TOML_HEADER.match(line):
+                # Any table header ends the previous section; sub-tables such as
+                # [mcp_servers.foo.env] never lend their values to the parent.
+                hdr = _codex_mcp_header(line)
+                if hdr and not hdr[1]:
+                    cur_name = hdr[0]
                     result.setdefault(cur_name, {"enabled": None})
-            else:
-                cur_name = None
-                in_subtable = False
             continue
-        if cur_name and not in_subtable and line and not line.startswith("#"):
-            m = re.match(r"^enabled\s*=\s*(true|false)\b", line, re.IGNORECASE)
+        if cur_name and line and not line.startswith("#"):
+            m = _RE_CODEX_ENABLED.match(line)
             if m:
                 result[cur_name]["enabled"] = m.group(1).lower() == "true"
     return result
@@ -8218,25 +8231,27 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         found = False
         while i < len(lines):
             cur = lines[i]
-            s = cur.strip()
-            if s == header_match or s == f'[mcp_servers."{target}"]':
+            hdr = _codex_mcp_header(cur.strip())
+            if hdr and hdr[0] == target and not hdr[1]:
                 found = True
                 out_lines.append(cur)
                 i += 1
                 sec_body: list[str] = []
-                while i < len(lines) and not lines[i].strip().startswith("["):
+                while i < len(lines) and not _RE_TOML_HEADER.match(lines[i].strip()):
                     sec_body.append(lines[i])
                     i += 1
                 replaced = False
+                newline = "\r\n" if cur.endswith("\r\n") or cur.endswith("\r") else "\n"
+                enabled_line = "enabled = false" + newline
                 new_body: list[str] = []
                 for bl in sec_body:
-                    if re.match(r"^\s*enabled\s*=", bl):
-                        new_body.append("enabled = false\n")
+                    if _RE_CODEX_ENABLED_KEY.match(bl.strip()):
+                        new_body.append(enabled_line)
                         replaced = True
                     else:
                         new_body.append(bl)
                 if not replaced:
-                    new_body.insert(0, "enabled = false\n")
+                    new_body.insert(0, enabled_line)
                 out_lines.extend(new_body)
             else:
                 out_lines.append(cur)
@@ -8247,6 +8262,14 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
                 "action": action,
                 "message": tr(lang, f"未在 config.toml 中找到节 {header_match}", f"Section {header_match} not found in config.toml"),
             }
+        # Prove the rewrite before touching the file: the target is disabled and
+        # every other MCP section keeps exactly its previous enabled flag.
+        before_secs = parse_codex_mcp_sections(text)
+        after_secs = parse_codex_mcp_sections("".join(out_lines))
+        untouched_before = {k: v for k, v in before_secs.items() if k != target}
+        untouched_after = {k: v for k, v in after_secs.items() if k != target}
+        if after_secs.get(target, {}).get("enabled") is not False or untouched_after != untouched_before:
+            return unverified()
         codex_bin = shutil.which("codex")
         verify = os.environ.get("ORCA_DOCTOR_SKIP_CODEX_VERIFY") != "1"
         if verify and not codex_bin:
@@ -8263,7 +8286,9 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
             return unverified()
 
         if verify and codex_bin:
-            rc_c, output, err_c = _run_cmd([codex_bin, "mcp", "list", "--json"], timeout=10)
+            verify_env = dict(os.environ)
+            verify_env["CODEX_HOME"] = str(cfg.parent.resolve())
+            rc_c, output, err_c = _run_cmd([codex_bin, "mcp", "list", "--json"], timeout=10, env=verify_env)
             try:
                 servers = json.loads(output) if rc_c == 0 else None
             except ValueError:
@@ -8292,8 +8317,8 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
             "action": action,
             "message": tr(
                 lang,
-                f"已将全局 MCP [{target}] 设为 enabled = false（已备份）",
-                f"Disabled global MCP [{target}] (backup saved)",
+                f"已将全局 MCP [{target}] 设为 enabled = false（已备份）。Codex 桌面端升级或重装内置插件时可能重建该节，届时需再点一次。",
+                f"Disabled global MCP [{target}] (backup saved). Codex desktop may rebuild this section after an upgrade; click again if it returns.",
             ),
         }
 

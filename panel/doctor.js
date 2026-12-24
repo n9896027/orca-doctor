@@ -1456,7 +1456,9 @@ function triageFindings(snap) {
   const later = []
   for (const g of groups) {
     if (g.autoBatchable) {
-      for (const f of g.items) autoItems.push({ kind: 'fix', label: f.summary || f.title, action: f.fixAction })
+      for (const f of g.items) {
+        autoItems.push({ kind: 'fix', label: f.summary || f.title, action: f.fixAction, ...(f.hint ? { hint: f.hint } : {}) })
+      }
     } else if (g.severity === 'error') {
       you.push(g)
     } else {
@@ -1564,6 +1566,7 @@ function renderAutoTier(tri, dismissedCount) {
   if (!tri.autoItems.length) return ''
   const lines = summarizeAutoItems(tri.autoItems, dict)
   const headline = lines.slice(0, 2).join(' + ') + (lines.length > 2 ? ` (+${lines.length - 2})` : '')
+  const revertedNote = tri.autoItems.map((a) => (a.kind === 'fix' && typeof a.hint === 'string' ? a.hint : '')).find(Boolean) || ''
   const busy = fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
   const btnText = busy
     ? dict.fixAllBusy
@@ -1591,6 +1594,7 @@ function renderAutoTier(tri, dismissedCount) {
     element('div', { class: 'heal-copy' },
       element('div', { class: 'heal-title', title: lines.join(' · ') }, headline),
       element('div', { class: 'heal-sub' }, subNodes),
+      revertedNote ? element('p', { class: 'heal-note', title: revertedNote }, revertedNote) : '',
     ),
     element('button', { type: 'button', class: 'btn-heal', 'data-fix-all': '1', disabled: busy }, btnText),
   )

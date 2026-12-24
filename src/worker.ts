@@ -49,6 +49,7 @@ const STORAGE_LANGUAGE = 'doctor.language'
 const STORAGE_TREND_SAMPLES = 'doctor.trendSamples'
 const STORAGE_DISMISSED_FINDINGS = 'doctor.dismissedFindings'
 const STORAGE_SKIN = 'doctor.skin'
+const STORAGE_CODEX_MCP_HEALED = 'doctor.codexMcpHealedAt'
 const DISMISS_REOPEN_GROWTH_RATIO = 1.5
 export const ROTATED_REOPEN_DELTA_BYTES = 8 * 1024 * 1024
 export const MAX_CLIPBOARD_TEXT_BYTES = 32 * 1024
@@ -349,6 +350,55 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
 export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | 'fixAction'>): boolean {
   const act = String(f.fixAction || '')
   return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')))
+}
+
+export const CODEX_MCP_FIX_PREFIX = 'tighten_codex_global_mcp:'
+const CODEX_MCP_FINDING_PREFIX = 'codex-mcp-open-'
+const CODEX_MCP_REVERTED_MARK = '[codex-mcp-reverted]'
+
+export function normalizeCodexMcpHealed(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const action = key.trim()
+    const ts = Number(val)
+    const name = action.startsWith(CODEX_MCP_FIX_PREFIX) ? action.slice(CODEX_MCP_FIX_PREFIX.length) : ''
+    if (/^[A-Za-z0-9_-]+$/.test(name) && Number.isFinite(ts) && ts > 0) out[CODEX_MCP_FIX_PREFIX + name] = ts
+  }
+  return out
+}
+
+/**
+ * Codex desktop rebuilds its bundled MCP sections (dropping `enabled = false`) when it starts
+ * after an upgrade. A disabled server that is back was undone externally, not left unfixed.
+ */
+export function annotateCodexMcpReverted(
+  snap: DoctorSnapshot,
+  healed: Record<string, number>,
+  lang: DoctorLang,
+  nowMs: number = Date.now(),
+): DoctorSnapshot {
+  const stamps = normalizeCodexMcpHealed(healed)
+  if (!Array.isArray(snap.findings) || !Object.keys(stamps).length) return snap
+  let changed = false
+  const findings = snap.findings.map((f) => {
+    if (!f || typeof f.id !== 'string' || !f.id.startsWith(CODEX_MCP_FINDING_PREFIX)) return f
+    const action = typeof f.fixAction === 'string' ? f.fixAction : ''
+    const healedAt = stamps[action]
+    if (!healedAt || f.evidence?.includes(CODEX_MCP_REVERTED_MARK)) return f
+    changed = true
+    const when = new Date(healedAt).toISOString().slice(0, 16).replace('T', ' ')
+    const note =
+      lang === 'zh'
+        ? `已于 ${when}(UTC) 自愈禁用，但之后被 Codex 桌面端重新启用：Codex 启动或升级时会重建内置 MCP 配置并去掉 enabled = false。可再次一键禁用；若需长期关闭，请在 Codex 设置的 MCP 列表中关闭该服务。`
+        : `Disabled by Doctor at ${when} UTC and later re-enabled by Codex desktop, which rebuilds its bundled MCP sections (dropping enabled = false) on start or upgrade. Click again to disable, or turn the server off in Codex settings to keep it off.`
+    return {
+      ...f,
+      evidence: `${f.evidence || ''} ${CODEX_MCP_REVERTED_MARK} ${note}`.trim(),
+      hint: note,
+    }
+  })
+  return changed ? { ...snap, findings } : snap
 }
 
 /** Hide dismissible or rotated findings until they worsen beyond reopen thresholds or escalate severity. */
@@ -1459,6 +1509,23 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
   }
 
+  async function loadCodexMcpHealed(): Promise<Record<string, number>> {
+    try {
+      return normalizeCodexMcpHealed(await orca.storage.get(STORAGE_CODEX_MCP_HEALED))
+    } catch {
+      return {}
+    }
+  }
+
+  async function markCodexMcpHealed(action: string): Promise<void> {
+    try {
+      const next = { ...(await loadCodexMcpHealed()), [action]: now() }
+      await orca.storage.set(STORAGE_CODEX_MCP_HEALED, next)
+    } catch {
+      // ignore storage failure
+    }
+  }
+
   async function applyAndPublishRaw(
     rawSnap: DoctorSnapshot,
     lang: DoctorLang,
@@ -1466,7 +1533,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
   ): Promise<DoctorSnapshot> {
     rawLatest = rawSnap
     const activeMap = dismissed ?? (await loadDismissedFindings())
-    const viewSnap = applyDismissedFindings(rawSnap, activeMap)
+    const viewSnap = applyDismissedFindings(annotateCodexMcpReverted(rawSnap, await loadCodexMcpHealed(), lang, now()), activeMap)
     latest = viewSnap
     await updateStatusBar(viewSnap, lang)
     try {
@@ -1494,7 +1561,7 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         )
         rawSnap.vitals.workers.handoff = resolveHandoff(rawSnap, cfg.consultBot, lang)
         rawLatest = rawSnap
-        const snap = applyDismissedFindings(rawSnap, await loadDismissedFindings())
+        const snap = applyDismissedFindings(annotateCodexMcpReverted(rawSnap, await loadCodexMcpHealed(), lang, now()), await loadDismissedFindings())
         latest = snap
         await updateStatusBar(snap, lang)
         await maybeNotifyErrors(snap, cfg.notifications, lang)
@@ -1699,6 +1766,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         updatedSnap = await performScan()
       } catch {
         // retain previous snapshot if follow-up scan fails
+      }
+      if (ok && action.startsWith(CODEX_MCP_FIX_PREFIX)) {
+        await markCodexMcpHealed(action)
       }
       return { ok, action, message, snapshot: updatedSnap }
     } finally {
