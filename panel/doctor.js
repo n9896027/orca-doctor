@@ -164,6 +164,8 @@ const I18N = {
     fixAllDone: (ok, total) => `已自愈 ${ok}/${total} 项`,
     more: '详情',
     dismissBtn: '忽略',
+    muteForeverBtn: '永久静默',
+    muteRowLabel: (name) => `${name} 由 Codex 桌面端托管，自愈后可能被重建；可永久静默`,
     dismissAllBtn: '全部忽略',
     dismissErr: (e) => `忽略失败：${e}`,
     autoSumStuck: (n) => `取消 ${n} 个停滞的运行`,
@@ -421,6 +423,8 @@ const I18N = {
     fixAllDone: (ok, total) => `Healed ${ok}/${total}`,
     more: 'Details',
     dismissBtn: 'Mute',
+    muteForeverBtn: 'Mute forever',
+    muteRowLabel: (name) => `${name} is managed by Codex desktop and may come back after a fix; mute it forever`,
     dismissAllBtn: 'Mute all',
     dismissErr: (e) => `Failed to mute: ${e}`,
     autoSumStuck: (n) => `Clear ${n} stuck run${n > 1 ? 's' : ''}`,
@@ -1405,7 +1409,14 @@ function isBatchAutoFixable(f) {
   return Boolean(f && f.fixable && f.fixAction && !isManualPerItemAction(f.fixAction))
 }
 
+function isCodexManagedMcpFinding(f) {
+  const act = String(f?.fixAction || '')
+  return /^codex-mcp-open-[A-Za-z0-9_-]+$/.test(String(f?.id || '')) && act.startsWith('tighten_codex_global_mcp:') &&
+    f.id === `codex-mcp-open-${act.split(':')[1]}`
+}
+
 function isDismissibleFinding(f) {
+  if (isCodexManagedMcpFinding(f)) return true
   return Boolean(f && f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || isManualPerItemAction(f.fixAction)))
 }
 
@@ -1456,7 +1467,15 @@ function triageFindings(snap) {
   const later = []
   for (const g of groups) {
     if (g.autoBatchable) {
-      for (const f of g.items) autoItems.push({ kind: 'fix', label: f.summary || f.title, action: f.fixAction })
+      for (const f of g.items) {
+        autoItems.push({
+          kind: 'fix',
+          label: f.summary || f.title,
+          action: f.fixAction,
+          ...(f.hint ? { hint: f.hint } : {}),
+          ...(isCodexManagedMcpFinding(f) ? { muteId: f.id, muteName: String(f.fixAction).split(':')[1] } : {}),
+        })
+      }
     } else if (g.severity === 'error') {
       you.push(g)
     } else {
@@ -1564,6 +1583,8 @@ function renderAutoTier(tri, dismissedCount) {
   if (!tri.autoItems.length) return ''
   const lines = summarizeAutoItems(tri.autoItems, dict)
   const headline = lines.slice(0, 2).join(' + ') + (lines.length > 2 ? ` (+${lines.length - 2})` : '')
+  const revertedNote = tri.autoItems.map((a) => (a.kind === 'fix' && typeof a.hint === 'string' ? a.hint : '')).find(Boolean) || ''
+  const muteRows = tri.autoItems.filter((a) => a.kind === 'fix' && typeof a.muteId === 'string')
   const busy = fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
   const btnText = busy
     ? dict.fixAllBusy
@@ -1591,6 +1612,20 @@ function renderAutoTier(tri, dismissedCount) {
     element('div', { class: 'heal-copy' },
       element('div', { class: 'heal-title', title: lines.join(' · ') }, headline),
       element('div', { class: 'heal-sub' }, subNodes),
+      revertedNote ? element('p', { class: 'heal-note', title: revertedNote }, revertedNote) : '',
+      muteRows.length
+        ? element('div', { class: 'heal-mute-list' }, muteRows.map((a) =>
+          element('button', {
+            type: 'button',
+            class: 'heal-mute-btn',
+            'data-mute-ids': a.muteId,
+            title: dict.muteRowLabel(a.muteName),
+            disabled: dismissBusy,
+          },
+            dict.muteForeverBtn,
+          ),
+        ))
+        : '',
     ),
     element('button', { type: 'button', class: 'btn-heal', 'data-fix-all': '1', disabled: busy }, btnText),
   )
@@ -1721,7 +1756,7 @@ function renderDismissButton(g) {
   const ids = g.items.filter(isDismissibleFinding).map((f) => f.id)
   if (!ids.length) return ''
   return element('button', { type: 'button', class: 'btn btn-ghost', 'data-dismiss-ids': ids.join(','), disabled: dismissBusy },
-    dict.dismissBtn,
+    isCodexManagedMcpFinding(g.lead) ? dict.muteForeverBtn : dict.dismissBtn,
   )
 }
 
@@ -3150,7 +3185,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.8.5'
+    const ver = snap.pluginVersion || '1.8.6'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -3905,6 +3940,13 @@ document.addEventListener('keydown', (e) => {
 })
 
 $('batchOptimizeBar')?.addEventListener('click', (e) => {
+  const muteBtn = e.target.closest('[data-mute-ids]')
+  if (muteBtn) {
+    e.preventDefault()
+    e.stopPropagation()
+    void doDismissFindings([muteBtn.dataset.muteIds || ''])
+    return
+  }
   const fixAllBtn = e.target.closest('[data-fix-all]')
   if (fixAllBtn) {
     void doFixAll()
@@ -3920,6 +3962,13 @@ $('findingsBody')?.addEventListener('click', (e) => {
   const fixAllBtn = e.target.closest('[data-fix-all]')
   if (fixAllBtn) {
     void doFixAll()
+    return
+  }
+  const muteBtn = e.target.closest('[data-mute-ids]')
+  if (muteBtn) {
+    e.preventDefault()
+    e.stopPropagation()
+    void doDismissFindings([muteBtn.dataset.muteIds || ''])
     return
   }
   const dismissBtn = e.target.closest('[data-dismiss-ids]')

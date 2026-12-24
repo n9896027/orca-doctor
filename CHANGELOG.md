@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.6] - 2026-12-24
+
+### Added
+- **Permanent Mute for Codex-Managed High-Privilege MCPs / Codex 托管高权限 MCP 一键永久静默**: High-privilege Codex global MCP alerts now offer a **Mute forever** (`永久静默`) button on the merged self-heal strip. A muted server stays off the cards and out of the self-heal count across rescans, Orca restarts, and later `config.toml` rewrites, and it is restored from the existing muted-items (`N 已忽略 ↺`) control. / 高权限 Codex 全局 MCP 告警新增「永久静默」按钮：静默后在重扫、Orca 重启及 `config.toml` 再次被改写后都不再出卡片、不计入一键自愈数量，可通过既有「已忽略 ↺」入口随时恢复检测。
+- **Revert Tracking After Codex Desktop Rebuilds / 桌面端重建后的反弹提示**: When a server that Doctor already disabled comes back because the Codex desktop app rebuilt its section, the card now says when it was disabled, why it returned, and that it can be disabled again or muted for good. / 当已禁用的服务被 Codex 桌面端重建而重新出现时，卡片会说明上次禁用时间、复发原因，以及可再次禁用或永久静默。
+
+### Changed
+- **Clearer Merged Self-Heal Strip / 合并自愈条更清楚**: The merged strip now lists every Codex-managed MCP item with its own mute button and explains why a returned item came back, while the work-tab bloat guard (warning at 40 MiB, critical at 80 MiB) stays a separate per-item action, so the strip only batches what Doctor can really fix. / 合并自愈条现在逐项列出 Codex 托管的 MCP 及其静默按钮，并说明复发项为何回来；工作页体积守护（40 MiB 预警、80 MiB 严重告警）仍为独立的单项操作，合并条只批处理 Doctor 能真正修好的项。
+
+### Fixed
+- **Atomic High-Privilege MCP Self-Heal / 高权限 MCP 原子自愈与字节级回滚**: Disabling a Codex global MCP, one item at a time or through **Self-Heal N items**, now writes atomically with a private backup, proves the rewrite before touching the file, and restores the exact previous bytes whenever `codex` does not confirm the result. Quoted or commented section headers and CRLF files are handled without disturbing neighbouring tables or comments, and the scan reads the `CODEX_HOME` Codex actually uses. / 禁用 Codex 全局 MCP（单条或「一键自愈 N 项」）现在原子写入并留私有备份，写入前先自证结果，`codex` 未确认时按原字节回滚；支持带引号或注释的节头与 CRLF 文件，不破坏相邻配置与注释，并读取 Codex 实际使用的 `CODEX_HOME`。
+
 ## [1.8.5] - 2026-12-23
 
 ### Added

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { DoctorSnapshot } from './protocol'
 import {
+  annotateCodexMcpReverted,
   applyDismissedFindings,
   appendTrendSample,
   avvia,
@@ -13,7 +14,10 @@ import {
   deactivate,
   defaultRunClipboardCli,
   HANDOFF_MD_PROMPTS,
+  isDismissibleFinding,
   MAX_CLIPBOARD_TEXT_BYTES,
+  normalizeCodexMcpHealed,
+  normalizeDismissedMap,
   ROTATED_REOPEN_DELTA_BYTES,
 } from './worker'
 
@@ -3126,4 +3130,235 @@ test('panel matrix classifies advisory items calmly without warning glow while k
   assert.ok(css.includes('.matrix-cell.is-advisory'))
   assert.ok(cssBlock(css, '.matrix-cell.is-warning .matrix-dot').includes('box-shadow: none'))
   assert.equal(cssBlock(css, '.matrix-cell.is-warning .matrix-dot').includes('0 0 5px'), false)
+})
+
+// Codex global high-privilege MCP: merged "一键自愈 N 项" queue, single fix and Codex-desktop revert.
+
+const codexMcpCard = (name: string, extra: Record<string, unknown> = {}) => ({
+  id: `codex-mcp-open-${name}`,
+  dimension: 'mcp_privilege_boundary',
+  severity: 'warning' as const,
+  title: `Codex 全局高权限 MCP「${name}」未禁用`,
+  evidence: `config.toml [mcp_servers.${name}] enabled=None，会被 Codex Bot 继承。`,
+  fixable: true,
+  fixAction: `tighten_codex_global_mcp:${name}`,
+  fixLabel: '禁用高权限 MCP',
+  ...extra,
+})
+
+test('panel merged queue batches every high-privilege Codex MCP and keeps the restore control beside ignored items', () => {
+  const base = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 2, fixableCount: 2 },
+    findings: [codexMcpCard('node_repl'), codexMcpCard('gflow')],
+  })
+  const snap = { ...base, dismissedCount: 1 }
+  const panel = renderDoctorPanel('zh-CN', { ...snap })
+  const state = JSON.stringify(snap)
+  const tri = JSON.parse(String(runInContext(`JSON.stringify(triageFindings(${state}).autoItems)`, panel.ctx)))
+  assert.deepEqual(tri.map((x: { kind: string; action: string }) => [x.kind, x.action]), [
+    ['fix', 'tighten_codex_global_mcp:node_repl'],
+    ['fix', 'tighten_codex_global_mcp:gflow'],
+  ])
+  runInContext(`snapshot = ${state}; renderHeaderAndMatrix(snapshot); renderFindings(snapshot)`, panel.ctx)
+  const html = panel.els.findingsBody.innerHTML + panel.els.batchOptimizeBar.innerHTML
+  assert.ok(html.includes('一键自愈 2 项'))
+  assert.ok(html.includes('1 已忽略') || html.includes('1 项已忽略'))
+  assert.equal(html.split('data-fix-all').length > 1, true)
+  assert.equal(html.split('data-restore-dismissed').length > 1, true)
+  assert.equal(html.includes('data-fix="tighten_codex_global_mcp:node_repl"'), false)
+})
+
+test('Codex desktop revert note is attached once, only to previously healed servers, and shown unfolded', () => {
+  const reverted = annotateCodexMcpReverted(
+    makeSnapshot({ findings: [codexMcpCard('node_repl'), codexMcpCard('gflow')] }),
+    { 'tighten_codex_global_mcp:node_repl': Date.UTC(2026, 11, 23, 7, 37), bogus: 5, 'tighten_codex_global_mcp:bad name': 5 },
+    'zh',
+  )
+  const [nodeRepl, gflow] = reverted.findings
+  assert.ok(String(nodeRepl.hint).includes('2026-12-23 07:37'))
+  assert.ok(String(nodeRepl.hint).includes('Codex 桌面端重新启用'))
+  assert.ok(String(nodeRepl.evidence).includes('[codex-mcp-reverted]'))
+  assert.equal(gflow.hint, undefined)
+  assert.equal(gflow.evidence, 'config.toml [mcp_servers.gflow] enabled=None，会被 Codex Bot 继承。')
+  assert.deepEqual(annotateCodexMcpReverted(reverted, { 'tighten_codex_global_mcp:node_repl': 1 }, 'zh'), reverted)
+  assert.ok(
+    String(annotateCodexMcpReverted(makeSnapshot({ findings: [codexMcpCard('node_repl')] }), { 'tighten_codex_global_mcp:node_repl': 1 }, 'en').findings[0].hint)
+      .includes('re-enabled by Codex desktop'),
+  )
+  assert.deepEqual(normalizeCodexMcpHealed(null), {})
+  assert.deepEqual(normalizeCodexMcpHealed({ 'tighten_codex_global_mcp:gflow': '7', other: 1, 'x:y': 2 }), { 'tighten_codex_global_mcp:gflow': 7 })
+
+  const snap = makeSnapshot({ findings: [nodeRepl, gflow] })
+  const panel = renderDoctorPanel('zh-CN', { ...snap })
+  runInContext(`snapshot = ${JSON.stringify(snap)}; renderFindings(snapshot)`, panel.ctx)
+  const html = panel.els.batchOptimizeBar.innerHTML
+  assert.ok(html.includes('class="heal-note"'))
+  assert.ok(html.includes('Codex 桌面端重新启用'))
+  assert.ok(html.includes('data-fix-all'))
+  const plainSnap = makeSnapshot({ findings: [codexMcpCard('node_repl')] })
+  const plain = renderDoctorPanel('zh-CN', { ...plainSnap })
+  runInContext(`renderFindings(${JSON.stringify(plainSnap)})`, plain.ctx)
+  assert.equal(plain.els.batchOptimizeBar.innerHTML.includes('heal-note'), false)
+})
+
+test('merged queue heals each Codex MCP in turn, records the heal, and a rebuilt section comes back explained', async () => {
+  const host = makeHost()
+  const disabled = new Set<string>()
+  let rebuilt = false
+  const warnSnap = (names: string[]) =>
+    makeSnapshot({
+      status: names.length ? 'warning' : 'healthy',
+      findings: names.map((n) => codexMcpCard(n)),
+      dimensions: names.length
+        ? [{ id: 'mcp_privilege_boundary', title: 'MCP 权限边界', status: 'warning' as const, summary: '检出告警', details: [] }]
+        : [],
+    })
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) {
+              const open = ['node_repl', 'gflow'].filter((n) => !disabled.has(n) || (rebuilt && n === 'node_repl'))
+              return { stdout: JSON.stringify(warnSnap(open)), stderr: '', exitCode: 0 }
+            }
+            const action = args[args.indexOf('--action') + 1]
+            if (action.endsWith(':gflow')) {
+              return { stdout: JSON.stringify({ ok: false, action, message: 'codex 校验失败已从备份回滚' }), stderr: '', exitCode: 0 }
+            }
+            disabled.add(action.split(':')[1])
+            return { stdout: JSON.stringify({ ok: true, action, message: '已禁用' }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  await activeWorker.request('doctor.snapshot')
+
+  // Same loop panel doFixAll() runs for "一键自愈 2 项" while an ignored item exists.
+  const queue = ['tighten_codex_global_mcp:node_repl', 'tighten_codex_global_mcp:gflow']
+  const results = []
+  for (const action of queue) results.push(await activeWorker.request('doctor.fix', { action }))
+  assert.deepEqual(results.map((r) => r.ok), [true, false])
+  assert.deepEqual(results[0].snapshot?.findings.map((f) => f.id), ['codex-mcp-open-gflow'])
+  assert.deepEqual(results[1].snapshot?.findings.map((f) => f.id), ['codex-mcp-open-gflow'])
+  assert.deepEqual(Object.keys(host.data().storage['doctor.codexMcpHealedAt'] as object), ['tighten_codex_global_mcp:node_repl'])
+
+  // Codex desktop rebuilds node_repl on its next start: the card returns with the reason, still fixable.
+  rebuilt = true
+  const rescan = await activeWorker.request('doctor.rescan')
+  const back = rescan.findings?.find((f) => f.id === 'codex-mcp-open-node_repl')
+  assert.ok(back)
+  assert.ok(String(back.hint).includes('Codex 桌面端重新启用'))
+  assert.equal(back.fixable, true)
+  assert.ok(activeWorker.posts.some((p) => p.event === 'doctor.updated' && JSON.stringify(p.payload).includes('Codex 桌面端重新启用')))
+})
+
+test('permanent mute survives Codex desktop rebuilds and remounts, leaves the heal queue alone, and is reversible', async () => {
+  const host = makeHost()
+  let healed = false
+  const snapWith = (names: string[], extra: Partial<DoctorSnapshot> = {}) =>
+    makeSnapshot({
+      status: 'warning',
+      summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: names.length + 1, fixableCount: names.length + 1 },
+      findings: [
+        ...names.map((n) => codexMcpCard(n)),
+        { id: 'auto-fail-1', dimension: 'automation_health', severity: 'warning', title: 'Failed run', evidence: '', fixable: true, fixAction: 'rerun_automation:11111111-2222-4333-8444-555555555555', fixLabel: '重跑' },
+      ],
+      dimensions: [
+        { id: 'runtime_watchdog', title: 'Runtime', status: 'ok', summary: 'ok', details: [] },
+        { id: 'mcp_privilege_boundary', title: 'MCP', status: names.length ? ('warning' as const) : ('ok' as const), summary: '', details: [] },
+        { id: 'automation_health', title: 'Automation', status: 'warning' as const, summary: '', details: [] },
+      ],
+      ...extra,
+    })
+  const mount = () =>
+    mountWorker(
+      {
+        default: (orca) =>
+          avvia(orca, {
+            cliScriptPath: '/tmp/fake_doctor_cli.py',
+            runCli: async (args) => {
+              if (args.includes('audit')) return { stdout: JSON.stringify(snapWith(['node_repl'])), stderr: '', exitCode: 0 }
+              healed = true
+              return { stdout: JSON.stringify({ ok: true, action: 'rerun_automation:x', message: 'ok' }), stderr: '', exitCode: 0 }
+            },
+          }),
+        deactivate,
+      },
+      { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+    )
+  activeWorker = await mount()
+  await activeWorker.request('doctor.snapshot')
+
+  const muted = await activeWorker.request('doctor.dismissFinding', { ids: ['codex-mcp-open-node_repl'] })
+  assert.equal(muted.ok, true)
+  assert.equal(muted.dismissedCount, 1)
+  assert.deepEqual(muted.snapshot.findings.map((f: { id: string }) => f.id), ['auto-fail-1'])
+  assert.equal(muted.snapshot.dimensions.find((d: { id: string }) => d.id === 'mcp_privilege_boundary').status, 'ok')
+  assert.equal(muted.snapshot.summary.fixableCount, 1)
+  assert.deepEqual(host.data().storage['doctor.dismissedFindings'], { 'codex-mcp-open-node_repl': { dismissedAt: muted.snapshot.timestamp ?? host.data().storage['doctor.dismissedFindings']['codex-mcp-open-node_repl'].dismissedAt, muted: true } })
+  assert.ok(Object.values(host.data().storage['doctor.dismissedFindings']['codex-mcp-open-node_repl'] as object).includes(true))
+
+  // Codex desktop rewrites config.toml: every later scan, in this worker or a restarted one, stays silent.
+  assert.deepEqual((await activeWorker.request('doctor.rescan')).findings.map((f: { id: string }) => f.id), ['auto-fail-1'])
+  assert.deepEqual((await activeWorker.request('doctor.dismissFinding', { ids: ['auto-fail-1'] })).snapshot.findings.map((f: { id: string }) => f.id), ['auto-fail-1'])
+  await activeWorker.deactivate()
+  activeWorker = await mount()
+  const restarted = await activeWorker.request('doctor.snapshot')
+  assert.equal(restarted.dismissedCount, 1)
+  assert.equal(restarted.findings.some((f: { id: string }) => f.id.startsWith('codex-mcp-open-')), false)
+  assert.equal(restarted.dimensions.find((d: { id: string }) => d.id === 'mcp_privilege_boundary').status, 'ok')
+  assert.equal((await activeWorker.request('doctor.fix', { action: 'tighten_codex_global_mcp:node_repl' })).ok, false)
+
+  const restored = await activeWorker.request('doctor.restoreDismissed')
+  assert.equal(restored.dismissedCount, 0)
+  assert.deepEqual(restored.snapshot.findings.map((f: { id: string }) => f.id), ['codex-mcp-open-node_repl', 'auto-fail-1'])
+  assert.equal(restored.snapshot.dimensions.find((d: { id: string }) => d.id === 'mcp_privilege_boundary').status, 'warning')
+  assert.deepEqual(host.data().storage['doctor.dismissedFindings'], {})
+  assert.equal(healed, false)
+  const kept = normalizeDismissedMap({ a: { dismissedAt: 1, muted: 'yes' }, b: { dismissedAt: 2, muted: true } })
+  assert.deepEqual(kept, { a: { dismissedAt: 1 }, b: { dismissedAt: 2, muted: true } })
+  assert.equal(isDismissibleFinding({ id: 'codex-mcp-open-node_repl', fixable: true, fixAction: 'tighten_codex_global_mcp:gflow' }), false)
+  assert.equal(isDismissibleFinding({ id: 'codex-mcp-open-gflow', fixable: true, fixAction: 'tighten_codex_global_mcp:gflow' }), true)
+})
+
+test('heal strip offers a direct permanent mute for Codex-managed MCPs in both languages and folds into the restore control', async () => {
+  const base = makeSnapshot({
+    status: 'warning',
+    summary: { passedDimensions: 6, totalDimensions: 7, errorCount: 0, warningCount: 2, fixableCount: 2 },
+    findings: [codexMcpCard('node_repl'), codexMcpCard('gflow'), { id: 'auto-fail-1', dimension: 'automation_health', severity: 'warning', title: 'Failed run', evidence: '', fixable: true, fixAction: 'rerun_automation:1', fixLabel: '重跑' }],
+  })
+  for (const [lang, label] of [['zh-CN', '永久静默'], ['en-US', 'Mute forever']] as const) {
+    const panel = renderDoctorPanel(lang, { ...base })
+    const state = JSON.stringify(base)
+    runInContext(`snapshot = ${state}; renderFindings(snapshot)`, panel.ctx)
+    const strip = panel.els.batchOptimizeBar.innerHTML
+    assert.equal(strip.split(`>${label}</button>`).length, 3)
+    assert.ok(strip.includes('data-mute-ids="codex-mcp-open-node_repl"'))
+    assert.ok(strip.includes('data-mute-ids="codex-mcp-open-gflow"'))
+    assert.equal(strip.includes('data-mute-ids="auto-fail-1"'), false)
+    assert.equal(strip.includes(`>${lang === 'zh-CN' ? 'Mute forever' : '永久静默'}</button>`), false)
+    assert.ok(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8').includes('.heal-mute-btn'))
+  }
+  const calls: string[][] = []
+  const panel = renderDoctorPanel('zh-CN', { ...base })
+  panel.ctx.orca.plugin = {
+    request: async (name: string, input: { ids: string[] }) => {
+      if (name === 'doctor.dismissFinding') calls.push([name, ...(input?.ids || [])])
+      return { ok: true, dismissedCount: 1, snapshot: { ...base, findings: base.findings.slice(1), dismissedCount: 1 } }
+    },
+  }
+  await runInContext("doDismissFindings(['codex-mcp-open-node_repl'])", panel.ctx)
+  assert.deepEqual(calls, [['doctor.dismissFinding', 'codex-mcp-open-node_repl']])
+  const state = JSON.stringify({ ...base, findings: base.findings.slice(1), dismissedCount: 1 })
+  runInContext(`snapshot = ${state}; renderFindings(snapshot)`, panel.ctx)
+  const after = panel.els.batchOptimizeBar.innerHTML + panel.els.findingsBody.innerHTML
+  assert.ok(after.includes('一键自愈 1 项'))
+  assert.equal(after.includes('data-mute-ids="codex-mcp-open-node_repl"'), false)
+  assert.ok(after.includes('1 已忽略'))
+  assert.ok(after.includes('data-restore-dismissed'))
 })

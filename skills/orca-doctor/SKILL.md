@@ -44,7 +44,7 @@ Supported allowlisted actions:
 - `stop_external_worker:<dispatchId>:<terminalHandle>` (explicit per-worker request, preserve the terminal unless current ownership and exit are confirmed)
 - `disable_faulty_plugin:<pluginKey>` (refuses to disable `local.doctor` / `n9896027.doctor`)
 - `append_soul_no_reply_rule:<botFolder>`
-- `tighten_codex_global_mcp:<mcpName>` (creates a unique private backup and verifies with `codex mcp list --json`, rolling back on failure unless another edit intervened)
+- `tighten_codex_global_mcp:<mcpName>` (creates a unique private backup and verifies with `codex mcp list --json` against the edited `CODEX_HOME`, rolling back on failure unless another edit intervened; Codex desktop rebuilds its bundled MCP sections on start after an upgrade, so a server that returns was re-enabled externally and is flagged as such until disabled again)
 - `open_clean_tab:<sessionId>` (user-clicked launch of a matching clean chat tab in the same workspace via `orca agent launch --surface chat --focus`, never passing an auto-run `--prompt`)
 
 ### 4. Investigate Unknown Failures

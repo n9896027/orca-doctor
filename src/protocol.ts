@@ -544,6 +544,8 @@ export type DoctorDismissedRecord = {
   dismissedAt: number
   metricKb?: number | null
   reason?: 'dismissed' | 'rotated'
+  /** Permanent: never reopens, even after Codex desktop rebuilds the config section. */
+  muted?: boolean
   metricBytes?: number | null
   sessionId?: string | null
 }
