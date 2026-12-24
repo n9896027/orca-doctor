@@ -331,6 +331,7 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
         : null
     const reasonRaw = (val as any).reason
     const reason = reasonRaw === 'rotated' || reasonRaw === 'dismissed' ? reasonRaw : undefined
+    const muted = (val as DoctorDismissedRecord).muted === true
     const sessionIdRaw = (val as any).sessionId
     const sessionId =
       typeof sessionIdRaw === 'string' && sessionIdRaw.trim().length > 0 && sessionIdRaw.trim().length <= 160
@@ -340,6 +341,7 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
     if (metricBytes !== null) entry.metricBytes = metricBytes
     if (reason) entry.reason = reason
     if (sessionId) entry.sessionId = sessionId
+    if (muted) entry.muted = true
     if ((val as DoctorDismissedRecord).ambiguous === true) entry.ambiguous = true
     out[id] = entry
   }
@@ -349,11 +351,19 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
 /** Allow dismissing manual warnings or per-item explicit actions (never batch auto-fixes). */
 export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | 'fixAction'>): boolean {
   const act = String(f.fixAction || '')
+  if (isCodexManagedMcpFinding(f)) return true
   return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')))
 }
 
 export const CODEX_MCP_FIX_PREFIX = 'tighten_codex_global_mcp:'
 const CODEX_MCP_FINDING_PREFIX = 'codex-mcp-open-'
+
+/** Codex desktop owns these servers and rebuilds their sections, so only a permanent mute sticks. */
+export function isCodexManagedMcpFinding(f: Pick<DoctorFinding, 'id' | 'fixAction'>): boolean {
+  return typeof f.id === 'string' && /^codex-mcp-open-[A-Za-z0-9_-]+$/.test(f.id) &&
+    typeof f.fixAction === 'string' && f.fixAction.startsWith(CODEX_MCP_FIX_PREFIX) &&
+    f.id === `${CODEX_MCP_FINDING_PREFIX}${f.fixAction.slice(CODEX_MCP_FIX_PREFIX.length)}`
+}
 const CODEX_MCP_REVERTED_MARK = '[codex-mcp-reverted]'
 
 export function normalizeCodexMcpHealed(raw: unknown): Record<string, number> {
@@ -1957,7 +1967,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       nextMap[id] =
         curKb !== null
           ? { dismissedAt: ts, metricKb: curKb, metricBytes: Math.round(curKb * 1024), reason: 'dismissed' }
-          : { dismissedAt: ts }
+          : isCodexManagedMcpFinding(f)
+            ? { dismissedAt: ts, muted: true }
+            : { dismissedAt: ts }
     }
     if (!matched) {
       return { ok: false, dismissedCount: latest?.dismissedCount ?? 0, snapshot: latest }

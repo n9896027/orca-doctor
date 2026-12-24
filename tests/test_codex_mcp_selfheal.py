@@ -228,6 +228,24 @@ class CodexMcpSelfHealTest(unittest.TestCase):
         self.assertEqual(self.cfg.read_bytes(), original)
         self.assertEqual(list(self.root.glob("*.bak.*")), [])
 
+    def test_finding_identity_is_stable_across_codex_desktop_rewrites(self) -> None:
+        """A permanent mute is keyed by finding id, so a rebuilt section must map to the same card."""
+        seen = set()
+        rebuilt = SAMPLE.replace("[mcp_servers.node_repl]\n", "[mcp_servers.node_repl]\n", 1)
+        for variant in (SAMPLE, rebuilt, SAMPLE.replace('args = []', 'args = ["--new-flag"]')):
+            self.cfg.write_text(variant)
+            for lang in ("zh", "en"):
+                found = self._codex_findings(lang)
+                self.assertEqual([(f["id"], f["fixAction"], f["dimension"]) for f in found],
+                                 [("codex-mcp-open-node_repl", "tighten_codex_global_mcp:node_repl", "mcp_privilege_boundary")])
+                seen.add(found[0]["id"])
+        self.cfg.write_text(SAMPLE.replace("[mcp_servers.node_repl]", '[mcp_servers."node_repl"] # managed by Codex desktop', 1))
+        self.assertEqual([f["id"] for f in self._codex_findings()], list(seen))
+        self.cfg.write_text(SAMPLE + "[[tools]]\nenabled = true\n")
+        self.assertEqual([f["id"] for f in self._codex_findings()], ["codex-mcp-open-node_repl"])
+        self.cfg.write_text(SAMPLE.replace("[mcp_servers.node_repl]\n", "[mcp_servers.node_repl]\nenabled = false\n", 1))
+        self.assertEqual(self._codex_findings(), [])
+
     def test_scan_path_follows_the_codex_home_codex_actually_reads(self) -> None:
         with mock.patch.dict(os.environ, {"ORCA_DOCTOR_CODEX_CONFIG": "", "CODEX_HOME": str(self.root)}):
             self.assertEqual(cli.get_paths().codex_config_path, self.cfg)

@@ -1434,6 +1434,37 @@ html[data-skin="carbon"] .heal-strip {
   overflow: hidden;
 }
 
+.heal-mute-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.heal-mute-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.35;
+  padding: 2px 9px;
+  max-width: 100%;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.heal-mute-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--muted);
+}
+
+.heal-mute-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .heal-note {
   margin: 0;
   font-size: 10.5px;
