@@ -70,6 +70,7 @@ STATIC_RUNTIME_FILES = (
     "skills/orca-doctor/SKILL.md",
     "skills/orca-doctor/references/orca-internals.md",
     "skills/orca-doctor/scripts/orca_doctor_cli.py",
+    "skills/orca-doctor/scripts/worker_health.py",
     "skills/orca-doctor/scripts/auto_slim.py",
     "skills/orca-doctor/scripts/token_usage_meter.py",
     "skills/orca-doctor/scripts/handoff-policy.json",

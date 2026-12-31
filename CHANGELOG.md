@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.9.0] - 2026-12-31
+
+### Added
+- **Worker Startup Early-Failure & OpenCode Stream Error Detection / 子代理启动早死与 OpenCode 流式报错检测**: Read-only audit now scans recent dispatches, agent sessions, and tail-bounded OpenCode logs/SQLite (`?mode=ro`) to catch startup crashes (`<=120s`, zero output) caused by quota exhaustion, authentication failures, or invalid model/provider routes. Automatically suppresses noise once a newer healthy worker takes over the same item or worktree, or once the item settles. / 只读体检新增近期子代理派单、会话与尾部限长 OpenCode 日志/数据库（`?mode=ro`）巡检，精准识别额度耗尽、鉴权失败或无效模型/Provider 路由导致的启动即报错退出（`<=120s` 且零产出）；同一任务或工作区已有新健康 worker 接手或任务结单后自动去噪。
+- **Silent Stale `working` / `in_progress` Item Watchdog / 进行中任务静默挂死守护**: Inspects `bot-items.sqlite` (`?mode=ro`) to surface items still stuck in `working`/`in_progress` after an associated worker failed (past a 15-minute grace window) or went silent for over 2 hours with no active session, worktree, or enabled tracking automation. Legacy items silent over 72 hours are folded into a single summary warning to prevent alert fatigue, while `waiting`, `needs_you`, `planned`, `done`, and `canceled` items stay silent. / 只读巡检 `bot-items.sqlite`（`?mode=ro`），对关联 worker 已报错退出仍挂在 `working`/`in_progress`（超过 15 分钟宽限期）或超过 2 小时零活动且无活跃会话/工作区/周期自动化的任务给出清晰告警；超过 72 小时的历史陈旧单据聚合为单条汇总提醒，被动或终态单据完全静默。
+- **Default Model & Optional Quota Ledger Route Health / 默认模型与可选额度账本路由健康核查**: Safely reads model routing strings from `~/.config/opencode/opencode.jsonc`/`opencode.json` (JSONC comments and UTF-8 BOM supported, credentials never read) plus active bot/automation routes, cross-checking them against observed 72-hour fatal provider errors and an optional external JSON ledger via `ORCA_DOCTOR_QUOTA_LEDGER` (or `--quota-ledger` in precheck). Flags routes still pointing to disabled or stop-threshold pools while staying completely silent (0 extra findings) when healthy. / 只读解析 `~/.config/opencode/opencode.jsonc`/`opencode.json` 中的模型路由字段（支持 JSONC 注释与 UTF-8 BOM，绝不触碰凭据）及活跃 Bot/启用自动化配置，结合近 72 小时实测致命报错与可选外部 JSON 额度账本（`ORCA_DOCTOR_QUOTA_LEDGER` / precheck `--quota-ledger`）交叉核验，命中已停用或触达急停线的额度池时精准告警，健康态零新增噪音。
+
+### Fixed
+- **Hardened Credential Redaction & Read-Only Guardrails / 脱敏正则与只读边界加固**: Extended `redact_text()` to scrub JSON-quoted `cookie` keys, `cookie=<value>`, multi-segment `Cookie:` headers, and `Authorization: Basic` / real Base64 Basic tokens without false-matching plain English phrases such as `Basic authentication failed`. Enforced per-check exception isolation in `run_audit()`, ancestor symlink checks, and a 2048 KB size cap for config and ledger reads. Existing work-tab bloat thresholds remain unchanged (warning at 40 MiB, critical at 80 MiB). / 扩展 `redact_text()` 覆盖 JSON 引号 `cookie` 键、`cookie=<value>`、多段 `Cookie:` 头与 `Authorization: Basic` / 真实 Base64 凭据脱敏，同时避免误伤 `Basic authentication failed` 等普通英文文本；主审计增加分项异常隔离、父目录符号链接校验与 2048 KB 配置文件读取上限。既有工作页体积告警阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
+
 ## [1.8.6] - 2026-12-24
 
 ### Added

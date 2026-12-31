@@ -126,13 +126,14 @@ RE_REDACT_PATTERNS = [
     re.compile(r"\bwt_[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
     re.compile(r"\bAuthorization\s*:\s*Basic\s+[A-Za-z0-9+/=._-]{6,}", re.IGNORECASE),
-    re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{12,}"),
+    re.compile(r"\bBasic\s+(?=[A-Za-z]*[0-9+/=])[A-Za-z0-9+/=]{12,}(?![A-Za-z0-9+/=])"),
 ]
 RE_REDACT_KV_PATTERNS = [
-    re.compile(
-        r"""(?i)(["']?\b(?:token|api[_-]?key|secret|password|passwd|auth|bearer)\b["']?\s*[:=]\s*["']?)([^\s"',;\]})]{4,})"""
-    ),
+    re.compile(r"""(?i)(["']\bcookie\b["']\s*[:=]\s*["'])([^"'\r\n]{4,})"""),
     re.compile(r"""(?i)(\bcookie\s*:\s*)([^\r\n"'\}]{4,})"""),
+    re.compile(
+        r"""(?i)(["']?\b(?:token|api[_-]?key|secret|password|passwd|auth|bearer|cookie)\b["']?\s*[:=]\s*["']?)([^\s"',;\]})]{4,})"""
+    ),
 ]
 
 BUCKET_LABELS: dict[str, tuple[str, str]] = {

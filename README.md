@@ -6,9 +6,9 @@
 
 [Install in Orca · 在 Orca 中安装](orca://plugins/n9896027.doctor?catalog=community) · [Plugin Store · 插件商店](https://orca.dev/plugins/n9896027/orca-doctor) · [English](#english) · [简体中文](#简体中文) · [Release notes · 更新记录](#release-highlights)
 
-最新正式版 / Latest release: [v1.8.6](https://github.com/n9896027/orca-doctor/releases/tag/v1.8.6)
+最新正式版 / Latest release: [v1.9.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.9.0)
 
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.8.6-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.9.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 
 ```bash
@@ -61,9 +61,9 @@ The top 7-key strip uses calm 4-level signaling (`ok` / `advisory` / `warning` /
 
 | Check | What to look for |
 | --- | --- |
-| Runtime | Unreachable services, rising renderer memory and stalled external terminals |
+| Runtime | Unreachable services, rising renderer memory, stalled external terminals, worker startup crashes and silently stalled `working`/`in_progress` items |
 | Conversations | Large work tabs, Home Chat text and compressed tool output, group history and model changes |
-| Automations | Repeated triggers, missing deadlines, overlapping schedules and failed or stalled runs |
+| Automations | Repeated triggers, missing deadlines, overlapping schedules, failed/stalled runs and unhealthy default model or quota-ledger routes |
 | Plugins | Restart loops and recurring errors in plugin logs |
 | Bot and group rules | Missing reply rules and replies recorded locally but absent from the room |
 | MCP permissions | Shared high-privilege tools and gaps in bot isolation (incomplete scans report truthfully without false violation claims) |
@@ -145,9 +145,9 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 | 检查项 | 可以发现的问题 |
 | --- | --- |
-| 运行状态 | 服务无法连接、渲染进程内存持续增长、外部终端停滞 |
+| 运行状态 | 服务无法连接、渲染进程内存持续增长、外部终端停滞、子代理启动早死及进行中任务静默挂死 |
 | 会话体积 | 工作标签页过大、主聊天文本或压缩工具输出堆积、群聊历史膨胀、模型配置变化 |
-| 自动化 | 重复触发、缺少截止时间、定时任务冲突、运行失败或卡住 |
+| 自动化 | 重复触发、缺少截止时间、定时任务冲突、运行失败或卡住、默认模型与额度路由指向故障/急停池 |
 | 插件 | 反复重启、插件日志持续报错 |
 | Bot 与群聊规则 | 缺少回复规则、本地已有记录但群里没有显示的回复 |
 | MCP 权限 | 多个 Bot 共用高权限工具、隔离配置不当（仅扫描不全时如实提示，不误报越权） |
@@ -190,17 +190,15 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 <a id="release-highlights"></a>
 <!-- release-highlights:start -->
-### What's New in v1.8.6 (2026-12-24)
+### What's New in v1.9.0 (2026-12-31)
 
 #### Added
-- **Permanent Mute for Codex-Managed High-Privilege MCPs / Codex 托管高权限 MCP 一键永久静默**: High-privilege Codex global MCP alerts now offer a **Mute forever** (`永久静默`) button on the merged self-heal strip. A muted server stays off the cards and out of the self-heal count across rescans, Orca restarts, and later `config.toml` rewrites, and it is restored from the existing muted-items (`N 已忽略 ↺`) control. / 高权限 Codex 全局 MCP 告警新增「永久静默」按钮：静默后在重扫、Orca 重启及 `config.toml` 再次被改写后都不再出卡片、不计入一键自愈数量，可通过既有「已忽略 ↺」入口随时恢复检测。
-- **Revert Tracking After Codex Desktop Rebuilds / 桌面端重建后的反弹提示**: When a server that Doctor already disabled comes back because the Codex desktop app rebuilt its section, the card now says when it was disabled, why it returned, and that it can be disabled again or muted for good. / 当已禁用的服务被 Codex 桌面端重建而重新出现时，卡片会说明上次禁用时间、复发原因，以及可再次禁用或永久静默。
-
-#### Changed
-- **Clearer Merged Self-Heal Strip / 合并自愈条更清楚**: The merged strip now lists every Codex-managed MCP item with its own mute button and explains why a returned item came back, while the work-tab bloat guard (warning at 40 MiB, critical at 80 MiB) stays a separate per-item action, so the strip only batches what Doctor can really fix. / 合并自愈条现在逐项列出 Codex 托管的 MCP 及其静默按钮，并说明复发项为何回来；工作页体积守护（40 MiB 预警、80 MiB 严重告警）仍为独立的单项操作，合并条只批处理 Doctor 能真正修好的项。
+- **Worker Startup Early-Failure & OpenCode Stream Error Detection / 子代理启动早死与 OpenCode 流式报错检测**: Read-only audit now scans recent dispatches, agent sessions, and tail-bounded OpenCode logs/SQLite (`?mode=ro`) to catch startup crashes (`<=120s`, zero output) caused by quota exhaustion, authentication failures, or invalid model/provider routes. Automatically suppresses noise once a newer healthy worker takes over the same item or worktree, or once the item settles. / 只读体检新增近期子代理派单、会话与尾部限长 OpenCode 日志/数据库（`?mode=ro`）巡检，精准识别额度耗尽、鉴权失败或无效模型/Provider 路由导致的启动即报错退出（`<=120s` 且零产出）；同一任务或工作区已有新健康 worker 接手或任务结单后自动去噪。
+- **Silent Stale `working` / `in_progress` Item Watchdog / 进行中任务静默挂死守护**: Inspects `bot-items.sqlite` (`?mode=ro`) to surface items still stuck in `working`/`in_progress` after an associated worker failed (past a 15-minute grace window) or went silent for over 2 hours with no active session, worktree, or enabled tracking automation. Legacy items silent over 72 hours are folded into a single summary warning to prevent alert fatigue, while `waiting`, `needs_you`, `planned`, `done`, and `canceled` items stay silent. / 只读巡检 `bot-items.sqlite`（`?mode=ro`），对关联 worker 已报错退出仍挂在 `working`/`in_progress`（超过 15 分钟宽限期）或超过 2 小时零活动且无活跃会话/工作区/周期自动化的任务给出清晰告警；超过 72 小时的历史陈旧单据聚合为单条汇总提醒，被动或终态单据完全静默。
+- **Default Model & Optional Quota Ledger Route Health / 默认模型与可选额度账本路由健康核查**: Safely reads model routing strings from `~/.config/opencode/opencode.jsonc`/`opencode.json` (JSONC comments and UTF-8 BOM supported, credentials never read) plus active bot/automation routes, cross-checking them against observed 72-hour fatal provider errors and an optional external JSON ledger via `ORCA_DOCTOR_QUOTA_LEDGER` (or `--quota-ledger` in precheck). Flags routes still pointing to disabled or stop-threshold pools while staying completely silent (0 extra findings) when healthy. / 只读解析 `~/.config/opencode/opencode.jsonc`/`opencode.json` 中的模型路由字段（支持 JSONC 注释与 UTF-8 BOM，绝不触碰凭据）及活跃 Bot/启用自动化配置，结合近 72 小时实测致命报错与可选外部 JSON 额度账本（`ORCA_DOCTOR_QUOTA_LEDGER` / precheck `--quota-ledger`）交叉核验，命中已停用或触达急停线的额度池时精准告警，健康态零新增噪音。
 
 #### Fixed
-- **Atomic High-Privilege MCP Self-Heal / 高权限 MCP 原子自愈与字节级回滚**: Disabling a Codex global MCP, one item at a time or through **Self-Heal N items**, now writes atomically with a private backup, proves the rewrite before touching the file, and restores the exact previous bytes whenever `codex` does not confirm the result. Quoted or commented section headers and CRLF files are handled without disturbing neighbouring tables or comments, and the scan reads the `CODEX_HOME` Codex actually uses. / 禁用 Codex 全局 MCP（单条或「一键自愈 N 项」）现在原子写入并留私有备份，写入前先自证结果，`codex` 未确认时按原字节回滚；支持带引号或注释的节头与 CRLF 文件，不破坏相邻配置与注释，并读取 Codex 实际使用的 `CODEX_HOME`。
+- **Hardened Credential Redaction & Read-Only Guardrails / 脱敏正则与只读边界加固**: Extended `redact_text()` to scrub JSON-quoted `cookie` keys, `cookie=<value>`, multi-segment `Cookie:` headers, and `Authorization: Basic` / real Base64 Basic tokens without false-matching plain English phrases such as `Basic authentication failed`. Enforced per-check exception isolation in `run_audit()`, ancestor symlink checks, and a 2048 KB size cap for config and ledger reads. Existing work-tab bloat thresholds remain unchanged (warning at 40 MiB, critical at 80 MiB). / 扩展 `redact_text()` 覆盖 JSON 引号 `cookie` 键、`cookie=<value>`、多段 `Cookie:` 头与 `Authorization: Basic` / 真实 Base64 凭据脱敏，同时避免误伤 `Basic authentication failed` 等普通英文文本；主审计增加分项异常隔离、父目录符号链接校验与 2048 KB 配置文件读取上限。既有工作页体积告警阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->

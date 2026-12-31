@@ -1036,6 +1036,31 @@ class WorkerHealthGuardTests(unittest.TestCase):
         self.assertEqual(len(early), 1)
         self.assertEqual(early[0]["session_id"], "ses_no_tok")
 
+    def test_p2_redaction_cookie_variants_and_basic_auth_precision(self):
+        # P2-1: JSON quoted cookie key, cookie=... form, and multi-segment Cookie: header all redact.
+        r_json_cookie = cli.redact_text('{"cookie": "sid=abcd1234efgh"}')
+        self.assertNotIn("abcd1234efgh", r_json_cookie)
+        self.assertIn("<REDACTED>", r_json_cookie)
+
+        r_eq_cookie = cli.redact_text("cookie=abcd1234efgh ok")
+        self.assertNotIn("abcd1234efgh", r_eq_cookie)
+        self.assertEqual(r_eq_cookie, "cookie=<REDACTED> ok")
+
+        r_hdr_cookie = cli.redact_text("Cookie: a=1; b=2")
+        self.assertNotIn("a=1", r_hdr_cookie)
+        self.assertNotIn("b=2", r_hdr_cookie)
+        self.assertEqual(r_hdr_cookie, "Cookie: <REDACTED>")
+
+        # P2-2: Plain English "Basic authentication failed" stays untouched, while real Basic credentials redact.
+        self.assertEqual(cli.redact_text("Basic authentication failed"), "Basic authentication failed")
+        r_auth_basic = cli.redact_text("Authorization: Basic dXNlcjpwYXNzMTIz")
+        self.assertNotIn("dXNlcjpwYXNzMTIz", r_auth_basic)
+        self.assertIn("<REDACTED>", r_auth_basic)
+
+        r_bare_basic = cli.redact_text("Basic dXNlcjpwYXNzMTIz==")
+        self.assertNotIn("dXNlcjpwYXNzMTIz", r_bare_basic)
+        self.assertEqual(r_bare_basic, "<REDACTED>")
+
 
 if __name__ == "__main__":
     unittest.main()

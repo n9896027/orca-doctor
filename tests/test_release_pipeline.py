@@ -73,6 +73,7 @@ def _make_fixture_repo(base: Path, version: str = "1.2.1", changelog_ver: str | 
     (repo / "skills" / "orca-doctor" / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
     (repo / "skills" / "orca-doctor" / "references" / "orca-internals.md").write_text("# Ref\n", encoding="utf-8")
     (repo / "skills" / "orca-doctor" / "scripts" / "orca_doctor_cli.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "skills" / "orca-doctor" / "scripts" / "worker_health.py").write_text("print('ok')\n", encoding="utf-8")
     (repo / "skills" / "orca-doctor" / "scripts" / "token_usage_meter.py").write_text("print('ok')\n", encoding="utf-8")
     (repo / "skills" / "orca-doctor" / "scripts" / "auto_slim.py").write_text("print('ok')\n", encoding="utf-8")
     (repo / "skills" / "orca-doctor" / "scripts" / "handoff-policy.json").write_text(
@@ -109,6 +110,7 @@ class TestReleasePipeline(unittest.TestCase):
     def test_runtime_files_include_handoff_policy(self) -> None:
         runtime = rp.collect_runtime_files(Path(__file__).resolve().parents[1])
         self.assertIn("skills/orca-doctor/scripts/handoff-policy.json", runtime)
+        self.assertIn("skills/orca-doctor/scripts/worker_health.py", runtime)
         self.assertIn("skills/orca-doctor/scripts/auto_slim.py", runtime)
         self.assertIn("skills/orca-doctor/scripts/token_usage_meter.py", runtime)
 
