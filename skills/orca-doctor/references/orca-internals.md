@@ -44,3 +44,18 @@
 - **只有首屏 40 条决定手机端能否打开**：首屏低于 3.0 MiB 时手机端打开安全；3.0–4.0 MiB 属偏高提醒；≥ 4.0 MiB 超限会直接打不开。冻结快照落在更老的消息里且超过 4.0 MiB 时，手机端照常能打开，只是往上翻到那一页可能报错；冻结快照总量本身不影响打开。
 - **安全替代**：新建群组拉入同样的 Bot（每个成员都是新会话，旧群不会被改写）；删除整个群组会直接删消息，也不会产生冻结快照。已超限的群只要再产生足够多的普通消息，冻结快照就会被挤出首屏。
 - **Doctor 的处理**：建议「移出再加回」之前先按房间预估移出后的首屏体积（低于 3072 KB 才建议），已超限或预估超限时改为建议新建群组；已有的冻结快照按「首屏 ≥4 MiB 故障 / 首屏 ≥3 MiB 或翻页 ≥4 MiB 可稍后」分级，并给出自动恢复所需的大致消息数。Orca 升级到更新版本后，首屏超限项降为提醒并提示复核。
+
+## 6. Bot Items、子代理早死与默认模型/额度路由只读核查
+
+1. **`~/Library/Application Support/Orca/bot-items.sqlite`（只读 `?mode=ro`）**
+   - `items`：Bot 任务主表，进行中状态在库内实际存储为 `working`（同时兼容 `in_progress`）；被动/终态为 `waiting`、`needs_you`、`planned`、`done`、`canceled`。时间戳列（`created_at`、`updated_at`、`last_activity_at`）为 epoch 毫秒。
+   - `item_links` / `active_item_links`：关联 `kind='dispatch'`（`ref='ctx_...'`）与 `kind='automation'`（`ref='<uuid>'`）。
+   - `item_events`：状态流转与评论事件流，可用于核对最近实质进展和工作区路径线索。
+2. **子代理早死与 OpenCode 报错落盘位置（只读）**
+   - Orca 侧：`orchestration.db` 的 `dispatch_contexts` + `worker_dispatches`，以及 `agent-session-domain.db` 的 `agent_session_records`（`lastTurn.outcome = 'failure'`）与对应 `journal_items`（`kind = 'status'`，`body.failure.kind` 如 `usageLimitReached`、`startFailed`）。
+   - OpenCode 侧：部分流式/额度错误（如 `AI_APICallError: OpenCode Go usage limit reached`）不会写入 `~/.local/share/opencode/opencode.db` 的 `message.data.error`，而是落盘在 `~/.local/share/opencode/log/*.log` 的 `level=ERROR` 行中，同时 `opencode.db` 中对应 `session` 呈现 `tokens_output = 0` 且极短存活时长。Doctor 通过尾部限定读取（最多 4 MiB）与 `opencode.db` 联合核验，避免扫描旧会话重启重放造成误报。
+   - 去噪规则：同一 Item / Worktree 随后已有新健康 worker 接手或 Item 已 `done`/`canceled` 时不重复报活跃 `error`；仅挂载启用中周期自动化的追踪单不误报静默挂死；超过 72h 的历史陈旧 `working` 单据聚合为单条汇总提醒。
+3. **默认模型与外部额度账本接口（零凭据触碰）**
+   - 读取 `~/.config/opencode/opencode.jsonc` / `opencode.json` 时剥离 JSONC 注释并仅提取 `model`、`small_model`、`agent.*.model` 路由字符串，严禁访问任何凭据字段。
+   - 将近 72h 实测致命故障（额度耗尽、鉴权失败、模型/路由错误，排除 HTTP 400 内容安全拒答）与当前默认配置、活跃 Bot 及已启用自动化交叉比对。
+   - 支持通过环境变量 `ORCA_DOCTOR_QUOTA_LEDGER` 指向外部 JSON 额度账本（含 `bots[]` 中 `engine`/`model`/`enabled`/`remaining_pct`/`stop_threshold_pct`）；未设置或文件不存在时静默跳过。

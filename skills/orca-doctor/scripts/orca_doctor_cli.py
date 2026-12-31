@@ -34,6 +34,12 @@ _TOKEN_METER = importlib.util.module_from_spec(_TOKEN_METER_SPEC) if _TOKEN_METE
 if _TOKEN_METER_SPEC and _TOKEN_METER is not None:
     _TOKEN_METER_SPEC.loader.exec_module(_TOKEN_METER)
 
+_WORKER_HEALTH_PATH = Path(__file__).with_name("worker_health.py")
+_WORKER_HEALTH_SPEC = importlib.util.spec_from_file_location("orca_doctor_worker_health", _WORKER_HEALTH_PATH)
+_WORKER_HEALTH = importlib.util.module_from_spec(_WORKER_HEALTH_SPEC) if _WORKER_HEALTH_SPEC else None
+if _WORKER_HEALTH_SPEC and _WORKER_HEALTH is not None:
+    _WORKER_HEALTH_SPEC.loader.exec_module(_WORKER_HEALTH)
+
 PROTECTED_DIR_NAMES = {
     ".secrets",
     ".ssh",
@@ -199,6 +205,10 @@ class DoctorPaths:
     codex_config_path: Path
     cleannest_metrics_db: Path
     home: Path | None = None
+    opencode_db_path: Path | None = None
+    opencode_log_dir: Path | None = None
+    opencode_config_dir: Path | None = None
+    quota_ledger_path: Path | None = None
 
 
 def get_paths() -> DoctorPaths:
@@ -214,6 +224,7 @@ def get_paths() -> DoctorPaths:
     codex_home = os.environ.get("CODEX_HOME", "").strip()
     if not os.path.isabs(codex_home) or not os.path.isfile(os.path.join(codex_home, "config.toml")):
         codex_home = str(home / ".codex")
+    ledger_env = os.environ.get("ORCA_DOCTOR_QUOTA_LEDGER", "").strip()
     return DoctorPaths(
         orca_bin=orca_bin,
         cleannest_bin=cn_bin,
@@ -227,6 +238,16 @@ def get_paths() -> DoctorPaths:
             or (home / "Library" / "Application Support" / "CleanNest" / "metrics.sqlite3")
         ),
         home=home,
+        opencode_db_path=Path(
+            os.environ.get("ORCA_DOCTOR_OPENCODE_DB") or (home / ".local" / "share" / "opencode" / "opencode.db")
+        ),
+        opencode_log_dir=Path(
+            os.environ.get("ORCA_DOCTOR_OPENCODE_LOG_DIR") or (home / ".local" / "share" / "opencode" / "log")
+        ),
+        opencode_config_dir=Path(
+            os.environ.get("ORCA_DOCTOR_OPENCODE_CONFIG_DIR") or (home / ".config" / "opencode")
+        ),
+        quota_ledger_path=Path(ledger_env).expanduser() if ledger_env else None,
     )
 
 
@@ -4251,6 +4272,7 @@ def _check_automation_health(paths: DoctorPaths, lang: str = "zh") -> tuple[dict
             "onceCount": once_count,
             "cronJobs": cron_jobs,
             "collidingMinutes": sorted(colliding_set),
+            "_enabledAutomations": autos,
         },
     )
 
@@ -7637,6 +7659,7 @@ def run_audit(
         dim_rt, find_rt, rt_vitals = f_rt.result()
         dim_chat, find_chat, bot_vitals = f_chat.result()
         dim_auto, find_auto, auto_telemetry = f_auto.result()
+        enabled_automations = auto_telemetry.pop("_enabledAutomations", [])
         dim_plug, find_plug = f_plug.result()
         dim_soul, find_soul = f_soul.result()
         dim_mcp, find_mcp = f_mcp.result()
@@ -7653,6 +7676,73 @@ def run_audit(
             "reclaimableBytes": auto_slim_preview.get("reclaimableBytes", 0),
             "warningCount": len(auto_slim_preview.get("warnings") or []),
         }
+
+    # Read-only worker early-failure, stale in-progress item, and default model/quota route health checks.
+    if _WORKER_HEALTH is not None:
+        oc_db = paths.opencode_db_path or (
+            paths.home / ".local" / "share" / "opencode" / "opencode.db" if paths.home is not None else None
+        )
+        oc_log_dir = paths.opencode_log_dir or (
+            paths.home / ".local" / "share" / "opencode" / "log" if paths.home is not None else None
+        )
+        oc_cfg_dir = paths.opencode_config_dir or (
+            paths.home / ".config" / "opencode" if paths.home is not None else None
+        )
+        ledger_env = os.environ.get("ORCA_DOCTOR_QUOTA_LEDGER", "").strip()
+        quota_ledger = paths.quota_ledger_path or (Path(ledger_env).expanduser() if ledger_env else None)
+
+        wh_findings, wh_details, recent_route_errors, healthy_prov_ts = _WORKER_HEALTH.check_worker_and_item_health(
+            orca_support_dir=paths.orca_support_dir,
+            opencode_db_path=oc_db,
+            opencode_log_dir=oc_log_dir,
+            now_ms=now_ms,
+            lang=lang,
+            active_worktree_paths=active_wt_paths,
+            enabled_automations=enabled_automations,
+            open_sqlite_ro=_open_sqlite_ro,
+            resolve_support_file=lambda *parts: _resolve_support_file(paths, *parts),
+            load_profile_bots=_load_profile_bots,
+            is_protected_path=is_protected_path,
+            redact_text=redact_text,
+            home=paths.home,
+        )
+        if wh_findings:
+            find_rt.extend(wh_findings)
+            has_err = any(f.get("severity") == "error" for f in find_rt)
+            dim_rt["status"] = "error" if has_err else ("warning" if dim_rt.get("status") == "ok" else dim_rt["status"])
+            dim_rt["summary"] = tr(
+                lang,
+                f"发现 {len(find_rt)} 项 Runtime / 子代理异常",
+                f"{len(find_rt)} runtime/worker issue(s) detected",
+            )
+            dim_rt.setdefault("details", []).extend(wh_details)
+
+        mr_findings, mr_details = _WORKER_HEALTH.check_model_route_health(
+            opencode_config_dir=oc_cfg_dir,
+            quota_ledger_path=quota_ledger,
+            enabled_automations=enabled_automations,
+            recent_route_errors=recent_route_errors,
+            healthy_provider_ts=healthy_prov_ts,
+            now_ms=now_ms,
+            lang=lang,
+            open_sqlite_ro=_open_sqlite_ro,
+            resolve_support_file=lambda *parts: _resolve_support_file(paths, *parts),
+            load_profile_bots=_load_profile_bots,
+            read_launch_model=_read_launch_model,
+            is_protected_path=is_protected_path,
+            redact_text=redact_text,
+            home=paths.home,
+        )
+        if mr_findings:
+            find_auto.extend(mr_findings)
+            has_err = any(f.get("severity") == "error" for f in find_auto)
+            dim_auto["status"] = "error" if has_err else ("warning" if dim_auto.get("status") == "ok" else dim_auto["status"])
+            dim_auto["summary"] = tr(
+                lang,
+                f"{auto_telemetry['enabledCount']} 条自动化与路由检出 {len(find_auto)} 项异常",
+                f"{len(find_auto)} scheduling/routing alert(s) across {auto_telemetry['enabledCount']} automations",
+            )
+            dim_auto.setdefault("details", []).extend(mr_details)
 
     # Read-only inventory. The reclaim command is copyable guidance, not an auto-heal write.
     ok_idle, idle_res, _ = _run_orca_json(paths, ["worktree", "ps", "--since", "30d", "--json"], timeout=8)
