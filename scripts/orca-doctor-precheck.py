@@ -29,9 +29,11 @@ def _plugin_cli():
     return cli if cli.is_file() else fallback
 
 
-def run_doctor_audit(timeout=35):
+def run_doctor_audit(timeout=35, quota_ledger=None):
     cli = _plugin_cli()
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    if quota_ledger:
+        env["ORCA_DOCTOR_QUOTA_LEDGER"] = str(pathlib.Path(quota_ledger).expanduser())
     r = subprocess.run(["python3", "-B", str(cli), "audit", "--lang", "zh", "--json"], stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, timeout=timeout, env=env)
     raw = r.stdout.strip()
@@ -71,6 +73,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Do not write state or apply cleanup; print JSON diagnostic")
     parser.add_argument("--lint-cmd", default=str(pathlib.Path.home() / ".local/bin/orca-fleet-lint"),
                         help="Path to orca-fleet-lint executable")
+    parser.add_argument("--quota-ledger", default=os.environ.get("ORCA_DOCTOR_QUOTA_LEDGER", ""),
+                        help="Optional path to external JSON quota ledger (or set ORCA_DOCTOR_QUOTA_LEDGER)")
     args = parser.parse_args()
 
     # Auto-Slim is deliberately fail-open so alerting still runs if cleanup is slow.
@@ -85,7 +89,7 @@ def main():
         auto_preview = {"ok": False, "message": "auto-slim preview failed"}
 
     try:
-        d = run_doctor_audit(timeout=31)
+        d = run_doctor_audit(timeout=31, quota_ledger=args.quota_ledger or None)
     except Exception:
         return 1
     if not isinstance(d, dict):

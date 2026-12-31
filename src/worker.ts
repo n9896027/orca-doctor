@@ -663,7 +663,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.8.6'
+  return '1.9.0'
 }
 
 export function resolveOrcaBin(custom?: string): string {

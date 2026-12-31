@@ -52,8 +52,8 @@ jobs:
           status=0
           : > "$RUNNER_TEMP/pytest.xml"
           python3 -m pytest -q -ra --junitxml="$RUNNER_TEMP/pytest.xml" || status=$?
-          python3 scripts/check_test_counts.py junit "$RUNNER_TEMP/pytest.xml" --expected 190 \
-            --identity-sha256 68b13ca5ba6a0cc3e7225a9f47df6429d7baa9e9e61c7b236ef6e7194a578a56
+          python3 scripts/check_test_counts.py junit "$RUNNER_TEMP/pytest.xml" --expected 207 \
+            --identity-sha256 7b83ab43ec1d92f980f145218e66f70d3f017106171d924cd64e79e55fc2c080
           if (( status != 0 )); then exit "$status"; fi
           python3 -m unittest discover -s tests -v
 
