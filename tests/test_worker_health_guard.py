@@ -237,7 +237,7 @@ class WorkerHealthGuardTests(unittest.TestCase):
             self.assertEqual(wh_f, [], f"Expected 0 worker/item findings in {lang}")
             self.assertEqual(mr_f, [], f"Expected 0 model route findings in {lang}")
 
-    def test_reproduces_real_incident_opencode_quota_crash_and_6h_stale_item(self):
+    def test_reproduces_opencode_quota_crash_and_6h_stale_item(self):
         crash_start = NOW_MS - 6 * HOUR_MS
         crash_err = crash_start + 5_200
         ws_path = f"{self.env['home']}/.orca/workspace/sample-vote-page-20261231"
@@ -252,7 +252,7 @@ class WorkerHealthGuardTests(unittest.TestCase):
             c.execute(
                 "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)",
                 (
-                    "ses_incident_616",
+                    "ses_early_fail_01",
                     str(self.env["home"]),
                     json.dumps({"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}),
                     crash_start,
@@ -264,29 +264,29 @@ class WorkerHealthGuardTests(unittest.TestCase):
                 "INSERT INTO part VALUES (?, ?, ?, ?)",
                 (
                     "prt_1",
-                    "ses_incident_616",
+                    "ses_early_fail_01",
                     crash_start + 10,
                     json.dumps({"type": "text", "text": f"Build feature inside `{ws_path}/`"}),
                 ),
             )
         # opencode.log records AI_APICallError 5 seconds after start
         (self.env["oc_log_dir"] / "opencode.log").write_text(
-            f'timestamp={_iso_utc(crash_err)} level=ERROR run=49c9df9b message="stream error" '
-            'providerID=opencode-go modelID=deepseek-v4.1-flash session.id=ses_incident_616 '
+            f'timestamp={_iso_utc(crash_err)} level=ERROR run=run_sample01 message="stream error" '
+            'providerID=opencode-go modelID=deepseek-v4.1-flash session.id=ses_early_fail_01 '
             'small=false agent=build mode=primary '
             'error.error="AI_APICallError: OpenCode Go usage limit reached (monthly, resets in 8d 9h)."\n',
             encoding="utf-8",
         )
-        # item #616 stays working for 6h with no further progress
+        # item #101 stays working for 6h with no further progress
         with sqlite3.connect(self.env["items_db"]) as c:
             c.execute(
                 "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    "uid-616",
-                    616,
+                    "uid-101",
+                    101,
                     "bot-builder-1",
-                    "chat-616",
-                    "Vote page task",
+                    "chat-101",
+                    "Sample vote page task",
                     "working",
                     crash_start - 3_000,
                     crash_start + 5_000,
@@ -297,7 +297,7 @@ class WorkerHealthGuardTests(unittest.TestCase):
                 "INSERT INTO item_events VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     1,
-                    "uid-616",
+                    "uid-101",
                     "status",
                     "bot",
                     json.dumps({"note": f"Started opencode worker in {ws_path}"}),
@@ -313,9 +313,9 @@ class WorkerHealthGuardTests(unittest.TestCase):
         self.assertIn("额度耗尽", early["title"])
         self.assertIn("5s", early["evidence"])
 
-        self.assertIn("item-dead-worker-616", wh_ids)
-        self.assertEqual(wh_ids["item-dead-worker-616"]["severity"], "error")
-        self.assertIn("#616", wh_ids["item-dead-worker-616"]["title"])
+        self.assertIn("item-dead-worker-101", wh_ids)
+        self.assertEqual(wh_ids["item-dead-worker-101"]["severity"], "error")
+        self.assertIn("#101", wh_ids["item-dead-worker-101"]["title"])
 
         self.assertTrue(any(f["id"].startswith("model-route-unhealthy-") for f in mr_f), mr_f)
         self.assertEqual(mr_f[0]["severity"], "error")
@@ -670,6 +670,371 @@ class WorkerHealthGuardTests(unittest.TestCase):
             dims = {d["id"]: d["status"] for d in snap["dimensions"]}
             self.assertEqual(dims["runtime_watchdog"], "error")
             self.assertEqual(dims["automation_health"], "error")
+
+    def test_p1_1_multi_provider_ledger_does_not_false_alarm_healthy_opencode_automation(self):
+        ledger_file = self.env["home"] / "multi-prov-ledger.json"
+        ledger_file.write_text(
+            json.dumps(
+                {
+                    "bots": [
+                        {
+                            "id": "bot:healthy-oc",
+                            "name": "healthy-oc",
+                            "engine": "opencode",
+                            "model": "zhipuai-coding-plan/glm-5.4",
+                            "enabled": True,
+                            "remaining_pct": 100.0,
+                            "stop_threshold_pct": 5.0,
+                        },
+                        {
+                            "id": "bot:exhausted-oc",
+                            "name": "exhausted-oc",
+                            "engine": "opencode",
+                            "model": "opencode-go/deepseek-v4.1-flash",
+                            "enabled": False,
+                            "remaining_pct": 0.0,
+                            "stop_threshold_pct": 5.0,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.env["oc_cfg_dir"] / "opencode.jsonc").write_text(
+            '{"model": "zhipuai-coding-plan/glm-5.4"}\n', encoding="utf-8"
+        )
+        healthy_autos = [
+            {"id": "auto-oc-1", "name": "Healthy Inherited OC Job", "enabled": True, "agentId": "opencode"},
+            {
+                "id": "auto-oc-2",
+                "name": "Healthy Explicit OC Job",
+                "enabled": True,
+                "agentId": "opencode",
+                "model": "zhipuai-coding-plan/glm-5.4",
+            },
+        ]
+        _, mr_healthy, _, _ = _run_checks(self.env, enabled_automations=healthy_autos, quota_ledger_path=ledger_file)
+        self.assertEqual(mr_healthy, [])
+
+        # An automation explicitly targeting the disabled/exhausted pool MUST still be caught.
+        mixed_autos = healthy_autos + [
+            {
+                "id": "auto-oc-bad",
+                "name": "Bad Provider OC Job",
+                "enabled": True,
+                "agentId": "opencode",
+                "model": "opencode-go/deepseek-v4.1-flash",
+            }
+        ]
+        _, mr_mixed, _, _ = _run_checks(self.env, enabled_automations=mixed_autos, quota_ledger_path=ledger_file)
+        self.assertEqual(len(mr_mixed), 1)
+        self.assertIn("Bad Provider OC Job", mr_mixed[0]["evidence"])
+        self.assertNotIn("Healthy Inherited OC Job", mr_mixed[0]["evidence"])
+
+    def test_p1_2_completed_or_long_running_dispatch_with_stale_last_failure_not_early_crash(self):
+        t_old_fail = NOW_MS - 5 * HOUR_MS
+        t_start = NOW_MS - 4 * HOUR_MS
+        t_end = NOW_MS - 1 * HOUR_MS  # 3h (10800s) runtime
+        with sqlite3.connect(self.env["orch_db"]) as c:
+            # Earlier real startup crash on wt-long that gets superseded by the completed healthy dispatch
+            c.execute(
+                "INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_early_before", "t0", "failed", "429 rate limit exceeded", None, "s0", _iso_utc(t_old_fail), _iso_utc(t_old_fail + 4_000), _iso_utc(t_old_fail), None),
+            )
+            c.execute(
+                "INSERT INTO worker_dispatches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_early_before", "failed", "settled", "", "wt-long", _iso_utc(t_old_fail + 4_000), "{}"),
+            )
+            # Completed 3h healthy dispatch with stale retried last_failure
+            c.execute(
+                "INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_completed_retry", "t1", "completed", "429 rate limit exceeded", None, "s1", _iso_utc(t_start), _iso_utc(t_end), _iso_utc(t_start), None),
+            )
+            c.execute(
+                "INSERT INTO worker_dispatches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_completed_retry", "succeeded", "settled", "", "wt-long", _iso_utc(t_end), "{}"),
+            )
+            # Long-running 3h dispatch that actually failed at the end (must NOT be labeled startup crash,
+            # but SHOULD still feed provider quota error into Capability 3).
+            c.execute(
+                "INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_long_fail", "t2", "failed", "quota exceeded", None, "s2", _iso_utc(t_start), _iso_utc(t_end), _iso_utc(t_start), None),
+            )
+            c.execute(
+                "INSERT INTO worker_dispatches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_long_fail", "failed", "settled", "", "wt-other", _iso_utc(t_end), "{}"),
+            )
+        with sqlite3.connect(self.env["sess_db"]) as c:
+            c.execute(
+                "INSERT INTO agent_session_records VALUES (?, ?)",
+                ("s1", json.dumps({"provider": "prov-ok", "options": {"model": "prov-ok/m1"}, "createdAt": t_start, "updatedAt": t_end, "lastTurn": {"state": "settled", "outcome": "success"}})),
+            )
+            c.execute(
+                "INSERT INTO agent_session_records VALUES (?, ?)",
+                ("s2", json.dumps({"provider": "prov-bad", "options": {"model": "prov-bad/m2"}, "createdAt": t_start, "updatedAt": t_end, "lastTurn": {"state": "settled", "outcome": "failure"}})),
+            )
+        (self.env["oc_cfg_dir"] / "opencode.jsonc").write_text('{"model": "prov-bad/m2"}\n', encoding="utf-8")
+
+        wh_f, mr_f, _, _ = _run_checks(self.env, lang="zh")
+        self.assertEqual([f for f in wh_f if f["id"].startswith("worker-early-failure-")], [])
+        self.assertEqual(len(mr_f), 1)
+        self.assertIn("prov-bad/m2", mr_f[0]["title"])
+
+    def test_p1_3_item_recovered_by_completed_healthy_worker_suppresses_item_dead_worker(self):
+        fail_ts = NOW_MS - 3 * HOUR_MS
+        ok_start = NOW_MS - 40 * MIN_MS
+        ok_done = NOW_MS - 10 * MIN_MS
+        ws_path = f"{self.env['home']}/.orca/workspace/recovered-ws-01"
+
+        with sqlite3.connect(self.env["orch_db"]) as c:
+            c.execute(
+                "INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_fail_1", "t1", "failed", "quota exceeded", None, "s_f1", _iso_utc(fail_ts), _iso_utc(fail_ts + 4_000), _iso_utc(fail_ts), None),
+            )
+            c.execute(
+                "INSERT INTO worker_dispatches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_fail_1", "failed", "settled", "", "wt-item-rec", _iso_utc(fail_ts + 4_000), "{}"),
+            )
+            c.execute(
+                "INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_ok_2", "t2", "completed", None, None, "s_ok2", _iso_utc(ok_start), _iso_utc(ok_done), _iso_utc(ok_start), None),
+            )
+            c.execute(
+                "INSERT INTO worker_dispatches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("ctx_ok_2", "succeeded", "settled", None, "wt-item-rec", _iso_utc(ok_done), "{}"),
+            )
+        with sqlite3.connect(self.env["sess_db"]) as c:
+            c.execute(
+                "INSERT INTO agent_session_records VALUES (?, ?)",
+                ("s_ok2", json.dumps({"createdAt": ok_start, "updatedAt": ok_done, "lastTurn": {"state": "settled", "outcome": "success"}})),
+            )
+        with sqlite3.connect(self.env["items_db"]) as c:
+            # Case A: item linked to old failed dispatch + newer completed healthy dispatch
+            c.execute("INSERT INTO items VALUES ('u-rec-a', 301, 'bot-builder-1', 'c-a', 'Recovered by completed worker', 'working', ?, ?, ?)", (fail_ts, fail_ts, fail_ts))
+            c.execute("INSERT INTO item_links VALUES ('u-rec-a', 'dispatch', 'ctx_fail_1', 1)")
+            c.execute("INSERT INTO item_links VALUES ('u-rec-a', 'dispatch', 'ctx_ok_2', 2)")
+            # Case B: item matched via workspace hint where a newer healthy OpenCode session already succeeded
+            c.execute("INSERT INTO items VALUES ('u-rec-b', 302, 'bot-builder-1', 'c-b', 'Recovered via workspace hint', 'working', ?, ?, ?)", (fail_ts, fail_ts, fail_ts))
+            c.execute("INSERT INTO item_events VALUES (10, 'u-rec-b', 'status', 'bot', ?, ?)", (json.dumps({"note": f"Started in {ws_path}"}), fail_ts))
+        with sqlite3.connect(self.env["oc_db"]) as c:
+            c.execute("INSERT INTO session VALUES ('ses_old_bad', ?, ?, ?, ?, ?)", (str(self.env["home"]), json.dumps({"providerID": "opencode-go", "id": "m1"}), fail_ts, fail_ts + 3_000, 0))
+            c.execute("INSERT INTO part VALUES ('p1', 'ses_old_bad', ?, ?)", (fail_ts + 100, json.dumps({"text": f"Work in {ws_path}"})))
+            c.execute("INSERT INTO session VALUES ('ses_new_good', ?, ?, ?, ?, ?)", (str(self.env["home"]), json.dumps({"providerID": "zhipuai-coding-plan", "id": "glm-5.4"}), ok_start, ok_done, 5500))
+            c.execute("INSERT INTO part VALUES ('p2', 'ses_new_good', ?, ?)", (ok_start + 100, json.dumps({"text": f"Resume in {ws_path}/README.md"})))
+        (self.env["oc_log_dir"] / "opencode.log").write_text(
+            f'timestamp={_iso_utc(fail_ts + 3_000)} level=ERROR run=r01 message="stream error" '
+            'providerID=opencode-go modelID=m1 session.id=ses_old_bad error.error="usage limit reached"\n',
+            encoding="utf-8",
+        )
+
+        wh_f, _, _, _ = _run_checks(self.env)
+        ids = {f["id"] for f in wh_f}
+        self.assertNotIn("item-dead-worker-301", ids)
+        self.assertNotIn("item-dead-worker-302", ids)
+        self.assertFalse(any(fid.startswith("worker-early-failure-") for fid in ids), ids)
+
+    def test_p1_4_dirty_non_int_null_data_and_run_audit_exception_isolation(self):
+        # Dirty SQLite types + null IDs must never crash either check.
+        with sqlite3.connect(self.env["oc_db"]) as c:
+            c.execute("INSERT INTO session VALUES ('ses_dirty', ?, 'm1', ?, ?, 'not-an-int')", (str(self.env["home"]), NOW_MS - 10_000, NOW_MS - 5_000))
+        with sqlite3.connect(self.env["items_db"]) as c:
+            c.execute("INSERT INTO items VALUES ('u-dirty', 401, 'bot-builder-1', 'c-d', 'Dirty', 'working', ?, ?, ?)", (NOW_MS - 10_000, NOW_MS - 10_000, NOW_MS - 10_000))
+            c.execute("INSERT INTO item_links VALUES ('u-dirty', 'dispatch', 'ctx_d', 'not-an-int')")
+        with sqlite3.connect(self.env["prof_db"]) as c:
+            c.execute("UPDATE profile_state_documents SET payload=? WHERE domain='bots'", (json.dumps([{"id": None, "name": None, "agent": "opencode", "paused": False}]),))
+        wh_f, mr_f, _, _ = _run_checks(
+            self.env,
+            enabled_automations=[{"id": None, "name": None, "enabled": True, "agentId": "opencode"}],
+        )
+        self.assertIsInstance(wh_f, list)
+        self.assertIsInstance(mr_f, list)
+
+        # run_audit must isolate exceptions from both checks, redact errors, and ignore env ledger when paths.quota_ledger_path is None.
+        fake_sk = "sk-" + "isolatedErrKey12345678"
+        paths = cli.DoctorPaths(
+            orca_bin="/nonexistent/orca",
+            cleannest_bin="/nonexistent/cleannest",
+            orca_support_dir=self.env["support"],
+            orca_bots_dir=self.env["home"] / ".orca" / "bots",
+            codex_config_path=self.env["home"] / ".codex" / "config.toml",
+            cleannest_metrics_db=self.env["home"] / "metrics.sqlite3",
+            home=self.env["home"],
+            opencode_db_path=self.env["oc_db"],
+            opencode_log_dir=self.env["oc_log_dir"],
+            opencode_config_dir=self.env["oc_cfg_dir"],
+            quota_ledger_path=None,
+        )
+
+        def fake_orca_json(_paths, args, timeout=12):
+            if args[:2] == ["status", "--json"]:
+                return True, {"app": {"running": True, "pid": 1}, "runtime": {"reachable": True, "state": "ready"}, "graph": {"state": "ready"}}, ""
+            if args[:2] == ["automations", "list"]:
+                return True, {"automations": []}, ""
+            if args[:2] == ["worktree", "ps"]:
+                return True, {"worktrees": []}, ""
+            return False, None, ""
+
+        with mock.patch.object(cli, "_now_ms", return_value=NOW_MS), \
+             mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca_json), \
+             mock.patch.object(cli, "run_auto_slim", return_value={"enabled": True, "diskFreeBeforeGiB": 50, "reclaimableBytes": 0, "warnings": []}), \
+             mock.patch.object(cli._WORKER_HEALTH, "check_worker_and_item_health", side_effect=RuntimeError(f"boom {fake_sk}")), \
+             mock.patch.object(cli._WORKER_HEALTH, "check_model_route_health", side_effect=RuntimeError(f"route boom {fake_sk}")):
+            snap = cli.run_audit(paths, lang="en", include_fleet=False, skip_machine_tokens=True)
+        fids = {f["id"] for f in snap["findings"]}
+        self.assertIn("worker-health-scan-incomplete", fids)
+        self.assertIn("model-route-scan-incomplete", fids)
+        dumped = json.dumps(snap)
+        self.assertNotIn(fake_sk, dumped)
+
+        # P2-1: Explicit DoctorPaths(quota_ledger_path=None) must NOT be bypassed by ORCA_DOCTOR_QUOTA_LEDGER env.
+        seen_ledger = {}
+
+        def capture_route(**kwargs):
+            seen_ledger["path"] = kwargs.get("quota_ledger_path")
+            return [], []
+
+        with mock.patch.dict(os.environ, {"ORCA_DOCTOR_QUOTA_LEDGER": str(self.env["home"] / "env-ledger.json")}), \
+             mock.patch.object(cli, "_now_ms", return_value=NOW_MS), \
+             mock.patch.object(cli, "_run_orca_json", side_effect=fake_orca_json), \
+             mock.patch.object(cli, "run_auto_slim", return_value={"enabled": True, "diskFreeBeforeGiB": 50, "reclaimableBytes": 0, "warnings": []}), \
+             mock.patch.object(cli._WORKER_HEALTH, "check_worker_and_item_health", return_value=([], [], {}, {})), \
+             mock.patch.object(cli._WORKER_HEALTH, "check_model_route_health", side_effect=capture_route):
+            cli.run_audit(paths, lang="en", include_fleet=False, skip_machine_tokens=True)
+        self.assertIsNone(seen_ledger["path"])
+
+    def test_p1_5_redacts_json_keys_cookies_basic_auth_dynamic_names_and_blocks_symlinks_oversize(self):
+        # 1. redact_text covers JSON-quoted keys, Cookie header, Authorization: Basic, sk-, Bearer.
+        fake_sk = "sk-" + "redactCheck1234567890"
+        sample = (
+            '{"api_key": "superSecretVal99"} '
+            "Cookie: session=abc123secret; csrf=xyz987 "
+            "Authorization: Basic dXNlcjpwYXNzMTIzNA== "
+            f"{fake_sk}"
+        )
+        redacted = cli.redact_text(sample)
+        for secret in ("superSecretVal99", "abc123secret", "dXNlcjpwYXNzMTIzNA==", fake_sk):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("<REDACTED>", redacted)
+
+        # 2. Dynamic names (model / ledger pool / automation name) containing sk-... are redacted in findings.
+        ledger_file = self.env["home"] / "dyn-name-ledger.json"
+        ledger_file.write_text(
+            json.dumps(
+                {
+                    "bots": [
+                        {
+                            "id": "bot:dyn",
+                            "name": f"pool-{fake_sk}",
+                            "engine": "opencode",
+                            "model": f"bad-prov/{fake_sk}",
+                            "enabled": False,
+                            "remaining_pct": 0.0,
+                            "stop_threshold_pct": 5.0,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.env["oc_cfg_dir"] / "opencode.json").write_text(
+            json.dumps({"model": f"bad-prov/{fake_sk}"}), encoding="utf-8"
+        )
+        autos = [{"id": "a-sec", "name": f"Job {fake_sk}", "enabled": True, "agentId": "opencode", "model": f"bad-prov/{fake_sk}"}]
+        _, mr_f, _, mr_det = _run_checks(self.env, enabled_automations=autos, quota_ledger_path=ledger_file)
+        self.assertEqual(len(mr_f), 1)
+        self.assertNotIn(fake_sk, json.dumps({"f": mr_f, "d": mr_det}))
+        self.assertIn("<REDACTED>", json.dumps(mr_f))
+
+        # 3. Symlinked config/log/ledger parent dirs and >2 MiB files are refused.
+        real_dir = self.env["home"] / "real-target"
+        real_dir.mkdir()
+        (real_dir / "opencode.json").write_text('{"model": "bad-prov/x"}\n', encoding="utf-8")
+        sym_cfg = self.env["home"] / "sym-config"
+        sym_cfg.symlink_to(real_dir, target_is_directory=True)
+        self.assertEqual(
+            wh.read_opencode_default_models(sym_cfg, is_protected_path=cli.is_protected_path, home=self.env["home"]),
+            [],
+        )
+        sym_ledger_parent = self.env["home"] / "sym-ledger-dir"
+        sym_ledger_parent.symlink_to(real_dir, target_is_directory=True)
+        (real_dir / "ledger.json").write_text(json.dumps({"bots": [{"name": "x", "enabled": False}]}), encoding="utf-8")
+        self.assertEqual(
+            wh._read_quota_ledger(sym_ledger_parent / "ledger.json", is_protected_path=cli.is_protected_path, home=self.env["home"]),
+            [],
+        )
+        # Oversize (>2 MiB) config and ledger files are refused.
+        big_dir = self.env["home"] / "big-dir"
+        big_dir.mkdir()
+        big_cfg = big_dir / "opencode.json"
+        big_cfg.write_text('{"model": "bad/x", "pad": "' + ("a" * (2 * 1024 * 1024 + 64)) + '"}', encoding="utf-8")
+        self.assertEqual(
+            wh.read_opencode_default_models(big_dir, is_protected_path=cli.is_protected_path, home=self.env["home"]),
+            [],
+        )
+        big_ledger = big_dir / "big-ledger.json"
+        big_ledger.write_text('{"bots": [], "pad": "' + ("b" * (2 * 1024 * 1024 + 64)) + '"}', encoding="utf-8")
+        self.assertEqual(
+            wh._read_quota_ledger(big_ledger, is_protected_path=cli.is_protected_path, home=self.env["home"]),
+            [],
+        )
+
+    def test_p2_narrow_model_error_soft_deleted_links_exact_worktree_bom_jsonc_and_missing_tok_col(self):
+        # P2-2: transient 502/timeout AI_APICallError must not classify as model_route_error.
+        self.assertIsNone(wh.classify_worker_error("AI_APICallError: 502 Bad Gateway"))
+        self.assertIsNone(wh.classify_worker_error("AI_RetryError: ETIMEDOUT connecting to upstream"))
+        self.assertEqual(wh.classify_worker_error("ProviderModelNotFoundError: model not found"), "model_route_error")
+
+        # P2-3: exact worktree segment matching avoids short name collisions like "app" inside "my-app-v2".
+        self.assertFalse(wh._worktree_matches("id::/tmp/ws/my-app-v2", name="app"))
+        self.assertTrue(wh._worktree_matches("id::/tmp/ws/app", name="app"))
+        self.assertTrue(wh._worktree_matches("id::/tmp/ws/my-app-v2", full_path="/tmp/ws/my-app-v2"))
+
+        # P2-3: active_item_links filters out soft-unlinked dead dispatches.
+        fail_ts = NOW_MS - 3 * HOUR_MS
+        with sqlite3.connect(self.env["orch_db"]) as c:
+            c.execute("INSERT INTO dispatch_contexts VALUES ('ctx_unlinked', 'tu', 'failed', 'quota exceeded', NULL, 'su', ?, ?, ?, NULL)", (_iso_utc(fail_ts), _iso_utc(fail_ts + 4_000), _iso_utc(fail_ts)))
+            c.execute("INSERT INTO worker_dispatches VALUES ('ctx_unlinked', 'failed', 'settled', '', 'wt-u', ?, '{}')", (_iso_utc(fail_ts + 4_000),))
+        with sqlite3.connect(self.env["items_db"]) as c:
+            c.execute("CREATE TABLE active_item_links (kind TEXT, ref TEXT, item_uid TEXT)")
+            c.execute("INSERT INTO items VALUES ('u-soft', 501, 'bot-builder-1', 'c-soft', 'Unlinked dead worker', 'working', ?, ?, ?)", (NOW_MS - 20 * MIN_MS, NOW_MS - 20 * MIN_MS, NOW_MS - 20 * MIN_MS))
+            c.execute("INSERT INTO item_links VALUES ('u-soft', 'dispatch', 'ctx_unlinked', 1)")
+            # Not inserted into active_item_links -> treated as unlinked!
+        wh_f, _, _, _ = _run_checks(self.env)
+        self.assertNotIn("item-dead-worker-501", {f["id"] for f in wh_f})
+
+        # P2-4: UTF-8 BOM + string literal containing ",}" and "//" + trailing comma in JSONC.
+        bom_dir = self.env["home"] / "bom-cfg"
+        bom_dir.mkdir()
+        (bom_dir / "opencode.jsonc").write_text(
+            '\ufeff// header comment\n{\n  "note": "keep ,} and https://example.com//x intact",\n  "model": "prov-a/model-1",\n}\n',
+            encoding="utf-8",
+        )
+        models = wh.read_opencode_default_models(bom_dir, is_protected_path=cli.is_protected_path, home=self.env["home"])
+        self.assertEqual([m["model"] for m in models], ["prov-a/model-1"])
+
+        # P2-5: legacy opencode.db without tokens_output column still works cleanly.
+        legacy_oc_db = self.env["home"] / "legacy-opencode.db"
+        with sqlite3.connect(legacy_oc_db) as c:
+            c.execute("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, model TEXT, time_created INTEGER, time_updated INTEGER)")
+            c.execute("INSERT INTO session VALUES ('ses_no_tok', ?, 'opencode-go/m1', ?, ?)", (str(self.env["home"] / "p"), NOW_MS - 20 * MIN_MS, NOW_MS - 20 * MIN_MS + 3_000))
+        legacy_log_dir = self.env["home"] / "legacy-logs"
+        legacy_log_dir.mkdir()
+        (legacy_log_dir / "opencode.log").write_text(
+            f'timestamp={_iso_utc(NOW_MS - 20 * MIN_MS + 3_000)} level=ERROR run=r99 message="stream error" '
+            'providerID=opencode-go modelID=m1 session.id=ses_no_tok error.error="usage limit reached"\n',
+            encoding="utf-8",
+        )
+        early, _, _ = wh._collect_opencode_signals(
+            legacy_oc_db,
+            legacy_log_dir,
+            now_ms=NOW_MS,
+            open_sqlite_ro=cli._open_sqlite_ro,
+            is_protected_path=cli.is_protected_path,
+            redact_text=cli.redact_text,
+            home=self.env["home"],
+        )
+        self.assertEqual(len(early), 1)
+        self.assertEqual(early[0]["session_id"], "ses_no_tok")
 
 
 if __name__ == "__main__":

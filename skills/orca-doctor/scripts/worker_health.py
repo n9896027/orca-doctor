@@ -13,7 +13,7 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-# Detection windows and thresholds (kept explicit for unit tests and calibration).
+# Detection windows, thresholds, and resource caps (explicit for unit tests and calibration).
 WORKER_EARLY_FAILURE_WINDOW_MS = 24 * 3600 * 1000
 ROUTE_ERROR_LOOKBACK_WINDOW_MS = 72 * 3600 * 1000
 WORKER_EARLY_EXIT_MAX_SEC = 120.0
@@ -23,6 +23,8 @@ ITEM_LEGACY_STALE_MS = 72 * 3600 * 1000
 DISPATCH_STALE_MS = 2 * 3600 * 1000
 OPENCODE_LOG_TAIL_BYTES = 4 * 1024 * 1024
 OPENCODE_LOG_MAX_FILES = 3
+MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024
+MAX_PART_HINT_CHARS = 2000
 MAX_FINDINGS_PER_CATEGORY = 10
 
 IN_PROGRESS_ITEM_STATUSES = {"working", "in_progress"}
@@ -45,10 +47,12 @@ RE_AUTH_ERROR = re.compile(
     r"invalid[_ ]auth|incorrect\s+api\s+key)",
     re.IGNORECASE,
 )
+# Only match concrete model/provider routing failures (never transient 502/timeout AI_APICallError).
 RE_MODEL_ROUTE_ERROR = re.compile(
     r"(?:model\s+not\s+found|provider\s+not\s+found|unsupported\s+model|"
     r"ProviderModelNotFoundError|unknown\s+model|invalid\s+model|"
-    r"lost\s+track\s+of\s+its\s+models|AI_APICallError|AI_RetryError)",
+    r"lost\s+track\s+of\s+its\s+models|model\s+(?:does\s+not\s+exist|is\s+not\s+supported)|"
+    r"no\s+such\s+model)",
     re.IGNORECASE,
 )
 RE_CONTENT_SAFETY_400 = re.compile(
@@ -73,6 +77,28 @@ def _short_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_optional_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_id_prefix(obj: dict[str, Any], length: int = 8) -> str:
+    return str(obj.get("id") or "").strip()[:length]
+
+
 def _parse_ts_ms(val: Any) -> int | None:
     """Parse epoch ms/sec or ISO-8601 / SQLite UTC timestamp into epoch milliseconds."""
     if val is None or isinstance(val, bool):
@@ -94,7 +120,6 @@ def _parse_ts_ms(val: Any) -> int | None:
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     elif " " in s and "T" not in s and "+" not in s[10:] and "-" not in s[10:]:
-        # SQLite CURRENT_TIMESTAMP format: "YYYY-MM-DD HH:MM:SS" (UTC)
         s = s.replace(" ", "T", 1) + "+00:00"
     try:
         dt = datetime.datetime.fromisoformat(s)
@@ -105,24 +130,118 @@ def _parse_ts_ms(val: Any) -> int | None:
         return None
 
 
-def _is_safe_regular_file(path: Path, is_protected_path: Callable[[str | Path], bool]) -> bool:
+def _is_safe_directory(
+    dir_path: Path | None,
+    is_protected_path: Callable[[str | Path], bool],
+    home: Path | None = None,
+) -> bool:
+    """Verify directory exists and neither the directory nor its user-relative ancestors are symlinks."""
+    if dir_path is None or is_protected_path(dir_path):
+        return False
+    try:
+        info = dir_path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    except OSError:
+        return False
+
+    # Check user-controlled ancestor chain below home (avoids flagging macOS /var -> /private/var).
+    if home is not None:
+        try:
+            rel = dir_path.relative_to(home)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            cur = home
+            for part in rel.parts:
+                cur = cur / part
+                if is_protected_path(cur):
+                    return False
+                try:
+                    cinfo = cur.lstat()
+                    if not stat.S_ISDIR(cinfo.st_mode):
+                        return False
+                except OSError:
+                    return False
+            return True
+
+    # For paths outside home, still ensure immediate parent is a real directory (not a symlink).
+    parent = dir_path.parent
+    if parent != dir_path:
+        try:
+            pinfo = parent.lstat()
+            if not stat.S_ISDIR(pinfo.st_mode):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _is_safe_regular_file(
+    path: Path,
+    is_protected_path: Callable[[str | Path], bool],
+    *,
+    home: Path | None = None,
+    max_bytes: int | None = None,
+) -> bool:
     if is_protected_path(path):
+        return False
+    if not _is_safe_directory(path.parent, is_protected_path, home=home):
         return False
     try:
         info = path.lstat()
-        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+        if max_bytes is not None and info.st_size > max_bytes:
+            return False
+        return True
     except OSError:
         return False
 
 
 def _strip_jsonc_comments(raw: str) -> str:
-    """Strip // and /* */ comments outside JSON string literals and remove trailing commas."""
-    out: list[str] = []
+    """State-machine stripper for //, /* */ comments and trailing commas outside string literals."""
+    # Pass 1: strip // and /* */ comments while preserving string literals verbatim.
+    no_comments: list[str] = []
     i, n = 0, len(raw)
     in_str = False
     esc = False
     while i < n:
         ch = raw[i]
+        if in_str:
+            no_comments.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True
+            no_comments.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i += 2 if i + 1 < n else 1
+        else:
+            no_comments.append(ch)
+            i += 1
+
+    # Pass 2: remove trailing commas before } or ] strictly outside string literals.
+    text = "".join(no_comments)
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
         if in_str:
             out.append(ch)
             if esc:
@@ -132,23 +251,23 @@ def _strip_jsonc_comments(raw: str) -> str:
             elif ch == '"':
                 in_str = False
             i += 1
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
         else:
-            if ch == '"':
-                in_str = True
-                out.append(ch)
-                i += 1
-            elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
-                while i < n and raw[i] != "\n":
-                    i += 1
-            elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
-                i += 2
-                while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
-                    i += 1
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def classify_worker_error(text: str, failure_kind: str = "") -> str | None:
@@ -246,7 +365,7 @@ def _read_tail_lines(path: Path, max_bytes: int) -> list[str]:
         with path.open("rb") as fh:
             if size > max_bytes:
                 fh.seek(size - max_bytes)
-                fh.readline()  # discard partial first line
+                fh.readline()
             data = fh.read()
         return data.decode("utf-8", errors="replace").splitlines()
     except OSError:
@@ -272,8 +391,72 @@ def _is_generic_directory(directory: str, home: Path | None) -> bool:
 
 
 def _is_internal_tool_free_dir(directory: str) -> bool:
-    low = (directory or "").lower()
-    return "acp-tool-free" in low
+    return "acp-tool-free" in (directory or "").lower()
+
+
+def _worktree_segments(wt: str) -> tuple[set[str], set[str]]:
+    """Extract normalized full path components and exact path/selector basenames from a worktree_id."""
+    paths: set[str] = set()
+    names: set[str] = set()
+    raw = (wt or "").strip()
+    if not raw:
+        return paths, names
+    for token in raw.split("::"):
+        tok = token.strip().rstrip("/")
+        if not tok:
+            continue
+        if tok.startswith("/"):
+            paths.add(tok)
+            base = Path(tok).name
+            if base:
+                names.add(base)
+        elif ":" in tok:
+            prefix, rest = tok.split(":", 1)
+            if prefix in ("name", "workspace") and rest.strip():
+                names.add(rest.strip())
+        else:
+            names.add(tok)
+    return paths, names
+
+
+def _worktree_matches(wt: str, *, full_path: str = "", name: str = "") -> bool:
+    """Exact segment/path match against a worktree identifier (never raw substring match)."""
+    if not wt:
+        return False
+    wt_paths, wt_names = _worktree_segments(wt)
+    if full_path:
+        norm = full_path.rstrip("/")
+        if norm in wt_paths:
+            return True
+    if name:
+        clean_name = name.strip().rstrip("/")
+        if clean_name and clean_name in wt_names:
+            return True
+    return False
+
+
+def _dispatch_terminal_healthy(d: dict[str, Any], lt_out: str) -> bool:
+    """Return True when a dispatch settled cleanly despite any earlier retried last_failure."""
+    return (
+        (d["status"] in HEALTHY_DISPATCH_STATUSES or d["wd_state"] in HEALTHY_DISPATCH_STATUSES or lt_out == "success")
+        and d["status"] not in FAILED_DISPATCH_STATUSES
+        and d["wd_state"] not in FAILED_DISPATCH_STATUSES
+        and lt_out not in ("failure", "error", "aborted")
+    )
+
+
+def _dispatch_is_failed(d: dict[str, Any], lt_out: str) -> bool:
+    if _dispatch_terminal_healthy(d, lt_out):
+        return False
+    return (
+        d["status"] in FAILED_DISPATCH_STATUSES
+        or d["wd_state"] in FAILED_DISPATCH_STATUSES
+        or lt_out in ("failure", "error", "aborted")
+        or (
+            d["status"] not in ACTIVE_DISPATCH_STATUSES
+            and bool(d["last_failure"] or d["wd_last_error"])
+        )
+    )
 
 
 def read_opencode_default_models(
@@ -283,15 +466,16 @@ def read_opencode_default_models(
     home: Path | None = None,
 ) -> list[dict[str, str]]:
     """Read ONLY model routing identifiers from opencode.jsonc/opencode.json (never credentials)."""
-    if config_dir is None or not config_dir.is_dir():
+    if not _is_safe_directory(config_dir, is_protected_path, home=home):
         return []
+    assert config_dir is not None
     entries: list[dict[str, str]] = []
     for fname in ("opencode.jsonc", "opencode.json"):
         p = config_dir / fname
-        if not _is_safe_regular_file(p, is_protected_path):
+        if not _is_safe_regular_file(p, is_protected_path, home=home, max_bytes=MAX_CONFIG_FILE_BYTES):
             continue
         try:
-            raw = p.read_text(encoding="utf-8", errors="replace")
+            raw = p.read_text(encoding="utf-8-sig", errors="replace")
             obj = json.loads(_strip_jsonc_comments(raw))
         except (OSError, ValueError):
             continue
@@ -316,8 +500,24 @@ def read_opencode_default_models(
                                 "model": val,
                             }
                         )
-        break  # opencode.jsonc takes precedence over opencode.json
+        break
     return entries
+
+
+def _parse_opencode_session_model(smod: Any) -> tuple[str, str]:
+    if isinstance(smod, str) and smod.strip().startswith("{"):
+        try:
+            mo = json.loads(smod)
+            if isinstance(mo, dict):
+                return (
+                    str(mo.get("providerID") or "").strip().lower(),
+                    str(mo.get("id") or mo.get("modelID") or "").strip(),
+                )
+        except ValueError:
+            return "", ""
+    if isinstance(smod, str):
+        return _split_provider_model(smod)
+    return "", ""
 
 
 def _collect_opencode_signals(
@@ -337,10 +537,11 @@ def _collect_opencode_signals(
     # 1. Scan recent OpenCode log files (tail-bounded) for stream/API errors.
     log_errors_by_sid: dict[str, dict[str, Any]] = {}
     route_events: list[dict[str, Any]] = []
-    if opencode_log_dir is not None and opencode_log_dir.is_dir():
+    if _is_safe_directory(opencode_log_dir, is_protected_path, home=home):
+        assert opencode_log_dir is not None
         try:
             log_files = sorted(
-                (p for p in opencode_log_dir.glob("*.log") if _is_safe_regular_file(p, is_protected_path)),
+                (p for p in opencode_log_dir.glob("*.log") if _is_safe_regular_file(p, is_protected_path, home=home)),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )[:OPENCODE_LOG_MAX_FILES]
@@ -392,7 +593,6 @@ def _collect_opencode_signals(
                         if prev
                         else -1
                     )
-                    # Prefer primary non-title error and higher severity category.
                     if prev is None or (prev.get("is_small_title") and not is_small_title) or (
                         bool(prev.get("is_small_title")) == is_small_title and prio > prev_prio
                     ):
@@ -412,14 +612,15 @@ def _collect_opencode_signals(
     healthy_by_scope: dict[str, int] = {}
     session_meta: dict[str, dict[str, Any]] = {}
     db_error_sids: dict[str, dict[str, Any]] = {}
-    if opencode_db is not None:
+    if opencode_db is not None and _is_safe_directory(opencode_db.parent, is_protected_path, home=home):
         conn = open_sqlite_ro(opencode_db)
         if conn is not None:
             try:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(session)").fetchall()}
+                has_tok_col = "tokens_output" in cols
                 if {"id", "time_created", "time_updated"}.issubset(cols):
                     sel_dir = "directory" if "directory" in cols else "''"
-                    sel_tok = "tokens_output" if "tokens_output" in cols else "0"
+                    sel_tok = "tokens_output" if has_tok_col else "NULL"
                     sel_mod = "model" if "model" in cols else "''"
                     rows = conn.execute(
                         f"SELECT id, {sel_dir}, {sel_mod}, time_created, time_updated, {sel_tok} "
@@ -429,19 +630,9 @@ def _collect_opencode_signals(
                     for sid, sdir, smod, tc, tu, tout in rows:
                         tc_ms = _parse_ts_ms(tc) or 0
                         tu_ms = _parse_ts_ms(tu) or tc_ms
-                        out_tok = int(tout or 0)
+                        out_tok = _safe_optional_int(tout) if has_tok_col else None
                         sdir_s = str(sdir or "")
-                        prov_s, mod_s = "", ""
-                        if isinstance(smod, str) and smod.strip().startswith("{"):
-                            try:
-                                mo = json.loads(smod)
-                                if isinstance(mo, dict):
-                                    prov_s = str(mo.get("providerID") or "").strip().lower()
-                                    mod_s = str(mo.get("id") or mo.get("modelID") or "").strip()
-                            except ValueError:
-                                pass
-                        elif isinstance(smod, str):
-                            prov_s, mod_s = _split_provider_model(smod)
+                        prov_s, mod_s = _parse_opencode_session_model(smod)
                         session_meta[str(sid)] = {
                             "directory": sdir_s,
                             "provider": prov_s,
@@ -451,7 +642,7 @@ def _collect_opencode_signals(
                             "duration_sec": max(0.0, (tu_ms - tc_ms) / 1000.0),
                             "tokens_output": out_tok,
                         }
-                        if out_tok > 0 and not _is_internal_tool_free_dir(sdir_s):
+                        if out_tok is not None and out_tok > 0 and not _is_internal_tool_free_dir(sdir_s):
                             if not _is_generic_directory(sdir_s, home):
                                 healthy_by_scope[f"dir:{sdir_s}"] = max(
                                     healthy_by_scope.get(f"dir:{sdir_s}", 0), tu_ms
@@ -521,12 +712,11 @@ def _collect_opencode_signals(
                                 "is_small_title": False,
                             }
 
-                # Also fetch session metadata by primary key for any error session_id created earlier than 72h,
-                # so old resumed sessions (with prior output or created days ago) are never misclassified as startup crashes.
+                # Fetch metadata by primary key for error sessions created earlier than 72h.
                 all_err_sids = (set(log_errors_by_sid.keys()) | set(db_error_sids.keys())) - set(session_meta.keys())
                 if all_err_sids and {"id", "time_created", "time_updated"}.issubset(cols):
                     sel_dir = "directory" if "directory" in cols else "''"
-                    sel_tok = "tokens_output" if "tokens_output" in cols else "0"
+                    sel_tok = "tokens_output" if has_tok_col else "NULL"
                     sel_mod = "model" if "model" in cols else "''"
                     err_sid_list = list(all_err_sids)
                     for i in range(0, len(err_sid_list), 100):
@@ -539,17 +729,7 @@ def _collect_opencode_signals(
                         ).fetchall():
                             tc_ms = _parse_ts_ms(tc) or 0
                             tu_ms = _parse_ts_ms(tu) or tc_ms
-                            prov_s, mod_s = "", ""
-                            if isinstance(smod, str) and smod.strip().startswith("{"):
-                                try:
-                                    mo = json.loads(smod)
-                                    if isinstance(mo, dict):
-                                        prov_s = str(mo.get("providerID") or "").strip().lower()
-                                        mod_s = str(mo.get("id") or mo.get("modelID") or "").strip()
-                                except ValueError:
-                                    pass
-                            elif isinstance(smod, str):
-                                prov_s, mod_s = _split_provider_model(smod)
+                            prov_s, mod_s = _parse_opencode_session_model(smod)
                             session_meta[str(sid)] = {
                                 "directory": str(sdir or ""),
                                 "provider": prov_s,
@@ -557,20 +737,23 @@ def _collect_opencode_signals(
                                 "created_ms": tc_ms,
                                 "updated_ms": tu_ms,
                                 "duration_sec": max(0.0, (tu_ms - tc_ms) / 1000.0),
-                                "tokens_output": int(tout or 0),
+                                "tokens_output": _safe_optional_int(tout) if has_tok_col else None,
                             }
 
-                # Extract workspace path hints from first user prompt for failed/recent sessions.
+                # Extract bounded workspace path hints from first user prompt (SQL-bounded SUBSTR).
                 pcols = {r[1] for r in conn.execute("PRAGMA table_info(part)").fetchall()}
                 if {"session_id", "data"}.issubset(pcols):
                     target_sids = set(log_errors_by_sid.keys()) | set(db_error_sids.keys())
-                    # Also extract workspace hints for recent healthy sessions that live in a generic dir.
                     for sid, meta in session_meta.items():
-                        if meta["tokens_output"] > 0 and _is_generic_directory(meta["directory"], home):
+                        tok_val = meta.get("tokens_output")
+                        if tok_val is not None and tok_val > 0 and _is_generic_directory(str(meta.get("directory") or ""), home):
                             target_sids.add(sid)
+                    order_col = "time_created" if "time_created" in pcols else "rowid"
                     for sid in list(target_sids)[:80]:
                         prow = conn.execute(
-                            "SELECT data FROM part WHERE session_id=? ORDER BY time_created ASC LIMIT 2", (sid,)
+                            f"SELECT SUBSTR(data, 1, {MAX_PART_HINT_CHARS}) FROM part "
+                            f"WHERE session_id=? ORDER BY {order_col} ASC LIMIT 2",
+                            (sid,),
                         ).fetchall()
                         for (pdata,) in prow:
                             if not isinstance(pdata, str):
@@ -579,10 +762,11 @@ def _collect_opencode_signals(
                             if hint:
                                 meta = session_meta.setdefault(sid, {})
                                 meta["workspace_hint"] = hint
-                                if int(meta.get("tokens_output") or 0) > 0:
+                                tok_val = meta.get("tokens_output")
+                                if tok_val is not None and tok_val > 0:
                                     healthy_by_scope[f"ws:{hint}"] = max(
                                         healthy_by_scope.get(f"ws:{hint}", 0),
-                                        int(meta.get("updated_ms") or meta.get("created_ms") or 0),
+                                        _safe_int(meta.get("updated_ms") or meta.get("created_ms"), 0),
                                     )
                                 break
             except sqlite3.Error:
@@ -597,10 +781,8 @@ def _collect_opencode_signals(
     for sid, rec in log_errors_by_sid.items():
         if sid not in merged_sids:
             merged_sids[sid] = dict(rec)
-        else:
-            # Prefer run_id and more specific log error if present.
-            if rec.get("run_id") and not merged_sids[sid].get("run_id"):
-                merged_sids[sid]["run_id"] = rec["run_id"]
+        elif rec.get("run_id") and not merged_sids[sid].get("run_id"):
+            merged_sids[sid]["run_id"] = rec["run_id"]
 
     early_failures: list[dict[str, Any]] = []
     for sid, rec in merged_sids.items():
@@ -608,16 +790,16 @@ def _collect_opencode_signals(
         sdir = str(meta.get("directory") or "")
         if _is_internal_tool_free_dir(sdir):
             continue
-        # If the session produced real output tokens and kept going, it did not early-crash.
-        if int(meta.get("tokens_output") or 0) > 0:
+        tok_val = meta.get("tokens_output")
+        if tok_val is not None and tok_val > 0:
             continue
-        # Old sessions created before the 24h window that hit an error on a later resume are not startup crashes.
-        if meta.get("created_ms") and int(meta["created_ms"]) < cutoff_24h:
+        created_ms = _safe_int(meta.get("created_ms"), 0)
+        if created_ms and created_ms < cutoff_24h:
             continue
         dur_sec = meta.get("duration_sec")
-        if meta.get("created_ms"):
-            end_ms = max(int(meta.get("updated_ms") or 0), int(rec["ts_ms"]))
-            dur_sec = max(0.0, (end_ms - int(meta["created_ms"])) / 1000.0)
+        if created_ms:
+            end_ms = max(_safe_int(meta.get("updated_ms"), 0), _safe_int(rec.get("ts_ms"), 0))
+            dur_sec = max(0.0, (end_ms - created_ms) / 1000.0)
         if dur_sec is not None and dur_sec > WORKER_EARLY_EXIT_MAX_SEC:
             continue
         if rec.get("is_small_title") and (dur_sec is None or dur_sec > WORKER_EARLY_EXIT_MAX_SEC):
@@ -734,6 +916,8 @@ def _load_bot_name_map(
     except Exception:
         bots = []
     for bot in bots:
+        if not isinstance(bot, dict):
+            continue
         bid = str(bot.get("id") or "").strip()
         name = str(bot.get("name") or bot.get("folder") or bid[:8]).strip()
         if bid:
@@ -749,31 +933,55 @@ def _load_bot_name_map(
 def _load_item_dispatch_index(
     items_conn: sqlite3.Connection | None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Return (dispatch_id -> latest linked item info, item_uid -> linked dispatches)."""
+    """Return (dispatch_id -> latest linked item info, item_uid -> active linked rows)."""
     dispatch_to_item: dict[str, dict[str, Any]] = {}
     item_links_by_uid: dict[str, list[dict[str, Any]]] = {}
     if items_conn is None:
         return dispatch_to_item, item_links_by_uid
     try:
-        tables = {r[0] for r in items_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        tables = {r[0] for r in items_conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()}
         if "items" not in tables or "item_links" not in tables:
             return dispatch_to_item, item_links_by_uid
+        link_cols = {r[1] for r in items_conn.execute("PRAGMA table_info(item_links)").fetchall()}
+        has_active_table = "active_item_links" in tables
+        active_pairs: set[tuple[str, str, str]] | None = None
+        if has_active_table:
+            acols = {r[1] for r in items_conn.execute("PRAGMA table_info(active_item_links)").fetchall()}
+            if {"item_uid", "kind", "ref"}.issubset(acols):
+                active_pairs = {
+                    (str(u or ""), str(k or ""), str(r or ""))
+                    for u, k, r in items_conn.execute("SELECT item_uid, kind, ref FROM active_item_links").fetchall()
+                }
+        where_clauses: list[str] = []
+        if "removed_event" in link_cols:
+            where_clauses.append("l.removed_event IS NULL")
+        where_sql = ("WHERE " + " AND ".join(where_clauses) + " ") if where_clauses else ""
+        order_col = "l.added_event DESC" if "added_event" in link_cols else "l.rowid DESC"
+        sel_added = "l.added_event" if "added_event" in link_cols else "0"
         rows = items_conn.execute(
-            "SELECT l.item_uid, l.kind, l.ref, l.added_event, i.number, i.status, i.last_activity_at, i.updated_at "
-            "FROM item_links l JOIN items i ON l.item_uid = i.uid "
-            "ORDER BY l.added_event DESC"
+            f"SELECT l.item_uid, l.kind, l.ref, {sel_added}, i.number, i.status, i.last_activity_at, i.updated_at "
+            f"FROM item_links l JOIN items i ON l.item_uid = i.uid "
+            f"{where_sql}ORDER BY {order_col}"
         ).fetchall()
         for uid, kind, ref, added_ev, num, status, laat, uat in rows:
-            item_links_by_uid.setdefault(str(uid), []).append(
-                {"kind": str(kind or ""), "ref": str(ref or ""), "added_event": int(added_ev or 0)}
+            uid_s = str(uid or "")
+            kind_s = str(kind or "")
+            ref_s = str(ref or "")
+            st_s = str(status or "").strip().lower()
+            # Filter out soft-unlinked links for currently active items when active_item_links is present.
+            if active_pairs is not None and st_s in IN_PROGRESS_ITEM_STATUSES:
+                if (uid_s, kind_s, ref_s) not in active_pairs:
+                    continue
+            item_links_by_uid.setdefault(uid_s, []).append(
+                {"kind": kind_s, "ref": ref_s, "added_event": _safe_int(added_ev, 0)}
             )
-            if str(kind) == "dispatch" and ref:
+            if kind_s == "dispatch" and ref_s:
                 dispatch_to_item.setdefault(
-                    str(ref),
+                    ref_s,
                     {
-                        "uid": str(uid),
+                        "uid": uid_s,
                         "number": num,
-                        "status": str(status or "").strip().lower(),
+                        "status": st_s,
                         "last_activity_ms": _parse_ts_ms(laat) or _parse_ts_ms(uat) or 0,
                     },
                 )
@@ -837,25 +1045,27 @@ def check_worker_and_item_health(
     redact_text: Callable[[str], str],
     home: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, list[dict[str, Any]]], dict[str, int]]:
-    """Run Capability 1 (early worker failures) and Capability 2 (stale/zombie in_progress items).
-
-    Returns (findings, details, recent_route_errors_by_provider, healthy_provider_ts_ms).
-    """
+    """Run Capability 1 (early worker failures) and Capability 2 (stale/zombie in_progress items)."""
     findings: list[dict[str, Any]] = []
     details: list[str] = []
     cutoff_24h = now_ms - WORKER_EARLY_FAILURE_WINDOW_MS
     cutoff_72h = now_ms - ROUTE_ERROR_LOOKBACK_WINDOW_MS
 
-    # Open Orca databases strictly read-only.
-    orch_conn = open_sqlite_ro(resolve_support_file("orchestration.db"))
-    session_conn = open_sqlite_ro(resolve_support_file("agent-session-domain.db"))
-    items_conn = open_sqlite_ro(resolve_support_file("bot-items.sqlite"))
-    profile_conn = open_sqlite_ro(resolve_support_file("profiles", "local-default", "profile-state.db"))
-
     route_errors_by_prov: dict[str, list[dict[str, Any]]] = {}
     healthy_provider_ts: dict[str, int] = {}
 
+    orch_conn: sqlite3.Connection | None = None
+    session_conn: sqlite3.Connection | None = None
+    items_conn: sqlite3.Connection | None = None
+    profile_conn: sqlite3.Connection | None = None
+
     try:
+        # Open all Orca databases inside try: so finally: guarantees every handle closes.
+        orch_conn = open_sqlite_ro(resolve_support_file("orchestration.db"))
+        session_conn = open_sqlite_ro(resolve_support_file("agent-session-domain.db"))
+        items_conn = open_sqlite_ro(resolve_support_file("bot-items.sqlite"))
+        profile_conn = open_sqlite_ro(resolve_support_file("profiles", "local-default", "profile-state.db"))
+
         bot_names, _id_to_bot, _ws_to_bot = _load_bot_name_map(profile_conn, load_profile_bots)
         dispatch_to_item, item_links_by_uid = _load_item_dispatch_index(items_conn)
 
@@ -876,10 +1086,32 @@ def check_worker_and_item_health(
                 prov = scope[5:]
                 healthy_provider_ts[prov] = max(healthy_provider_ts.get(prov, 0), ts)
 
-        # 2. Load recent dispatches (last 72h + any dispatch linked to currently working items).
+        # 2. Load recent dispatches + any dispatch linked to currently working items.
         dispatches: dict[str, dict[str, Any]] = {}
         wt_latest_healthy_ms: dict[str, int] = {}
         item_latest_healthy_dispatch_ms: dict[str, int] = {}
+
+        def _row_to_dispatch(row: tuple[Any, ...]) -> dict[str, Any]:
+            created_ms = _parse_ts_ms(row[8]) or _parse_ts_ms(row[6]) or 0
+            return {
+                "id": str(row[0] or ""),
+                "task_id": str(row[1] or ""),
+                "status": str(row[2] or "").strip().lower(),
+                "last_failure": str(row[3] or "").strip(),
+                "termination_reason": str(row[4] or "").strip(),
+                "session_id": str(row[5] or "").strip(),
+                "dispatched_ms": _parse_ts_ms(row[6]) or created_ms,
+                "completed_ms": _parse_ts_ms(row[7]),
+                "created_ms": created_ms,
+                "heartbeat_ms": _parse_ts_ms(row[9]),
+                "wd_state": str(row[10] or "").strip().lower(),
+                "wd_stage": str(row[11] or "").strip().lower(),
+                "wd_last_error": str(row[12] or "").strip(),
+                "worktree_id": str(row[13] or "").strip(),
+                "wd_updated_ms": _parse_ts_ms(row[14]),
+                "start_options": str(row[15] or "") if len(row) > 15 else "",
+            }
+
         if orch_conn is not None:
             try:
                 tables = {r[0] for r in orch_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -908,36 +1140,12 @@ def check_worker_and_item_health(
                             "FROM dispatch_contexts ORDER BY created_at DESC LIMIT 400"
                         ).fetchall()
                     for row in drows:
-                        did = str(row[0] or "")
-                        if not did:
-                            continue
-                        created_ms = _parse_ts_ms(row[8]) or _parse_ts_ms(row[6]) or 0
-                        completed_ms = _parse_ts_ms(row[7])
-                        hb_ms = _parse_ts_ms(row[9])
-                        wd_upd_ms = _parse_ts_ms(row[14])
-                        start_opts = str(row[15] or "")
-                        dispatches[did] = {
-                            "id": did,
-                            "task_id": str(row[1] or ""),
-                            "status": str(row[2] or "").strip().lower(),
-                            "last_failure": str(row[3] or "").strip(),
-                            "termination_reason": str(row[4] or "").strip(),
-                            "session_id": str(row[5] or "").strip(),
-                            "dispatched_ms": _parse_ts_ms(row[6]) or created_ms,
-                            "completed_ms": completed_ms,
-                            "created_ms": created_ms,
-                            "heartbeat_ms": hb_ms,
-                            "wd_state": str(row[10] or "").strip().lower(),
-                            "wd_stage": str(row[11] or "").strip().lower(),
-                            "wd_last_error": str(row[12] or "").strip(),
-                            "worktree_id": str(row[13] or "").strip(),
-                            "wd_updated_ms": wd_upd_ms,
-                            "start_options": start_opts,
-                        }
+                        d = _row_to_dispatch(row)
+                        if d["id"]:
+                            dispatches[d["id"]] = d
             except sqlite3.Error:
                 pass
 
-        # Load Orca session records for dispatches & working items.
         working_items: list[dict[str, Any]] = []
         if items_conn is not None:
             try:
@@ -964,7 +1172,7 @@ def check_worker_and_item_health(
             except sqlite3.Error:
                 pass
 
-        # Ensure any dispatch linked to a working item is also loaded even if older than latest 400.
+        # Ensure dispatches linked to working items are loaded even if older than latest 400.
         if orch_conn is not None and working_items:
             missing_dids: list[str] = []
             for it in working_items:
@@ -975,12 +1183,19 @@ def check_worker_and_item_health(
                 try:
                     tables = {r[0] for r in orch_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                     has_wd = "worker_dispatches" in tables
+                    wd_cols = (
+                        {r[1] for r in orch_conn.execute("PRAGMA table_info(worker_dispatches)").fetchall()}
+                        if has_wd
+                        else set()
+                    )
                     placeholders = ",".join("?" for _ in missing_dids[:100])
                     if has_wd:
+                        sel_start_opts = "wd.start_options" if "start_options" in wd_cols else "''"
                         q = (
                             "SELECT dc.id, dc.task_id, dc.status, dc.last_failure, dc.termination_reason, "
                             "dc.assignee_orca_session_id, dc.dispatched_at, dc.completed_at, dc.created_at, "
-                            "dc.last_heartbeat_at, wd.state, wd.stage, wd.last_error, wd.worktree_id, wd.updated_at "
+                            "dc.last_heartbeat_at, wd.state, wd.stage, wd.last_error, wd.worktree_id, wd.updated_at, "
+                            f"{sel_start_opts} "
                             f"FROM dispatch_contexts dc LEFT JOIN worker_dispatches wd ON dc.id = wd.dispatch_id "
                             f"WHERE dc.id IN ({placeholders})"
                         )
@@ -988,29 +1203,13 @@ def check_worker_and_item_health(
                         q = (
                             "SELECT id, task_id, status, last_failure, termination_reason, "
                             "assignee_orca_session_id, dispatched_at, completed_at, created_at, "
-                            "last_heartbeat_at, '', '', '', '', '' "
+                            "last_heartbeat_at, '', '', '', '', '', '' "
                             f"FROM dispatch_contexts WHERE id IN ({placeholders})"
                         )
                     for row in orch_conn.execute(q, missing_dids[:100]).fetchall():
-                        did = str(row[0] or "")
-                        created_ms = _parse_ts_ms(row[8]) or _parse_ts_ms(row[6]) or 0
-                        dispatches[did] = {
-                            "id": did,
-                            "task_id": str(row[1] or ""),
-                            "status": str(row[2] or "").strip().lower(),
-                            "last_failure": str(row[3] or "").strip(),
-                            "termination_reason": str(row[4] or "").strip(),
-                            "session_id": str(row[5] or "").strip(),
-                            "dispatched_ms": _parse_ts_ms(row[6]) or created_ms,
-                            "completed_ms": _parse_ts_ms(row[7]),
-                            "created_ms": created_ms,
-                            "heartbeat_ms": _parse_ts_ms(row[9]),
-                            "wd_state": str(row[10] or "").strip().lower(),
-                            "wd_stage": str(row[11] or "").strip().lower(),
-                            "wd_last_error": str(row[12] or "").strip(),
-                            "worktree_id": str(row[13] or "").strip(),
-                            "wd_updated_ms": _parse_ts_ms(row[14]),
-                        }
+                        d = _row_to_dispatch(row)
+                        if d["id"]:
+                            dispatches[d["id"]] = d
                 except sqlite3.Error:
                     pass
 
@@ -1019,7 +1218,7 @@ def check_worker_and_item_health(
         ]
         session_map = _load_orca_session_map(session_conn, needed_sids)
 
-        # Also inspect recent Orca agent_session_records (last 72h) for route error telemetry (e.g. Grok usageLimitReached).
+        # Inspect recent Orca agent_session_records (last 72h) for route error telemetry.
         if session_conn is not None:
             try:
                 recent_srows = session_conn.execute(
@@ -1055,7 +1254,7 @@ def check_worker_and_item_health(
                                     "provider": eff_prov,
                                     "model": mod or eff_prov,
                                     "category": cat,
-                                    "error": fmsg or fkind,
+                                    "error": redact_text(fmsg or fkind)[:220],
                                     "session_id": str(sid),
                                     "run_id": "",
                                 }
@@ -1066,6 +1265,7 @@ def check_worker_and_item_health(
         # Compute healthy dispatch timestamps per worktree / item / workspace path for noise suppression.
         native_to_dispatch: dict[str, dict[str, Any]] = {}
         healthy_ws_name_ts: dict[str, int] = {}
+        healthy_ws_exact_names_ts: dict[str, int] = {}
         for did, d in dispatches.items():
             srec = session_map.get(d["session_id"]) or {}
             for nid in _session_native_ids(srec):
@@ -1073,59 +1273,59 @@ def check_worker_and_item_health(
             lt = srec.get("lastTurn") if isinstance(srec.get("lastTurn"), dict) else {}
             lt_state = str(lt.get("state") or "").strip().lower()
             lt_out = str(lt.get("outcome") or "").strip().lower()
-            is_failed = (
-                d["status"] in FAILED_DISPATCH_STATUSES
-                or d["wd_state"] in FAILED_DISPATCH_STATUSES
-                or bool(d["last_failure"] or d["wd_last_error"])
-                or lt_out in ("failure", "error", "aborted")
-            )
-            is_healthy_or_active = (not is_failed) and (
-                d["status"] in HEALTHY_DISPATCH_STATUSES
-                or d["wd_state"] in HEALTHY_DISPATCH_STATUSES
-                or (d["status"] in ACTIVE_DISPATCH_STATUSES and (lt_state == "open" or lt_out == "success"))
-                or (d["wd_state"] == "ready" and lt_state == "open")
+            is_terminal_healthy = _dispatch_terminal_healthy(d, lt_out)
+            is_failed = _dispatch_is_failed(d, lt_out)
+            is_healthy_or_active = is_terminal_healthy or (
+                (not is_failed)
+                and (
+                    (d["status"] in ACTIVE_DISPATCH_STATUSES and (lt_state == "open" or lt_out == "success"))
+                    or (d["wd_state"] == "ready" and lt_state == "open")
+                )
             )
             if is_healthy_or_active:
                 ts_ok = max(d["created_ms"], d["completed_ms"] or 0, _parse_ts_ms(srec.get("updatedAt")) or 0)
                 wt = d.get("worktree_id") or ""
                 if wt:
                     wt_latest_healthy_ms[wt] = max(wt_latest_healthy_ms.get(wt, 0), ts_ok)
-                # Extract workspace path or named worktree selector for matching OpenCode workspace hints.
-                if "::" in wt:
-                    for part in wt.split("::"):
-                        if part.startswith("/"):
-                            healthy_ws_name_ts[part.rstrip("/")] = max(healthy_ws_name_ts.get(part.rstrip("/"), 0), ts_ok)
+                    wt_paths, wt_names = _worktree_segments(wt)
+                    for wp in wt_paths:
+                        healthy_ws_name_ts[wp] = max(healthy_ws_name_ts.get(wp, 0), ts_ok)
+                    for wn in wt_names:
+                        healthy_ws_exact_names_ts[wn] = max(healthy_ws_exact_names_ts.get(wn, 0), ts_ok)
                 start_opts = d.get("start_options") or ""
                 if start_opts and "name:" in start_opts:
                     m_opt_wt = re.search(r'"worktree"\s*:\s*"name:([^"]+)"', start_opts)
                     if m_opt_wt:
                         wt_name = m_opt_wt.group(1).strip()
                         if wt_name:
-                            wt_latest_healthy_ms[wt_name] = max(wt_latest_healthy_ms.get(wt_name, 0), ts_ok)
+                            healthy_ws_exact_names_ts[wt_name] = max(
+                                healthy_ws_exact_names_ts.get(wt_name, 0), ts_ok
+                            )
                 item_info = dispatch_to_item.get(did)
                 if item_info:
                     uid = item_info["uid"]
                     item_latest_healthy_dispatch_ms[uid] = max(item_latest_healthy_dispatch_ms.get(uid, 0), ts_ok)
 
-        # Helper to check if a workspace path has a newer healthy worker.
         def _workspace_recovered_after(ws_hint: str, directory: str, fail_ts: int) -> bool:
             if ws_hint:
-                if oc_healthy_scopes.get(f"ws:{ws_hint}", 0) > fail_ts:
+                norm_hint = ws_hint.rstrip("/")
+                if oc_healthy_scopes.get(f"ws:{norm_hint}", 0) > fail_ts:
                     return True
-                ws_base = Path(ws_hint).name
+                if healthy_ws_name_ts.get(norm_hint, 0) > fail_ts:
+                    return True
+                ws_base = Path(norm_hint).name
                 if ws_base and ws_base not in {"workspace", "workspaces", "home"}:
                     for k, ts in oc_healthy_scopes.items():
-                        if k.startswith("ws:") and Path(k[3:]).name == ws_base and ts > fail_ts:
+                        if k.startswith("ws:") and Path(k[3:].rstrip("/")).name == ws_base and ts > fail_ts:
                             return True
-                    for wt_key, ts in wt_latest_healthy_ms.items():
-                        if ws_base in wt_key and ts > fail_ts:
-                            return True
-            if directory and not _is_generic_directory(directory, home):
-                if oc_healthy_scopes.get(f"dir:{directory}", 0) > fail_ts:
-                    return True
-                for path_key, ts in healthy_ws_name_ts.items():
-                    if path_key == directory.rstrip("/") and ts > fail_ts:
+                    if healthy_ws_exact_names_ts.get(ws_base, 0) > fail_ts:
                         return True
+            if directory and not _is_generic_directory(directory, home):
+                norm_dir = directory.rstrip("/")
+                if oc_healthy_scopes.get(f"dir:{norm_dir}", 0) > fail_ts:
+                    return True
+                if healthy_ws_name_ts.get(norm_dir, 0) > fail_ts:
+                    return True
             return False
 
         # =====================================================================
@@ -1136,7 +1336,7 @@ def check_worker_and_item_health(
         dead_worker_by_item_uid: dict[str, dict[str, Any]] = {}
         dead_worker_by_ws_hint: dict[str, dict[str, Any]] = {}
 
-        # 1a. Orca dispatches failed early or with fatal startup errors (24h).
+        # 1a. Orca dispatches failed early on startup (24h).
         for did, d in sorted(dispatches.items(), key=lambda kv: kv[1]["created_ms"], reverse=True):
             ref_ts = d["completed_ms"] or d["wd_updated_ms"] or d["created_ms"]
             if ref_ts < cutoff_24h:
@@ -1144,27 +1344,29 @@ def check_worker_and_item_health(
             srec = session_map.get(d["session_id"]) or {}
             lt = srec.get("lastTurn") if isinstance(srec.get("lastTurn"), dict) else {}
             lt_out = str(lt.get("outcome") or "").strip().lower()
+
+            # Healthy completed/succeeded dispatches with stale retry last_failure are never startup crashes.
+            if _dispatch_terminal_healthy(d, lt_out):
+                continue
+            is_actually_failed = (
+                d["status"] in FAILED_DISPATCH_STATUSES
+                or d["wd_state"] in FAILED_DISPATCH_STATUSES
+                or lt_out in ("failure", "error", "aborted")
+            )
+            if not is_actually_failed:
+                continue
+
             s_created = _parse_ts_ms(srec.get("createdAt")) or d["created_ms"]
             s_updated = _parse_ts_ms(srec.get("updatedAt")) or ref_ts
             dur_sec = max(0.0, (s_updated - s_created) / 1000.0) if s_created else None
 
             raw_err = " ".join(p for p in (d["last_failure"], d["wd_last_error"], d["termination_reason"]) if p)
-            fkind, status_msg = ("", "")
-            if lt_out in ("failure", "error", "aborted") or d["status"] in FAILED_DISPATCH_STATUSES or d["wd_state"] in FAILED_DISPATCH_STATUSES:
-                fkind, status_msg = _extract_session_status_error(session_conn, d["session_id"], redact_text)
-                if status_msg:
-                    raw_err = f"{raw_err} {status_msg}".strip()
+            fkind, status_msg = _extract_session_status_error(session_conn, d["session_id"], redact_text)
+            if status_msg:
+                raw_err = f"{raw_err} {status_msg}".strip()
 
             cat = classify_worker_error(raw_err, fkind)
-            is_short_crash = (
-                (d["status"] in FAILED_DISPATCH_STATUSES or d["wd_state"] in FAILED_DISPATCH_STATUSES or lt_out in ("failure", "error", "aborted"))
-                and dur_sec is not None
-                and dur_sec <= WORKER_EARLY_EXIT_MAX_SEC
-            )
-            if not cat and not is_short_crash:
-                continue
-            effective_cat = cat or "early_exit"
-
+            is_early_exit = dur_sec is None or dur_sec <= WORKER_EARLY_EXIT_MAX_SEC
             opts = srec.get("options") if isinstance(srec.get("options"), dict) else {}
             mod = _normalize_model_spec(opts.get("model"))
             prov = str(srec.get("provider") or "").strip().lower()
@@ -1172,6 +1374,7 @@ def check_worker_and_item_health(
             eff_prov = mod_prov or prov
             err_clean = redact_text(raw_err or fkind or d["status"] or d["wd_state"])[:220]
 
+            # Long-running failures still contribute provider error evidence to Capability 3.
             if cat and eff_prov:
                 route_errors_by_prov.setdefault(eff_prov, []).append(
                     {
@@ -1186,9 +1389,9 @@ def check_worker_and_item_health(
                     }
                 )
 
+            effective_cat = cat or "early_exit"
             item_info = dispatch_to_item.get(did)
             if item_info:
-                # Record dead worker for Capability 2 before noise suppression check.
                 dead_worker_by_item_uid.setdefault(
                     item_info["uid"],
                     {
@@ -1200,6 +1403,14 @@ def check_worker_and_item_health(
                         "duration_sec": round(dur_sec, 1) if dur_sec is not None else None,
                     },
                 )
+
+            # Only emit "failed immediately on startup" when it actually exited within the early window.
+            if not is_early_exit:
+                continue
+            if not cat and dur_sec is None:
+                continue
+
+            if item_info:
                 if item_info["status"] in SETTLED_ITEM_STATUSES:
                     continue
                 if item_latest_healthy_dispatch_ms.get(item_info["uid"], 0) > ref_ts:
@@ -1209,34 +1420,37 @@ def check_worker_and_item_health(
             if wt and wt_latest_healthy_ms.get(wt, 0) > ref_ts:
                 continue
 
-            # Suppress duplicate reporting if native opencode session will also be seen.
             for nid in _session_native_ids(srec):
                 reported_sids.add(nid)
             reported_sids.add(did)
 
             cat_lbl, hint = _category_labels(lang, effective_cat)
             dur_txt = f"{dur_sec:.0f}s" if dur_sec is not None else "?"
-            model_txt = mod or eff_prov or "unknown"
+            did_safe = redact_text(did)
+            sid_safe = redact_text(d["session_id"] or "-")
+            model_txt = redact_text(mod or eff_prov or "unknown")
             item_tag = f" (item #{item_info['number']})" if item_info and item_info.get("number") else ""
             early_findings.append(
                 {
                     "id": f"worker-early-failure-{_short_hash('dispatch:' + did)}",
                     "dimension": "runtime_watchdog",
                     "severity": "error" if cat in ("quota_exhausted", "auth_failed", "model_route_error") else "warning",
-                    "title": _tr(
-                        lang,
-                        f"子代理 {did}{item_tag} 启动即报错退出（{cat_lbl}）",
-                        f"Worker {did}{item_tag} failed immediately on startup ({cat_lbl})",
+                    "title": redact_text(
+                        _tr(
+                            lang,
+                            f"子代理 {did_safe}{item_tag} 启动即报错退出（{cat_lbl}）",
+                            f"Worker {did_safe}{item_tag} failed immediately on startup ({cat_lbl})",
+                        )
                     ),
-                    "summary": _tr(
-                        lang,
-                        f"模型 {model_txt} · 存活 {dur_txt} · {err_clean[:120]}",
-                        f"Model {model_txt} · lived {dur_txt} · {err_clean[:120]}",
+                    "summary": redact_text(
+                        _tr(
+                            lang,
+                            f"模型 {model_txt} · 存活 {dur_txt} · {err_clean[:120]}",
+                            f"Model {model_txt} · lived {dur_txt} · {err_clean[:120]}",
+                        )
                     ),
-                    "evidence": _tr(
-                        lang,
-                        f"dispatch={did}, session={d['session_id'] or '-'}, model={model_txt}, duration={dur_txt}, category={effective_cat}, error={err_clean}",
-                        f"dispatch={did}, session={d['session_id'] or '-'}, model={model_txt}, duration={dur_txt}, category={effective_cat}, error={err_clean}",
+                    "evidence": redact_text(
+                        f"dispatch={did_safe}, session={sid_safe}, model={model_txt}, duration={dur_txt}, category={effective_cat}, error={err_clean}"
                     ),
                     "hint": hint,
                     "fixable": False,
@@ -1246,14 +1460,15 @@ def check_worker_and_item_health(
             )
 
         # 1b. OpenCode early failures (logs + opencode.db).
-        for rec in sorted(oc_early, key=lambda x: x["ts_ms"], reverse=True):
-            sid = rec["session_id"]
-            if sid in reported_sids:
+        for rec in sorted(oc_early, key=lambda x: _safe_int(x.get("ts_ms"), 0), reverse=True):
+            sid = str(rec.get("session_id") or "")
+            if not sid or sid in reported_sids:
                 continue
+            ts_ms = _safe_int(rec.get("ts_ms"), 0)
             linked_dispatch = native_to_dispatch.get(sid)
             item_info = dispatch_to_item.get(linked_dispatch["id"]) if linked_dispatch else None
-            ws_hint = rec.get("workspace_hint") or ""
-            sdir = rec.get("directory") or ""
+            ws_hint = str(rec.get("workspace_hint") or "")
+            sdir = str(rec.get("directory") or "")
 
             if ws_hint:
                 dead_worker_by_ws_hint.setdefault(ws_hint, rec)
@@ -1265,59 +1480,57 @@ def check_worker_and_item_health(
                     item_info["uid"],
                     {
                         "id": sid,
-                        "ts_ms": rec["ts_ms"],
+                        "ts_ms": ts_ms,
                         "category": rec["category"],
-                        "error": rec["error"],
+                        "error": redact_text(str(rec.get("error") or ""))[:220],
                         "model": rec.get("model") or rec.get("provider") or "opencode",
                         "duration_sec": rec.get("duration_sec"),
                     },
                 )
                 if item_info["status"] in SETTLED_ITEM_STATUSES:
                     continue
-                if item_latest_healthy_dispatch_ms.get(item_info["uid"], 0) > rec["ts_ms"]:
+                if item_latest_healthy_dispatch_ms.get(item_info["uid"], 0) > ts_ms:
                     continue
 
             if linked_dispatch:
                 wt = linked_dispatch.get("worktree_id") or ""
-                if wt and wt_latest_healthy_ms.get(wt, 0) > rec["ts_ms"]:
+                if wt and wt_latest_healthy_ms.get(wt, 0) > ts_ms:
                     continue
 
-            if _workspace_recovered_after(ws_hint, sdir, rec["ts_ms"]):
+            if _workspace_recovered_after(ws_hint, sdir, ts_ms):
                 continue
 
-            # If no workspace hint and generic dir, suppress only if a newer healthy OpenCode session exists in that dir
-            # AND no active working item is waiting on it.
-            if not ws_hint and _is_generic_directory(sdir, home):
-                # Keep unrecovered quota/auth/model crashes visible unless linked item recovered.
-                pass
-
             reported_sids.add(sid)
-            cat = rec["category"]
+            cat = str(rec["category"])
             cat_lbl, hint = _category_labels(lang, cat)
             dur_val = rec.get("duration_sec")
             dur_txt = f"{dur_val:.0f}s" if isinstance(dur_val, (int, float)) else "?"
-            model_txt = rec.get("model") or rec.get("provider") or "opencode"
-            run_tag = f"run={rec['run_id']}, " if rec.get("run_id") else ""
+            model_txt = redact_text(str(rec.get("model") or rec.get("provider") or "opencode"))
+            err_txt = redact_text(str(rec.get("error") or cat))[:220]
+            sid_safe = redact_text(sid)
+            run_tag = f"run={redact_text(str(rec['run_id']))}, " if rec.get("run_id") else ""
             item_tag = f" (item #{item_info['number']})" if item_info and item_info.get("number") else ""
             early_findings.append(
                 {
                     "id": f"worker-early-failure-{_short_hash('opencode:' + sid)}",
                     "dimension": "runtime_watchdog",
                     "severity": "error" if cat in ("quota_exhausted", "auth_failed", "model_route_error") else "warning",
-                    "title": _tr(
-                        lang,
-                        f"OpenCode 子代理 {sid[:16]}{item_tag} 启动即报错退出（{cat_lbl}）",
-                        f"OpenCode worker {sid[:16]}{item_tag} failed on startup ({cat_lbl})",
+                    "title": redact_text(
+                        _tr(
+                            lang,
+                            f"OpenCode 子代理 {sid_safe[:16]}{item_tag} 启动即报错退出（{cat_lbl}）",
+                            f"OpenCode worker {sid_safe[:16]}{item_tag} failed on startup ({cat_lbl})",
+                        )
                     ),
-                    "summary": _tr(
-                        lang,
-                        f"模型 {model_txt} · 存活 {dur_txt} · {rec['error'][:120]}",
-                        f"Model {model_txt} · lived {dur_txt} · {rec['error'][:120]}",
+                    "summary": redact_text(
+                        _tr(
+                            lang,
+                            f"模型 {model_txt} · 存活 {dur_txt} · {err_txt[:120]}",
+                            f"Model {model_txt} · lived {dur_txt} · {err_txt[:120]}",
+                        )
                     ),
-                    "evidence": _tr(
-                        lang,
-                        f"{run_tag}session={sid}, model={model_txt}, duration={dur_txt}, category={cat}, error={rec['error']}",
-                        f"{run_tag}session={sid}, model={model_txt}, duration={dur_txt}, category={cat}, error={rec['error']}",
+                    "evidence": redact_text(
+                        f"{run_tag}session={sid_safe}, model={model_txt}, duration={dur_txt}, category={cat}, error={err_txt}"
                     ),
                     "hint": hint,
                     "fixable": False,
@@ -1347,7 +1560,6 @@ def check_worker_and_item_health(
         active_wt_norm = {str(p).rstrip("/") for p in active_worktree_paths if p}
         active_wt_names = {Path(p).name for p in active_wt_norm if Path(p).name}
 
-        # Load latest event note/text for working items (to detect workspace mentions when no dispatch link exists).
         item_event_ws_hints: dict[str, str] = {}
         item_latest_event_ms: dict[str, int] = {}
         if items_conn is not None and working_items:
@@ -1368,7 +1580,6 @@ def check_worker_and_item_health(
                                 if hint:
                                     item_event_ws_hints[it["uid"]] = hint
                                 else:
-                                    # Also match ~/.orca/workspace/<name> or "workspace <name>" patterns.
                                     m_ws = re.search(r"(?:~/\.orca/workspace/|workspace\s+)([A-Za-z0-9._-]{3,80})", ev_data)
                                     if m_ws:
                                         item_event_ws_hints[it["uid"]] = m_ws.group(1)
@@ -1382,7 +1593,7 @@ def check_worker_and_item_health(
         for it in working_items:
             uid = it["uid"]
             num = it["number"]
-            bot_label = bot_names.get(it["owner_bot_id"], it["owner_bot_id"][:8] or "bot")
+            bot_label = redact_text(bot_names.get(it["owner_bot_id"], it["owner_bot_id"][:8] or "bot"))
             title_clean = redact_text(it["title"])[:80]
             links = item_links_by_uid.get(uid, [])
             linked_dids = [lk["ref"] for lk in links if lk["kind"] == "dispatch" and lk["ref"]]
@@ -1392,7 +1603,6 @@ def check_worker_and_item_health(
             last_item_ms = max(it["last_activity_ms"], it["updated_ms"], item_latest_event_ms.get(uid, 0))
             item_silence_ms = max(0, now_ms - last_item_ms)
 
-            # Inspect linked dispatches and their sessions.
             has_live_worker = False
             latest_worker_activity_ms = 0
             dead_worker_info: dict[str, Any] | None = None
@@ -1410,26 +1620,25 @@ def check_worker_and_item_health(
                 d_act = max(d["created_ms"], d["heartbeat_ms"] or 0, d["wd_updated_ms"] or 0, d["completed_ms"] or 0, s_upd)
                 latest_worker_activity_ms = max(latest_worker_activity_ms, d_act)
 
-                d_failed = (
-                    d["status"] in FAILED_DISPATCH_STATUSES
-                    or d["wd_state"] in FAILED_DISPATCH_STATUSES
-                    or bool(d["last_failure"] or d["wd_last_error"])
-                    or lt_out in ("failure", "error", "aborted")
-                )
+                d_terminal_healthy = _dispatch_terminal_healthy(d, lt_out)
+                d_failed = _dispatch_is_failed(d, lt_out)
+
+                if idx == 0 and d_terminal_healthy:
+                    has_newer_healthy_worker = True
+
                 wt = d.get("worktree_id") or ""
                 wt_active_now = False
                 if wt and not d_failed:
                     for p in active_wt_norm:
-                        if p in wt:
+                        if _worktree_matches(wt, full_path=p):
                             wt_active_now = True
                             break
                     if not wt_active_now:
                         for nm in active_wt_names:
-                            if nm and nm in wt:
+                            if _worktree_matches(wt, name=nm):
                                 wt_active_now = True
                                 break
 
-                # A worker with an open turn (non-failed) or fresh active dispatch is actively running.
                 if not d_failed and (
                     lt_state == "open"
                     or (d["status"] in ACTIVE_DISPATCH_STATUSES and (now_ms - d_act) < ITEM_SILENT_STALE_MS)
@@ -1450,60 +1659,74 @@ def check_worker_and_item_health(
                         "error": redact_text(raw_err or d["status"] or d["wd_state"])[:200],
                     }
 
-            # Also check dead worker matched via workspace hint (e.g. OpenCode crash before dispatch link existed).
-            if dead_worker_info is None and not has_live_worker:
+            # Fallback dead-worker lookup only when no newer healthy/completed worker superseded it.
+            if dead_worker_info is None and not has_live_worker and not has_newer_healthy_worker:
                 if uid in dead_worker_by_item_uid:
                     cand = dead_worker_by_item_uid[uid]
-                    if cand["ts_ms"] >= last_item_ms - 60_000 and not has_newer_healthy_worker:
+                    cand_ts = _safe_int(cand.get("ts_ms"), 0)
+                    if (
+                        item_latest_healthy_dispatch_ms.get(uid, 0) <= cand_ts
+                        and cand_ts >= last_item_ms - 60_000
+                    ):
                         dead_worker_info = cand
                 elif uid in item_event_ws_hints:
                     ws_key = item_event_ws_hints[uid]
                     cand = dead_worker_by_ws_hint.get(ws_key) or dead_worker_by_ws_hint.get(Path(ws_key).name)
-                    if cand and cand["ts_ms"] >= it["created_ms"] - 60_000 and last_item_ms <= cand["ts_ms"] + 60_000:
-                        dead_worker_info = {
-                            "id": cand["session_id"],
-                            "ts_ms": cand["ts_ms"],
-                            "category": cand["category"],
-                            "error": cand["error"],
-                        }
+                    if cand:
+                        cand_ts = _safe_int(cand.get("ts_ms"), 0)
+                        if (
+                            not _workspace_recovered_after(ws_key, "", cand_ts)
+                            and item_latest_healthy_dispatch_ms.get(uid, 0) <= cand_ts
+                            and cand_ts >= it["created_ms"] - 60_000
+                            and last_item_ms <= cand_ts + 60_000
+                        ):
+                            dead_worker_info = {
+                                "id": cand["session_id"],
+                                "ts_ms": cand_ts,
+                                "category": cand["category"],
+                                "error": redact_text(str(cand.get("error") or ""))[:200],
+                            }
 
             if has_live_worker:
                 continue
 
-            # Check owner chat session liveness (only protects against silence warning when no dead worker).
             chat_rec = session_map.get(it["chat_id"]) or {}
             chat_lt = chat_rec.get("lastTurn") if isinstance(chat_rec.get("lastTurn"), dict) else {}
             chat_open = str(chat_lt.get("state") or "").strip().lower() == "open" and str(chat_lt.get("outcome") or "").lower() not in ("failure", "error")
             chat_upd = _parse_ts_ms(chat_rec.get("updatedAt")) or 0
 
-            # Case A: Associated worker died/errored while item stays working past grace period.
+            # Case A: Associated worker died/errored while item remains working past grace period.
             if dead_worker_info is not None:
-                dead_age_ms = max(0, now_ms - int(dead_worker_info["ts_ms"]))
+                dead_ts = _safe_int(dead_worker_info.get("ts_ms"), 0)
+                dead_age_ms = max(0, now_ms - dead_ts)
                 if item_silence_ms >= ITEM_DEAD_WORKER_GRACE_MS and dead_age_ms >= ITEM_DEAD_WORKER_GRACE_MS:
-                    # Only suppress if item had meaningful newer activity well after the crash.
-                    if last_item_ms <= int(dead_worker_info["ts_ms"]) + 60_000:
+                    if last_item_ms <= dead_ts + 60_000:
                         mins = int(item_silence_ms / 60_000)
                         age_txt = f"{mins / 60:.1f}h" if mins >= 90 else f"{mins}m"
                         cat_lbl, hint = _category_labels(lang, str(dead_worker_info.get("category") or "early_exit"))
+                        err_disp = redact_text(str(dead_worker_info.get("error") or ""))[:200]
+                        worker_disp = redact_text(str(dead_worker_info.get("id") or "-"))
                         recent_item_findings.append(
                             {
                                 "id": f"item-dead-worker-{num}",
                                 "dimension": "runtime_watchdog",
                                 "severity": "error",
-                                "title": _tr(
-                                    lang,
-                                    f"任务 #{num} 关联子代理已报错退出，但状态仍挂 working（静默 {age_txt}）",
-                                    f"Item #{num} worker exited with error while item remains working ({age_txt} silent)",
+                                "title": redact_text(
+                                    _tr(
+                                        lang,
+                                        f"任务 #{num} 关联子代理已报错退出，但状态仍挂 working（静默 {age_txt}）",
+                                        f"Item #{num} worker exited with error while item remains working ({age_txt} silent)",
+                                    )
                                 ),
-                                "summary": _tr(
-                                    lang,
-                                    f"{bot_label} · 「{title_clean}」 · {cat_lbl}: {dead_worker_info['error'][:100]}",
-                                    f"{bot_label} · \"{title_clean}\" · {cat_lbl}: {dead_worker_info['error'][:100]}",
+                                "summary": redact_text(
+                                    _tr(
+                                        lang,
+                                        f"{bot_label} · 「{title_clean}」 · {cat_lbl}: {err_disp[:100]}",
+                                        f"{bot_label} · \"{title_clean}\" · {cat_lbl}: {err_disp[:100]}",
+                                    )
                                 ),
-                                "evidence": _tr(
-                                    lang,
-                                    f"item=#{num}, bot={bot_label}, status={it['status']}, silent={age_txt}, worker={dead_worker_info['id']}, error={dead_worker_info['error']}",
-                                    f"item=#{num}, bot={bot_label}, status={it['status']}, silent={age_txt}, worker={dead_worker_info['id']}, error={dead_worker_info['error']}",
+                                "evidence": redact_text(
+                                    f"item=#{num}, bot={bot_label}, status={it['status']}, silent={age_txt}, worker={worker_disp}, error={err_disp}"
                                 ),
                                 "hint": hint,
                                 "fixable": False,
@@ -1513,19 +1736,16 @@ def check_worker_and_item_health(
                         )
                         continue
 
-            # If item is backed solely by enabled recurring/watch automations (no failed worker), do not false-alarm.
+            # Automation-only tracking items with enabled automations do not trigger silent-stall warnings.
             if not linked_dids and linked_aids and any(aid in enabled_auto_ids for aid in linked_aids):
                 continue
 
-            # Check combined silence window (considering latest worker activity & active owner chat).
             if chat_open:
                 continue
             effective_last_ms = max(last_item_ms, latest_worker_activity_ms)
-            # If the owner chat had recent non-failed activity within 2h and no linked worker failed, skip.
             if chat_upd > 0 and (now_ms - chat_upd) < ITEM_SILENT_STALE_MS and str(chat_lt.get("outcome") or "").lower() not in ("failure", "error"):
                 effective_last_ms = max(effective_last_ms, chat_upd)
 
-            # Check if item's workspace hint has active worktree activity within 2h.
             ws_hint = item_event_ws_hints.get(uid, "")
             if ws_hint:
                 ws_base = Path(ws_hint).name
@@ -1546,20 +1766,22 @@ def check_worker_and_item_health(
                     "id": f"item-stale-in-progress-{num}",
                     "dimension": "runtime_watchdog",
                     "severity": "warning",
-                    "title": _tr(
-                        lang,
-                        f"任务 #{num} 挂在 working 超过 {hours:.1f}h 无进展（疑似静默挂死）",
-                        f"Item #{num} stuck in working for {hours:.1f}h with no activity",
+                    "title": redact_text(
+                        _tr(
+                            lang,
+                            f"任务 #{num} 挂在 working 超过 {hours:.1f}h 无进展（疑似静默挂死）",
+                            f"Item #{num} stuck in working for {hours:.1f}h with no activity",
+                        )
                     ),
-                    "summary": _tr(
-                        lang,
-                        f"{bot_label} · 「{title_clean}」 · 无活跃子代理或近期会话输出",
-                        f"{bot_label} · \"{title_clean}\" · no active worker or recent session activity",
+                    "summary": redact_text(
+                        _tr(
+                            lang,
+                            f"{bot_label} · 「{title_clean}」 · 无活跃子代理或近期会话输出",
+                            f"{bot_label} · \"{title_clean}\" · no active worker or recent session activity",
+                        )
                     ),
-                    "evidence": _tr(
-                        lang,
-                        f"item=#{num}, bot={bot_label}, status={it['status']}, silent={hours:.1f}h, linkedDispatches={len(linked_dids)}",
-                        f"item=#{num}, bot={bot_label}, status={it['status']}, silent={hours:.1f}h, linkedDispatches={len(linked_dids)}",
+                    "evidence": redact_text(
+                        f"item=#{num}, bot={bot_label}, status={it['status']}, silent={hours:.1f}h, linkedDispatches={len(linked_dids)}"
                     ),
                     "hint": _tr(
                         lang,
@@ -1574,7 +1796,9 @@ def check_worker_and_item_health(
 
         findings.extend(recent_item_findings[:MAX_FINDINGS_PER_CATEGORY])
         if legacy_stale_items:
-            top_desc = ", ".join(f"#{x['number']}({x['bot']} {x['hours']:.0f}h)" for x in legacy_stale_items[:5])
+            top_desc = redact_text(
+                ", ".join(f"#{x['number']}({x['bot']} {x['hours']:.0f}h)" for x in legacy_stale_items[:5])
+            )
             more = f" +{len(legacy_stale_items) - 5}" if len(legacy_stale_items) > 5 else ""
             findings.append(
                 {
@@ -1603,7 +1827,7 @@ def check_worker_and_item_health(
                 }
             )
 
-        # Also check orphan active dispatches (not linked to any working item) that are stuck > 2h with dead/missing session.
+        # Orphan active dispatches (not linked to any working item) stalled past threshold.
         orphan_dispatch_findings: list[dict[str, Any]] = []
         for did, d in sorted(dispatches.items(), key=lambda kv: kv[1]["created_ms"], reverse=True):
             if did in covered_dispatch_ids:
@@ -1620,8 +1844,8 @@ def check_worker_and_item_health(
                 continue
             last_act = max(d["created_ms"], d["heartbeat_ms"] or 0, d["wd_updated_ms"] or 0, _parse_ts_ms(srec.get("updatedAt")) or 0)
             age_ms = max(0, now_ms - last_act)
+            did_safe = redact_text(did)
             if lt_out in ("failure", "error", "aborted") and age_ms >= ITEM_DEAD_WORKER_GRACE_MS:
-                # Already reported or dead dispatch still marked dispatched
                 hours = age_ms / 3_600_000.0
                 orphan_dispatch_findings.append(
                     {
@@ -1630,10 +1854,12 @@ def check_worker_and_item_health(
                         "severity": "error",
                         "title": _tr(
                             lang,
-                            f"派单 {did} 关联会话已失败退出但仍挂 {d['status']}",
-                            f"Dispatch {did} remains {d['status']} after session failed",
+                            f"派单 {did_safe} 关联会话已失败退出但仍挂 {d['status']}",
+                            f"Dispatch {did_safe} remains {d['status']} after session failed",
                         ),
-                        "evidence": f"dispatch={did}, status={d['status']}, sessionOutcome={lt_out}, silent={hours:.1f}h",
+                        "evidence": redact_text(
+                            f"dispatch={did_safe}, status={d['status']}, sessionOutcome={lt_out}, silent={hours:.1f}h"
+                        ),
                         "hint": _tr(
                             lang,
                             "核实该派单状态并回收或重新派发子代理",
@@ -1646,7 +1872,7 @@ def check_worker_and_item_health(
                 )
             elif age_ms >= DISPATCH_STALE_MS:
                 wt = d.get("worktree_id") or ""
-                if wt and any(p in wt for p in active_wt_norm):
+                if wt and any(_worktree_matches(wt, full_path=p) for p in active_wt_norm):
                     continue
                 hours = age_ms / 3_600_000.0
                 orphan_dispatch_findings.append(
@@ -1656,10 +1882,12 @@ def check_worker_and_item_health(
                         "severity": "warning",
                         "title": _tr(
                             lang,
-                            f"派单 {did} 停滞于 {d['status']} 超过 {hours:.1f}h 无活动",
-                            f"Dispatch {did} stalled in {d['status']} for {hours:.1f}h",
+                            f"派单 {did_safe} 停滞于 {d['status']} 超过 {hours:.1f}h 无活动",
+                            f"Dispatch {did_safe} stalled in {d['status']} for {hours:.1f}h",
                         ),
-                        "evidence": f"dispatch={did}, status={d['status']}, wdState={d['wd_state'] or '-'}, silent={hours:.1f}h",
+                        "evidence": redact_text(
+                            f"dispatch={did_safe}, status={d['status']}, wdState={d['wd_state'] or '-'}, silent={hours:.1f}h"
+                        ),
                         "hint": _tr(
                             lang,
                             "检查对应 worker 是否已结束但未发送 worker_done 回执",
@@ -1692,12 +1920,15 @@ def _read_quota_ledger(
     ledger_path: Path | None,
     *,
     is_protected_path: Callable[[str | Path], bool],
+    home: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Read optional external quota ledger JSON (ORCA_DOCTOR_QUOTA_LEDGER) safely."""
-    if ledger_path is None or not _is_safe_regular_file(ledger_path, is_protected_path):
+    """Read optional external quota ledger JSON (ORCA_DOCTOR_QUOTA_LEDGER) safely with size/symlink guards."""
+    if ledger_path is None or not _is_safe_regular_file(
+        ledger_path, is_protected_path, home=home, max_bytes=MAX_CONFIG_FILE_BYTES
+    ):
         return []
     try:
-        obj = json.loads(ledger_path.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(ledger_path.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, ValueError):
         return []
     if not isinstance(obj, dict):
@@ -1712,11 +1943,11 @@ def _read_quota_ledger(
         rem_raw = entry.get("remaining_pct")
         stop_raw = entry.get("stop_threshold_pct")
         try:
-            rem = float(rem_raw) if rem_raw is not None else None
+            rem = float(rem_raw) if rem_raw is not None and not isinstance(rem_raw, bool) else None
         except (TypeError, ValueError):
             rem = None
         try:
-            stop = float(stop_raw) if stop_raw is not None else None
+            stop = float(stop_raw) if stop_raw is not None and not isinstance(stop_raw, bool) else None
         except (TypeError, ValueError):
             stop = None
         out.append(
@@ -1759,13 +1990,15 @@ def check_model_route_health(
     )
     opencode_global_model = next((c["model"] for c in default_configs if c["field"] == "model"), "")
 
-    # Load active (non-paused) profile bots.
-    profile_conn = open_sqlite_ro(resolve_support_file("profiles", "local-default", "profile-state.db"))
+    profile_conn: sqlite3.Connection | None = None
     active_bots: list[dict[str, Any]] = []
     ws_to_bot: dict[str, dict[str, Any]] = {}
     try:
+        profile_conn = open_sqlite_ro(resolve_support_file("profiles", "local-default", "profile-state.db"))
         if profile_conn is not None:
             for bot in load_profile_bots(profile_conn):
+                if not isinstance(bot, dict):
+                    continue
                 ws = str(bot.get("folderWorkspaceId") or "").strip()
                 if ws:
                     ws_to_bot[ws] = bot
@@ -1778,13 +2011,14 @@ def check_model_route_health(
         if profile_conn is not None:
             profile_conn.close()
 
-    # Build normalized list of active routing targets (global defaults, active bots, enabled automations).
     targets: list[dict[str, Any]] = []
     for cfg in default_configs:
+        src_safe = redact_text(cfg["source"])
+        fld_safe = redact_text(cfg["field"])
         targets.append(
             {
                 "kind": "default_config",
-                "label": f"{cfg['source']} ({cfg['field']})",
+                "label": f"{src_safe} ({fld_safe})",
                 "agent": cfg["agent"],
                 "model": cfg["model"],
                 "bot_name": "",
@@ -1792,7 +2026,7 @@ def check_model_route_health(
             }
         )
     for bot in active_bots:
-        bname = str(bot.get("name") or bot.get("folder") or bot.get("id", "")[:8]).strip()
+        bname = str(bot.get("name") or bot.get("folder") or _safe_id_prefix(bot)).strip()
         bfolder = str(bot.get("folder") or "").strip()
         bagent = str(bot.get("agent") or "").strip().lower()
         bmodel = _normalize_model_spec(read_launch_model(bot))
@@ -1801,7 +2035,7 @@ def check_model_route_health(
         targets.append(
             {
                 "kind": "bot",
-                "label": f"Bot:{bname}",
+                "label": redact_text(f"Bot:{bname}"),
                 "agent": bagent,
                 "model": bmodel,
                 "bot_name": bname,
@@ -1811,12 +2045,11 @@ def check_model_route_health(
     for auto in enabled_automations:
         if not isinstance(auto, dict) or not auto.get("enabled"):
             continue
-        aname = str(auto.get("name") or auto.get("id", "")[:8]).strip()
+        aname = redact_text(str(auto.get("name") or _safe_id_prefix(auto)).strip())
         aagent = str(auto.get("agentId") or "").strip().lower()
         amodel = _normalize_model_spec(auto.get("model"))
         owner_bot = ws_to_bot.get(str(auto.get("workspaceId") or "").strip())
         if not amodel and owner_bot is not None:
-            # Only inherit owner bot model when agent matches.
             if str(owner_bot.get("agent") or "").strip().lower() == aagent:
                 amodel = _normalize_model_spec(read_launch_model(owner_bot))
         if not amodel and aagent == "opencode" and opencode_global_model:
@@ -1838,15 +2071,19 @@ def check_model_route_health(
     cutoff_72h = now_ms - ROUTE_ERROR_LOOKBACK_WINDOW_MS
     broken_routes: dict[str, dict[str, Any]] = {}
     for prov_key, events in recent_route_errors.items():
-        valid = [e for e in events if int(e.get("ts_ms") or 0) >= cutoff_72h and e.get("category") in ("quota_exhausted", "auth_failed", "model_route_error")]
+        valid = [
+            e
+            for e in events
+            if _safe_int(e.get("ts_ms"), 0) >= cutoff_72h
+            and e.get("category") in ("quota_exhausted", "auth_failed", "model_route_error")
+        ]
         if not valid:
             continue
-        valid.sort(key=lambda e: int(e.get("ts_ms") or 0), reverse=True)
+        valid.sort(key=lambda e: _safe_int(e.get("ts_ms"), 0), reverse=True)
         latest = valid[0]
         prov = str(latest.get("provider") or prov_key).strip().lower()
         cat = str(latest["category"])
-        latest_ts = int(latest.get("ts_ms") or 0)
-        # If the same provider succeeded *after* the last observed error, consider it recovered.
+        latest_ts = _safe_int(latest.get("ts_ms"), 0)
         if healthy_provider_ts.get(prov, 0) > latest_ts:
             continue
         broken_routes[prov] = {
@@ -1867,15 +2104,15 @@ def check_model_route_health(
         for t in targets:
             matched = _model_matches_target(
                 t["model"], prov, binfo["model"], match_provider_only=match_prov_only
-            ) or (match_prov_only and t["agent"] == prov)
+            ) or (match_prov_only and not t["model"] and t["agent"] == prov)
             if not matched:
                 continue
             if t["kind"] == "default_config":
-                hit_defaults.append(f"{t['label']} -> {t['model']}")
+                hit_defaults.append(redact_text(f"{t['label']} -> {t['model']}"))
             elif t["kind"] == "bot":
-                hit_bots.append(f"{t['bot_name']} ({t['model'] or t['agent']})")
+                hit_bots.append(redact_text(f"{t['bot_name']} ({t['model'] or t['agent']})"))
             elif t["kind"] == "automation":
-                hit_autos.append(t["label"])
+                hit_autos.append(redact_text(t["label"]))
 
         if not (hit_defaults or hit_bots or hit_autos):
             continue
@@ -1890,28 +2127,36 @@ def check_model_route_health(
             affected_parts.append(
                 _tr(lang, f"启用自动化 {len(hit_autos)} 条（如 {hit_autos[0]}）", f"{len(hit_autos)} enabled automation(s) (e.g. {hit_autos[0]})")
             )
-        affected_text = " · ".join(affected_parts)
+        affected_text = redact_text(" · ".join(affected_parts))
+        model_disp = redact_text(binfo["model"])
+        prov_disp = redact_text(prov)
         sev = "error" if (hit_defaults or cat in ("quota_exhausted", "auth_failed")) else "warning"
         findings.append(
             {
                 "id": f"model-route-unhealthy-{_short_hash(prov + ':' + cat)}",
                 "dimension": "automation_health",
                 "severity": sev,
-                "title": _tr(
-                    lang,
-                    f"模型路由仍指向近期故障池 {binfo['model']}（{cat_lbl}）",
-                    f"Active model route still points to failing {binfo['model']} ({cat_lbl})",
+                "title": redact_text(
+                    _tr(
+                        lang,
+                        f"模型路由仍指向近期故障池 {model_disp}（{cat_lbl}）",
+                        f"Active model route still points to failing {model_disp} ({cat_lbl})",
+                    )
                 ),
                 "summary": affected_text[:180],
-                "evidence": _tr(
-                    lang,
-                    f"近 72h 实测 {binfo['count']} 次 {cat} 报错（{binfo['error']}）；当前仍命中：{affected_text}",
-                    f"{binfo['count']} observed {cat} error(s) in 72h ({binfo['error']}); still referenced by: {affected_text}",
+                "evidence": redact_text(
+                    _tr(
+                        lang,
+                        f"近 72h 实测 {binfo['count']} 次 {cat} 报错（{binfo['error']}）；当前仍命中：{affected_text}",
+                        f"{binfo['count']} observed {cat} error(s) in 72h ({binfo['error']}); still referenced by: {affected_text}",
+                    )
                 ),
-                "hint": _tr(
-                    lang,
-                    f"立即将默认模型配置或受影响 Bot/自动化切换至健康模型池（避开 {prov}）",
-                    f"Switch the default model config and affected bots/automations away from {prov} to a healthy model pool",
+                "hint": redact_text(
+                    _tr(
+                        lang,
+                        f"立即将默认模型配置或受影响 Bot/自动化切换至健康模型池（避开 {prov_disp}）",
+                        f"Switch the default model config and affected bots/automations away from {prov_disp} to a healthy model pool",
+                    )
                 ),
                 "fixable": False,
                 "fixAction": None,
@@ -1919,34 +2164,41 @@ def check_model_route_health(
             }
         )
         details.append(
-            _tr(
-                lang,
-                f"路由交叉校验命中：{binfo['model']} ({cat_lbl}) -> {affected_text}",
-                f"Route cross-check hit: {binfo['model']} ({cat_lbl}) -> {affected_text}",
+            redact_text(
+                _tr(
+                    lang,
+                    f"路由交叉校验命中：{model_disp} ({cat_lbl}) -> {affected_text}",
+                    f"Route cross-check hit: {model_disp} ({cat_lbl}) -> {affected_text}",
+                )
             )
         )
 
     # =========================================================================
     # 3b. Optional external quota ledger check (ORCA_DOCTOR_QUOTA_LEDGER)
     # =========================================================================
-    ledger_bots = _read_quota_ledger(quota_ledger_path, is_protected_path=is_protected_path)
+    ledger_bots = _read_quota_ledger(quota_ledger_path, is_protected_path=is_protected_path, home=home)
     if ledger_bots:
-        # Build quick lookup of whether a provider still has ANY healthy enabled entry in the ledger.
+        # Track provider-level and engine-level health separately to prevent multi-provider engines from false-alarming.
         prov_has_healthy: dict[str, bool] = {}
+        engine_has_healthy: dict[str, bool] = {}
         for lb in ledger_bots:
             lp, _ = _split_provider_model(lb["model"])
-            key = lp or lb["engine"]
-            if not key:
-                continue
+            eng = lb["engine"]
             rem = lb["remaining_pct"]
             stop = lb["stop_threshold_pct"]
             hit_stop = (rem is not None and stop is not None and rem <= stop) or (rem is not None and rem <= 0.0)
-            if lb["enabled"] and not hit_stop:
-                prov_has_healthy[key] = True
-            else:
-                prov_has_healthy.setdefault(key, False)
+            is_healthy_entry = bool(lb["enabled"]) and not hit_stop
+            if lp:
+                if is_healthy_entry:
+                    prov_has_healthy[lp] = True
+                else:
+                    prov_has_healthy.setdefault(lp, False)
+            if eng:
+                if is_healthy_entry:
+                    engine_has_healthy[eng] = True
+                else:
+                    engine_has_healthy.setdefault(eng, False)
 
-        # Group ledger issues by (reason, pool_key) so we emit concise, non-spammy findings.
         ledger_hits: dict[str, dict[str, Any]] = {}
         for lb in ledger_bots:
             rem = lb["remaining_pct"]
@@ -1957,7 +2209,7 @@ def check_model_route_health(
                 continue
 
             reason = "disabled" if is_disabled else "stop_threshold"
-            l_prov, l_mod = _split_provider_model(lb["model"])
+            l_prov, _l_mod = _split_provider_model(lb["model"])
             l_engine = lb["engine"]
             l_name = lb["name"]
             l_id_short = lb["id"].split(":", 1)[-1] if ":" in lb["id"] else lb["id"]
@@ -1968,24 +2220,32 @@ def check_model_route_health(
             for t in targets:
                 if t["kind"] == "default_config":
                     if _model_matches_target(t["model"], l_prov, lb["model"], match_provider_only=match_prov_only):
-                        hit_targets.append(f"{t['label']} -> {t['model']}")
+                        hit_targets.append(redact_text(f"{t['label']} -> {t['model']}"))
                 elif t["kind"] == "automation":
-                    # Match by explicit/effective model, owner bot identity, or engine when no healthy alternative exists in ledger.
                     model_hit = bool(t["model"]) and _model_matches_target(
                         t["model"], l_prov, lb["model"], match_provider_only=match_prov_only
                     )
-                    bot_hit = bool(t["bot_name"]) and t["bot_name"] in {l_name, l_id_short}
-                    engine_hit = bool(l_engine) and t["agent"] == l_engine and not prov_has_healthy.get(l_engine, False)
+                    # Only fall back to owner-bot / engine matching when automation has no explicit resolved model.
+                    bot_hit = (not t["model"]) and bool(t["bot_name"]) and t["bot_name"] in {l_name, l_id_short}
+                    engine_hit = (
+                        not t["model"]
+                        and not l_prov
+                        and bool(l_engine)
+                        and t["agent"] == l_engine
+                        and not engine_has_healthy.get(l_engine, False)
+                    )
                     if model_hit or bot_hit or engine_hit:
-                        hit_targets.append(t["label"])
+                        hit_targets.append(redact_text(t["label"]))
                 elif t["kind"] == "bot" and is_stop:
-                    # For stop-threshold breaches, also surface active non-paused profile bots mapped to that pool.
                     model_hit = bool(t["model"]) and _model_matches_target(
                         t["model"], l_prov, lb["model"], match_provider_only=match_prov_only
                     )
-                    bot_hit = t["bot_name"] in {l_name, l_id_short} or (t["bot_folder"] and t["bot_folder"] in {l_name, l_id_short})
+                    bot_hit = (not t["model"]) and (
+                        t["bot_name"] in {l_name, l_id_short}
+                        or (bool(t["bot_folder"]) and t["bot_folder"] in {l_name, l_id_short})
+                    )
                     if model_hit or bot_hit:
-                        hit_targets.append(t["label"])
+                        hit_targets.append(redact_text(t["label"]))
 
             if not hit_targets:
                 continue
@@ -2011,24 +2271,30 @@ def check_model_route_health(
 
         for gkey, grp in sorted(ledger_hits.items()):
             reason = grp["reason"]
-            pool = grp["pool"]
+            pool_disp = redact_text(grp["pool"])
             t_list = grp["targets"]
-            t_preview = ", ".join(t_list[:4]) + (f" +{len(t_list) - 4}" if len(t_list) > 4 else "")
+            t_preview = redact_text(
+                ", ".join(t_list[:4]) + (f" +{len(t_list) - 4}" if len(t_list) > 4 else "")
+            )
             if reason == "disabled":
-                title = _tr(
-                    lang,
-                    f"默认配置/自动化仍指向额度账本已停用池 {pool}",
-                    f"Default config/automation routes to ledger-disabled pool {pool}",
+                title = redact_text(
+                    _tr(
+                        lang,
+                        f"默认配置/自动化仍指向额度账本已停用池 {pool_disp}",
+                        f"Default config/automation routes to ledger-disabled pool {pool_disp}",
+                    )
                 )
                 cond_txt = _tr(lang, "账本状态 enabled=false（已停用）", "ledger enabled=false (disabled)")
                 sev = "error"
             else:
                 rem_s = f"{grp['remaining_pct']:.1f}%" if grp["remaining_pct"] is not None else "?"
                 stop_s = f"{grp['stop_threshold_pct']:.1f}%" if grp["stop_threshold_pct"] is not None else "0%"
-                title = _tr(
-                    lang,
-                    f"额度池 {pool} 已触达急停线（剩余 {rem_s} ≤ {stop_s}），仍有活跃路由指向",
-                    f"Quota pool {pool} breached stop threshold ({rem_s} <= {stop_s}) with active routes",
+                title = redact_text(
+                    _tr(
+                        lang,
+                        f"额度池 {pool_disp} 已触达急停线（剩余 {rem_s} ≤ {stop_s}），仍有活跃路由指向",
+                        f"Quota pool {pool_disp} breached stop threshold ({rem_s} <= {stop_s}) with active routes",
+                    )
                 )
                 cond_txt = _tr(
                     lang,
@@ -2042,20 +2308,20 @@ def check_model_route_health(
                     "dimension": "automation_health",
                     "severity": sev,
                     "title": title,
-                    "summary": _tr(
-                        lang,
-                        f"{cond_txt} · 命中 {len(t_list)} 处：{t_preview}",
-                        f"{cond_txt} · {len(t_list)} route(s): {t_preview}",
+                    "summary": redact_text(
+                        _tr(
+                            lang,
+                            f"{cond_txt} · 命中 {len(t_list)} 处：{t_preview}",
+                            f"{cond_txt} · {len(t_list)} route(s): {t_preview}",
+                        )
                     ),
-                    "evidence": _tr(
-                        lang,
-                        f"ledgerPool={pool} ({cond_txt}), affectedTargets={t_preview}",
-                        f"ledgerPool={pool} ({cond_txt}), affectedTargets={t_preview}",
+                    "evidence": redact_text(
+                        f"ledgerPool={pool_disp} ({cond_txt}), affectedTargets={t_preview}"
                     ),
                     "hint": _tr(
                         lang,
-                        f"将受影响的默认配置或启用自动化切换至账本中余额充足的可用模型池，或暂停对应调度",
-                        f"Re-route the affected default config or enabled automations to a healthy pool in the quota ledger, or pause them",
+                        "将受影响的默认配置或启用自动化切换至账本中余额充足的可用模型池，或暂停对应调度",
+                        "Re-route the affected default config or enabled automations to a healthy pool in the quota ledger, or pause them",
                     ),
                     "fixable": False,
                     "fixAction": None,
@@ -2063,10 +2329,12 @@ def check_model_route_health(
                 }
             )
             details.append(
-                _tr(
-                    lang,
-                    f"额度账本核查命中：{pool} ({cond_txt}) -> {t_preview}",
-                    f"Quota ledger hit: {pool} ({cond_txt}) -> {t_preview}",
+                redact_text(
+                    _tr(
+                        lang,
+                        f"额度账本核查命中：{pool_disp} ({cond_txt}) -> {t_preview}",
+                        f"Quota ledger hit: {pool_disp} ({cond_txt}) -> {t_preview}",
+                    )
                 )
             )
 
