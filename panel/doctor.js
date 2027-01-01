@@ -159,9 +159,29 @@ const I18N = {
     openCleanTabOk: '已按相同配置新建对话并收起该提醒。',
     fixFailedHint: (m) => `操作失败：${m}`,
     groupCount: (n) => `${n} 项`,
+    groupBloatDeckTitle: 'Bot 群聊会话过大',
+    groupBloatDeckMeta: (rooms, errSeats, warnSeats) => {
+      const parts = []
+      if (rooms > 1) parts.push(`${rooms} 个群`)
+      if (errSeats > 0) parts.push(`严重 ${errSeats} 席`)
+      if (warnSeats > 0) parts.push(`偏高 ${warnSeats} 席`)
+      return parts.join(' · ')
+    },
+    groupBloatBanLead: '别移出单个 Bot · 移出会将工具记录冻结进群消息，撑爆手机首屏（上限约 4.10 MB）',
+    groupBloatBanPathWithAuto: '安全路径：迁走群内定时 → 建新群拉同批 Bot → 整组删旧群',
+    groupBloatBanPathNoAuto: '安全路径：建新群拉同批 Bot → 新群验证正常 → 整组删旧群',
+    groupBloatSeatErr: (n) => `严重 ${n} 席`,
+    groupBloatSeatWarn: (n) => `偏高 ${n} 席`,
+    groupBloatScreenLabel: '手机首屏',
+    groupBloatScreenOver: (mult) => `超上限 ${mult}×`,
+    groupBloatScreenAlreadyOver: '首屏已超限',
+    groupBloatScreenNear: '逼近上限',
+    groupBloatScreenSafe: '安全线内',
     groupBloatScreen: (cur, proj) => `手机首屏 ${cur} → 移出后约 ${proj}`,
     groupBloatItems: (n) => `${n} 条`,
-    groupBloatToolPct: (p) => `工具占 ${p}%`,
+    groupBloatToolPct: (p) => `工具 ${p}%`,
+    groupBloatAutoMineTitle: (n) => `群内定时暗雷 · ${n} 条`,
+    groupBloatAutoMineHint: () => '删旧群会断流；只改绑新群 7 天后仍复发，请先迁至新会话',
     groupBloatAutoMine: (names) => `群内定时暗雷 ${names} —— 直接删旧群会断流；只改绑新群 7 天后仍会复发，需先迁移`,
     groupBloatAutoNone: '0 群内定时 · 成员直接在群座位执行重工具堆积',
     tierLater: (n) => `可稍后处理（${n}）`,
@@ -423,11 +443,34 @@ const I18N = {
     openCleanTabOk: 'Opened a clean matching tab and dismissed this alert.',
     fixFailedHint: (m) => `Action failed: ${m}`,
     groupCount: (n) => `${n} items`,
+    groupBloatDeckTitle: 'Oversized Bot Group Sessions',
+    groupBloatDeckMeta: (rooms, errSeats, warnSeats) => {
+      const parts = []
+      if (rooms > 1) parts.push(`${rooms} rooms`)
+      if (errSeats > 0) parts.push(`${errSeats} critical`)
+      if (warnSeats > 0) parts.push(`${warnSeats} high`)
+      return parts.join(' · ')
+    },
+    groupBloatBanLead: 'Do not remove a single bot · Removal freezes tool logs into group messages and overflows Mobile (~4.10 MB limit)',
+    groupBloatBanPathWithAuto: 'Safe path: move in-group schedules first → create a new group with the same bots → delete the old group',
+    groupBloatBanPathNoAuto: 'Safe path: create a new group with the same bots → verify replies → delete the old group',
+    groupBloatSeatErr: (n) => `${n} critical`,
+    groupBloatSeatWarn: (n) => `${n} high`,
+    groupBloatScreenLabel: 'Mobile screen',
+    groupBloatScreenOver: (mult) => `${mult}× limit`,
+    groupBloatScreenAlreadyOver: 'already over',
+    groupBloatScreenNear: 'near limit',
+    groupBloatScreenSafe: 'within limit',
     groupBloatScreen: (cur, proj) => `Mobile first screen ${cur} → about ${proj} after removal`,
     groupBloatItems: (n) => `${n} items`,
     groupBloatToolPct: (p) => `tools ${p}%`,
+    groupBloatAutoMineTitle: (n) => (n === 1 ? 'In-group schedule · 1' : `In-group schedules · ${n}`),
+    groupBloatAutoMineHint: (n) =>
+      n === 1
+        ? 'Deleting the old group breaks it; rebinding alone regrows in 7 days — move it first.'
+        : 'Deleting the old group breaks them; rebinding alone regrows in 7 days — move them first.',
     groupBloatAutoMine: (names) => `In-group schedules: ${names} — deleting the old group breaks them; rebinding alone regrows in 7 days, move them first`,
-    groupBloatAutoNone: '0 in-group schedules · members pile heavy tool work directly in the group seats',
+    groupBloatAutoNone: '0 in-group schedules · members pile heavy tool work directly in group seats',
     tierLater: (n) => `Can wait (${n})`,
     fixAllBusy: 'Healing…',
     fixAllDone: (ok, total) => `Healed ${ok}/${total}`,
@@ -726,6 +769,17 @@ function fmtKb(kb) {
 function fmtGroupKb(kb) {
   const n = Number(kb) || 0
   return n >= 1000 ? `${(n / 1000).toFixed(2)} MB` : `${Math.round(n)} KB`
+}
+
+function fmtGroupRatio(kb, limitKb) {
+  const cur = Number(kb) || 0
+  const lim = Number(limitKb) || 0
+  if (lim <= 0) return fmtGroupKb(cur)
+  const curMb = cur >= 1000
+  const limMb = lim >= 1000
+  if (curMb && limMb) return `${(cur / 1000).toFixed(2)} / ${(lim / 1000).toFixed(2)} MB`
+  if (!curMb && !limMb) return `${Math.round(cur)} / ${Math.round(lim)} KB`
+  return `${fmtGroupKb(cur)} / ${fmtGroupKb(lim)}`
 }
 
 function fmtBytes(bytes) {
@@ -1478,11 +1532,17 @@ function mergeGroupSteps(items) {
   return out
 }
 
+function isGroupBloatFreezeRisk(g) {
+  return Boolean(g && g.items.length === 1 && g.lead?.groupBloat && g.lead?.freezeCheck?.state === 'unsafe')
+}
+
 function triageFindings(snap) {
   const groups = groupFindings(snap.findings)
   const autoItems = []
   const you = []
   const later = []
+  const freezeRooms = []
+  let freezeInsertAt = -1
   for (const g of groups) {
     if (g.autoBatchable) {
       for (const f of g.items) {
@@ -1494,11 +1554,30 @@ function triageFindings(snap) {
           ...(isCodexManagedMcpFinding(f) ? { muteId: f.id, muteName: String(f.fixAction).split(':')[1] } : {}),
         })
       }
+    } else if (isGroupBloatFreezeRisk(g)) {
+      if (freezeInsertAt < 0) freezeInsertAt = you.length
+      freezeRooms.push(g)
     } else if (g.severity === 'error') {
       you.push(g)
     } else {
       later.push(g)
     }
+  }
+  if (freezeRooms.length) {
+    freezeRooms.sort((a, b) => {
+      const sevDiff = (a.severity === 'error' ? 0 : 1) - (b.severity === 'error' ? 0 : 1)
+      if (sevDiff !== 0) return sevDiff
+      return (Number(b.lead?.metric?.currentKb) || 0) - (Number(a.lead?.metric?.currentKb) || 0)
+    })
+    const deck = {
+      kind: 'groupBloatDeck',
+      key: 'group-chat-bloat-freeze-deck',
+      severity: freezeRooms.some((r) => r.severity === 'error') ? 'error' : 'warning',
+      items: freezeRooms.flatMap((r) => r.items),
+      rooms: freezeRooms,
+      lead: freezeRooms[0].lead,
+    }
+    you.splice(freezeInsertAt >= 0 ? freezeInsertAt : you.length, 0, deck)
   }
   for (const a of snap.telemetry?.optimizer?.autoActions || []) {
     if (a.action === 'run_workspace_cleanup:auto') continue
@@ -1649,43 +1728,194 @@ function renderAutoTier(tri, dismissedCount) {
   )
 }
 
-function renderGroupBloat(f) {
+const GROUP_MOBILE_LIMIT_KB = 4096
+
+function renderGroupBloatCopyButtons(g) {
+  const dict = t()
+  const cmds = copyCommandsOf(g)
+  if (!cmds.length) return []
+  const ordered = [...cmds].sort((a, b) => {
+    const aMove = String(a.id || '').endsWith(':move-schedules') ? 0 : 1
+    const bMove = String(b.id || '').endsWith(':move-schedules') ? 0 : 1
+    return aMove - bMove
+  })
+  return ordered.map((cmd) => {
+    const isMoveAll = String(cmd.id || '').endsWith(':move-schedules')
+    const fullLabel = cmd.label || dict.cmdCopied
+    const attrs = {
+      type: 'button',
+      class: isMoveAll ? 'btn btn-primary' : 'btn',
+      'data-copy-cmd': cmd.text,
+    }
+    if (cmd.id) attrs['data-copy-id'] = cmd.id
+    if (fullLabel) attrs.title = fullLabel
+    return element('button', attrs, fullLabel)
+  })
+}
+
+function renderGroupBloatScreenBar(f) {
   const dict = t()
   const gb = f && f.groupBloat
+  if (!gb) return ''
+  const cur = Number(gb.firstKb)
+  const proj = Number(gb.projectedKb)
+  if (!(cur > 0 && proj > 0)) return ''
+  const state = f.freezeCheck?.state || 'unknown'
+  const isUnsafe = state === 'unsafe'
+  let badgeText = ''
+  if (isUnsafe) {
+    if (gb.existingOverflow) badgeText = dict.groupBloatScreenAlreadyOver
+    else if (proj >= GROUP_MOBILE_LIMIT_KB) badgeText = dict.groupBloatScreenOver((proj / GROUP_MOBILE_LIMIT_KB).toFixed(1))
+    else badgeText = dict.groupBloatScreenNear
+  } else if (state === 'safe') {
+    badgeText = dict.groupBloatScreenSafe
+  }
+  return element('div', { class: `gb-screen-strip${isUnsafe ? ' is-unsafe' : ' is-safe'}` },
+    element('div', { class: 'gb-screen-main' },
+      element('span', { class: 'gb-screen-lbl' }, dict.groupBloatScreenLabel),
+      element('span', { class: 'gb-screen-val' },
+        element('span', { class: 'gb-screen-from' }, fmtGroupKb(cur)),
+        element('span', { class: 'gb-screen-arrow', 'aria-hidden': 'true' }, '→'),
+        element('strong', { class: 'gb-screen-to' }, fmtGroupKb(proj)),
+      ),
+    ),
+    badgeText ? element('span', { class: 'gb-screen-badge' }, badgeText) : '',
+  )
+}
+
+function renderGroupBloatRoomCard(g, snap, { inDeck = false } = {}) {
+  const dict = t()
+  const f = g.lead
+  const gb = f && f.groupBloat
   if (!gb || !Array.isArray(gb.members) || !gb.members.length) return ''
-  const screen =
-    Number(gb.firstKb) > 0 && Number(gb.projectedKb) > 0
-      ? element('p', { class: 'tri-hint is-screen' }, dict.groupBloatScreen(fmtGroupKb(gb.firstKb), fmtGroupKb(gb.projectedKb)))
-      : ''
-  const members = element('ul', { class: 'tri-rows group-bloat-members' },
+  const isOpen = openMoreKeys.has(g.key)
+  const isErrRoom = Number(gb.errorCount) > 0 || f.severity === 'error'
+  const seatPills = [
+    Number(gb.errorCount) > 0
+      ? element('span', { class: 'gb-seat-pill is-err' }, dict.groupBloatSeatErr(Number(gb.errorCount)))
+      : '',
+    Number(gb.warningCount) > 0
+      ? element('span', { class: 'gb-seat-pill is-warn' }, dict.groupBloatSeatWarn(Number(gb.warningCount)))
+      : '',
+  ].filter(Boolean)
+
+  const roomHead = element('div', { class: 'gb-room-head' },
+    element('div', { class: 'gb-room-title-group' },
+      element('h4', { class: 'gb-room-name' }, gb.groupName || f.title),
+      gb.threadName ? element('span', { class: 'gb-thread-tag' }, `/ ${gb.threadName}`) : '',
+      seatPills.length ? element('span', { class: 'gb-seat-pills' }, seatPills) : '',
+    ),
+    renderDismissButton(g),
+  )
+
+  const screenBar = renderGroupBloatScreenBar(f)
+
+  const members = element('ul', { class: 'gb-members group-bloat-members' },
     gb.members.map((mem) => {
       const isErr = mem.status === 'error'
-      const bits = [fmtGroupKb(mem.kb), dict.groupBloatItems(Number(mem.items) || 0)]
-      if (Number(mem.blobPct) >= 30) bits.push(dict.groupBloatToolPct(Number(mem.blobPct)))
-      return element('li', { class: 'tri-row' },
-        element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
-        element('span', { class: 'tri-row-text' }, `${mem.botName} · ${mem.agent} · ${bits.join(' · ')}`),
+      const limitKb = isErr ? Number(mem.errKb) : Number(mem.warnKb)
+      const pct = Number(mem.blobPct) || 0
+      const pctTone = pct >= 50 ? 'is-high' : pct >= 20 ? 'is-mid' : 'is-low'
+      const itemsCount = Number(mem.items) || 0
+      return element('li', { class: `gb-member-row${isErr ? ' is-err' : ' is-warn'}` },
+        element('div', { class: 'gb-mem-ident' },
+          element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
+          element('span', { class: 'gb-mem-name' }, mem.botName),
+          mem.agent ? element('span', { class: 'gb-mem-agent mono' }, mem.agent) : '',
+        ),
+        element('div', { class: 'gb-mem-metrics' },
+          element('span', { class: 'gb-mem-size-group' },
+            element('span', { class: 'gb-mem-ratio' }, fmtGroupRatio(mem.kb, limitKb)),
+            itemsCount > 0 ? element('span', { class: 'gb-mem-items' }, dict.groupBloatItems(itemsCount)) : '',
+          ),
+          pct > 0
+            ? element('span', { class: `gb-mem-pct ${pctTone}` }, dict.groupBloatToolPct(pct))
+            : '',
+        ),
       )
     }),
   )
+
   const autos = Array.isArray(gb.automations) ? gb.automations : []
-  const sep = currentLang === 'en' ? ', ' : '、'
-  const autoNote = autos.length
-    ? element('p', { class: 'tri-hint is-auto-mine' },
-      dict.groupBloatAutoMine(autos.map((a) => `${a.name} (${a.shortId})`).join(sep)),
+  const scheduleBox = autos.length
+    ? element('div', { class: 'gb-schedule-box is-auto-mine' },
+      element('div', { class: 'gb-schedule-head' },
+        element('i', { class: 'gb-schedule-dot', 'aria-hidden': 'true' }),
+        element('span', { class: 'gb-schedule-title' }, dict.groupBloatAutoMineTitle(autos.length)),
+      ),
+      element('ul', { class: 'gb-schedule-list' },
+        autos.map((a) =>
+          element('li', { class: 'gb-schedule-item' },
+            element('span', { class: 'gb-schedule-name' }, a.name),
+            element('code', { class: 'gb-schedule-id mono' }, a.shortId),
+          ),
+        ),
+      ),
+      element('p', { class: 'gb-schedule-sub' }, dict.groupBloatAutoMineHint(autos.length)),
     )
-    : element('p', { class: 'tri-hint is-muted' }, dict.groupBloatAutoNone)
-  return element('div', { class: 'group-bloat-panel' }, screen, members, autoNote)
+    : element('div', { class: 'gb-schedule-box is-zero' },
+      element('i', { class: 'gb-schedule-dot', 'aria-hidden': 'true' }),
+      element('span', { class: 'gb-schedule-zero-txt' }, dict.groupBloatAutoNone),
+    )
+
+  const softHint = !inDeck && f.hint && f.freezeCheck?.state !== 'unsafe'
+    ? element('p', { class: 'gb-soft-hint' }, f.hint)
+    : ''
+
+  const fixBtn = f.fixable && f.fixAction ? renderFixButton(f) : ''
+  const copyBtns = renderGroupBloatCopyButtons(g)
+  const moreToggle = element('button', {
+    type: 'button',
+    class: 'tri-more-btn is-gb-more',
+    'data-toggle-more': g.key,
+    'aria-expanded': isOpen ? 'true' : 'false',
+  }, dict.more)
+
+  const actionRow = element('div', { class: 'tri-action-row gb-room-actions' },
+    element('div', { class: 'tri-quick-actions group-bloat-actions' }, fixBtn, ...copyBtns),
+    moreToggle,
+  )
+
+  return element('section', {
+    class: `gb-room-card ${isErrRoom ? 'is-err' : 'is-warn'}${inDeck ? ' is-in-deck' : ' is-standalone'}`,
+    'data-dim': f.dimension || '',
+    'data-finding-id': f.id || '',
+  },
+    roomHead,
+    screenBar,
+    members,
+    scheduleBox,
+    softHint,
+    actionRow,
+    renderFixFailHint(f),
+    renderDetails(g, snap, dict.more, isOpen, true),
+  )
 }
 
-function renderGroupBloatActionRow(g) {
-  const f = g.lead
-  if (!f || !f.groupBloat) return ''
-  const fixBtn = f.fixable && f.fixAction ? renderFixButton(f) : ''
-  const copyBtns = renderCopyButtons(g, true)
-  if (!fixBtn && !copyBtns.length) return ''
-  return element('div', { class: 'tri-action-row' },
-    element('div', { class: 'tri-quick-actions group-bloat-actions' }, fixBtn, ...copyBtns),
+function renderGroupBloatFreezeDeck(deck, snap) {
+  const dict = t()
+  const rooms = deck.rooms || []
+  const errSeats = rooms.reduce((sum, r) => sum + (Number(r.lead?.groupBloat?.errorCount) || 0), 0)
+  const warnSeats = rooms.reduce((sum, r) => sum + (Number(r.lead?.groupBloat?.warningCount) || 0), 0)
+  const anyHasAuto = rooms.some((r) => Array.isArray(r.lead?.groupBloat?.automations) && r.lead.groupBloat.automations.length > 0)
+  const metaText = dict.groupBloatDeckMeta(rooms.length, errSeats, warnSeats)
+  const banPath = anyHasAuto ? dict.groupBloatBanPathWithAuto : dict.groupBloatBanPathNoAuto
+
+  return element('article', {
+    class: `tri-card is-you gb-deck${deck.severity === 'warning' ? ' is-warn-deck' : ''}`,
+    'data-dim': deck.lead?.dimension || 'home_chat_bloat',
+  },
+    element('div', { class: 'gb-deck-head' },
+      element('h3', { class: 'tri-title' }, dict.groupBloatDeckTitle),
+      metaText ? element('span', { class: 'gb-deck-meta' }, metaText) : '',
+    ),
+    element('div', { class: 'tri-hint is-ban gb-ban-banner', role: 'note' },
+      element('p', { class: 'gb-ban-lead' }, dict.groupBloatBanLead),
+      element('p', { class: 'gb-ban-path' }, banPath),
+    ),
+    element('div', { class: 'gb-room-stack' },
+      rooms.map((r) => renderGroupBloatRoomCard(r, snap, { inDeck: true })),
+    ),
   )
 }
 
@@ -1780,8 +2010,9 @@ function renderDetails(g, snap, label, openByDefault, hasInlineTrigger = false) 
   const failHint = consult.consultFailMsg
     ? element('span', { class: 'finding-fail-hint' }, dict.lastConsultFailed(consult.consultFailMsg))
     : ''
+  const hasFrontCopyButtons = hasFrontHandoffButtons(g) || Boolean(g.lead?.groupBloat)
   const buttons = [
-    hasFrontHandoffButtons(g) ? [] : renderCopyButtons(g),
+    hasFrontCopyButtons ? [] : renderCopyButtons(g),
     steps.length > 1 ? element('button', { type: 'button', class: 'btn', 'data-copy-steps': g.key }, dict.copySteps) : '',
     issueDraft ? element('button', { type: 'button', class: 'btn', 'data-copy-issue': g.key }, dict.copyIssue) : '',
     consult.actionNodes,
@@ -1830,6 +2061,14 @@ function renderLostReply(g) {
 }
 
 function renderYouCard(g, snap) {
+  if (g.kind === 'groupBloatDeck') {
+    return renderGroupBloatFreezeDeck(g, snap)
+  }
+  if (g.items.length === 1 && g.lead?.groupBloat) {
+    return element('article', { class: 'tri-card is-you gb-single-shell', 'data-dim': g.lead.dimension || '' },
+      renderGroupBloatRoomCard(g, snap, { inDeck: false }),
+    )
+  }
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
   const m = g.items.length === 1 ? g.lead.metric : null
@@ -1840,21 +2079,17 @@ function renderYouCard(g, snap) {
       )
       : ''
   const frontHandoff = hasFrontHandoffButtons(g)
-  const isGroupBloat = Boolean(g.lead.groupBloat)
-  const banHint = isGroupBloat && g.lead.freezeCheck?.state === 'unsafe'
   return element('article', { class: 'tri-card is-you', 'data-dim': g.lead.dimension || '' },
     element('div', { class: 'tri-card-top' },
       element('h3', { class: 'tri-title' }, groupTitleOf(g)),
       renderDismissButton(g),
     ),
-    isGroupBloat ? '' : quotaPill,
-    g.lead.hint ? element('p', { class: `tri-hint${banHint ? ' is-ban' : ''}` }, g.lead.hint) : '',
+    quotaPill,
+    g.lead.hint ? element('p', { class: 'tri-hint' }, g.lead.hint) : '',
     frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
-    isGroupBloat ? renderGroupBloatActionRow(g) : '',
     renderFixFailHint(g.lead),
     g.items.length === 1 ? renderLostReply(g) : '',
     g.items.length > 1 ? renderRows(g, 4) : '',
-    isGroupBloat ? renderGroupBloat(g.lead) : '',
     renderDetails(g, snap, dict.more, isOpen, frontHandoff),
   )
 }
@@ -1880,6 +2115,11 @@ function renderLaterTier(tri, snap) {
       : ''
   const items = tri.later
     .map((g) => {
+      if (g.items.length === 1 && g.lead?.groupBloat) {
+        return element('div', { class: 'tri-later-item is-gb-later', 'data-dim': g.lead.dimension || '' },
+          renderGroupBloatRoomCard(g, snap, { inDeck: false }),
+        )
+      }
       const isOpen = openMoreKeys.has(g.key)
       const oneLine = g.lead.hint || g.lead.summary || ''
       const frontHandoff = hasFrontHandoffButtons(g)
@@ -1891,11 +2131,9 @@ function renderLaterTier(tri, snap) {
         ),
         oneLine ? element('p', { class: 'tri-hint is-muted' }, oneLine) : '',
         frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
-        g.lead.groupBloat ? renderGroupBloatActionRow(g) : '',
         renderFixFailHint(g.lead),
         g.items.length === 1 ? renderLostReply(g) : '',
         g.items.length > 1 ? renderRows(g, 4) : '',
-        g.lead.groupBloat ? renderGroupBloat(g.lead) : '',
         renderDetails(g, snap, dict.more, isOpen, frontHandoff),
       )
     })
@@ -4056,8 +4294,10 @@ $('findingsBody')?.addEventListener('click', (e) => {
     if (willOpen) openMoreKeys.add(key)
     else openMoreKeys.delete(key)
     toggleMoreBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false')
-    toggleMoreBtn.textContent = `${t().more} ${willOpen ? '▴' : '▾'}`
-    const card = toggleMoreBtn.closest('.tri-card, .tri-later-item')
+    if (!toggleMoreBtn.classList.contains('is-gb-more')) {
+      toggleMoreBtn.textContent = `${t().more} ${willOpen ? '▴' : '▾'}`
+    }
+    const card = toggleMoreBtn.closest('.gb-room-card, .tri-card, .tri-later-item')
     const details = card?.querySelector('details.tri-more')
     if (details) details.open = willOpen
     return

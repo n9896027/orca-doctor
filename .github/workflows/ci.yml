@@ -92,8 +92,8 @@ jobs:
           set -euo pipefail
           status=0
           orca plugin test . | tee "$RUNNER_TEMP/plugin.tap" || status=$?
-          python3 scripts/check_test_counts.py tap "$RUNNER_TEMP/plugin.tap" --expected 66 \
-            --identity-sha256 189717ca8ee60a2ff10b56dc66d0ae27bb5fd2d36cc86cfd038b70c95c3a1a27
+          python3 scripts/check_test_counts.py tap "$RUNNER_TEMP/plugin.tap" --expected 67 \
+            --identity-sha256 cb79a91cdd3df442628f5f4dd525a0255273c666d56d105877d97c7674616d19
           exit "$status"
 
       - name: Validate manifest rules, assets & privacy boundaries

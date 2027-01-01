@@ -1970,6 +1970,9 @@ def _check_active_group_member_bloat(
                 if not isinstance(auto, dict) or not auto.get("enabled"):
                     continue
                 bot_cfg = auto.get("bot") if isinstance(auto.get("bot"), dict) else {}
+                runs_in = str(bot_cfg.get("runsIn") or "").strip().lower()
+                if runs_in and runs_in != "chat" and not runs_in.startswith("chat:"):
+                    continue
                 chat_cfg = bot_cfg.get("chat") if isinstance(bot_cfg.get("chat"), dict) else {}
                 auto_sid = str(chat_cfg.get("sessionId") or "").strip()
                 if not auto_sid.startswith("bot-group-member-"):
@@ -2077,7 +2080,7 @@ def _check_active_group_member_bloat(
                 safe_bname = redact_text(m["bot_name"])
                 sid_short = _short_group_session_id(m["session_id"])
                 blob_pct = _blob_pct(m["bytes"], m["blob_bytes"])
-                if blob_pct >= 30:
+                if blob_pct > 0:
                     blob_note_zh = f"，工具占 {blob_pct}%"
                     blob_note_en = f", tools {blob_pct}%"
                 elif m["blob_kb"] > 0:
@@ -2116,14 +2119,20 @@ def _check_active_group_member_bloat(
             if autos:
                 auto_names_zh = "、".join(f"{a['name']}（{a['shortId']}）" for a in autos)
                 auto_note_zh = (
-                    f"⚠ 群内定时 {len(autos)} 条：{auto_names_zh} —— 直接删旧群会断流；"
+                    f"群内定时 {len(autos)} 条：{auto_names_zh} —— 直接删旧群会断流；"
                     f"只改绑新群 7 天后仍会复发，需先迁移运行位置。"
                 )
                 auto_names_en = ", ".join(f'{a["name"]} ({a["shortId"]})' for a in autos)
-                auto_note_en = (
-                    f"{len(autos)} in-group schedule(s): {auto_names_en} — deleting the old group breaks them, "
-                    f"and rebinding alone regrows the bloat after 7 days; move their run location first."
-                )
+                if len(autos) == 1:
+                    auto_note_en = (
+                        f"1 in-group schedule: {auto_names_en} — deleting the old group breaks it, "
+                        f"and rebinding alone regrows the bloat after 7 days; move its run location first."
+                    )
+                else:
+                    auto_note_en = (
+                        f"{len(autos)} in-group schedules: {auto_names_en} — deleting the old group breaks them, "
+                        f"and rebinding alone regrows the bloat after 7 days; move their run locations first."
+                    )
             else:
                 auto_note_zh = "0 群内定时 · 成员直接在群座位执行重工具堆积。"
                 auto_note_en = "0 in-group schedules · members pile heavy tool work directly in the group seats."
@@ -2162,6 +2171,10 @@ def _check_active_group_member_bloat(
                         f"frozen snapshots already fill the Mobile first screen ({_fmt_group_size_kb(cur_kb)}); "
                         f"removing more adds to them"
                     )
+                    why_en_cap = (
+                        f"Frozen snapshots already fill the Mobile first screen ({_fmt_group_size_kb(cur_kb)}); "
+                        f"removing more adds to them"
+                    )
                 else:
                     why_zh = (
                         f"移出会冻结成员的工具记录进群消息，预估手机首屏从 {_fmt_group_size_kb(cur_kb)} 涨到约 {_fmt_group_size_kb(proj_kb)}"
@@ -2170,14 +2183,27 @@ def _check_active_group_member_bloat(
                         f"removal freezes members' tool records into group messages: Mobile first screen "
                         f"{_fmt_group_size_kb(cur_kb)} → about {_fmt_group_size_kb(proj_kb)}"
                     )
+                    why_en_cap = (
+                        f"Removal freezes members' tool records into group messages: Mobile first screen "
+                        f"{_fmt_group_size_kb(cur_kb)} → about {_fmt_group_size_kb(proj_kb)}"
+                    )
+                path_zh = (
+                    "先迁走群内定时 → 建新群拉同批 Bot → 整组删旧群。"
+                    if autos
+                    else "建新群拉同批 Bot → 新群验证正常 → 整组删旧群。"
+                )
+                path_en = (
+                    "move in-group schedules first → create a new group with the same bots → delete the old group as a whole."
+                    if autos
+                    else "create a new group with the same bots → verify replies → delete the old group as a whole."
+                )
                 ban_zh = (
                     f"别移出单个 Bot：{why_zh}（手机端上限约 {_fmt_group_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}）。"
-                    f"正确做法：先迁走群内定时 → 建新群拉同批 Bot → 整组删旧群。"
+                    f"正确做法：{path_zh}"
                 )
                 ban_en = (
-                    f"Do not remove a single bot: {why_en} (Mobile limit about "
-                    f"{_fmt_group_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}). Correct path: move in-group schedules "
-                    f"first, create a new group with the same bots, then delete the old group as a whole."
+                    f"Do not remove a single bot: {why_en} (Mobile limit ~"
+                    f"{_fmt_group_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}). Safe path: {path_en}"
                 )
                 hint = tr(lang, ban_zh, ban_en)
                 steps = [
@@ -2208,7 +2234,7 @@ def _check_active_group_member_bloat(
                     ]
                 )
                 evidence = tr(lang, f"{scope_zh}：{base_zh}。{why_zh}。{auto_note_zh}",
-                              f'{scope_en}: {base_en}. {why_en}. {auto_note_en}')
+                              f'{scope_en}: {base_en}. {why_en_cap}. {auto_note_en}')
                 group_key_base = "group-chat-bloat-freeze-risk"
                 group_title = tr(
                     lang,
@@ -2270,11 +2296,15 @@ def _check_active_group_member_bloat(
             swap_lines_en = [f'Group "{safe_gname}" swap list' + (f' · thread "{safe_tname}"' if safe_tname else ""),
                              f"Members: {member_names_en}"]
             if autos:
-                swap_lines_zh.append("需先解绑群内定时：" + "、".join(f"{a['name']}（{a['shortId']}）" for a in autos))
-                swap_lines_en.append("Unbind first: " + ", ".join(f'{a["name"]} ({a["shortId"]})' for a in autos))
+                swap_lines_zh.append(f"需先解绑群内定时（{len(autos)} 条）：")
+                swap_lines_en.append(
+                    f"Unbind in-group schedule first ({len(autos)}):"
+                    if len(autos) == 1
+                    else f"Unbind in-group schedules first ({len(autos)}):"
+                )
                 for a in autos:
-                    swap_lines_zh.append(f"   · {a['name']}（{a['shortId']}）→ orca automations edit {a['id']} --runs-in new")
-                    swap_lines_en.append(f'   · {a["name"]} ({a["shortId"]}) → orca automations edit {a["id"]} --runs-in new')
+                    swap_lines_zh.append(f"  · {a['name']}（{a['shortId']}）→ orca automations edit {a['id']} --runs-in new")
+                    swap_lines_en.append(f'  · {a["name"]} ({a["shortId"]}) → orca automations edit {a["id"]} --runs-in new')
             swap_lines_zh.extend(
                 [
                     "1. 新建群组并拉入以上全部成员 Bot",
@@ -2355,6 +2385,7 @@ def _check_active_group_member_bloat(
                         "warningCount": len(warn_ms),
                         "firstKb": plan.get("firstKb"),
                         "projectedKb": plan.get("projectedKb"),
+                        "existingOverflow": bool(plan.get("existingOverflow")),
                         "members": member_rows,
                         "automations": autos,
                     },
@@ -2380,7 +2411,7 @@ def _check_active_group_member_bloat(
             scope_zh = f"群聊「{safe_gname}」子话题「{safe_tname}」" if safe_tname else f"群聊「{safe_gname}」"
             scope_en = f'Group "{safe_gname}" thread "{safe_tname}"' if safe_tname else f'Group "{safe_gname}"'
             blob_pct = _blob_pct(m["bytes"], m["blob_bytes"])
-            blob_suffix = f", tools {blob_pct}%" if blob_pct >= 30 else (
+            blob_suffix = f", tools {blob_pct}%" if blob_pct > 0 else (
                 f", blob {_fmt_group_size_kb(m['blob_kb'])}" if m["blob_kb"] > 0 else ""
             )
             details.append(
@@ -8334,23 +8365,36 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         bound_sid = str(chat_cfg.get("sessionId") or "").strip()
         if not bound_sid.startswith("bot-group-member-"):
             return unverified()
-        if str(bot_cfg.get("runsIn") or "").strip() == "new":
+        if str(bot_cfg.get("runsIn") or "").strip().lower() == "new":
             return {
                 "ok": True,
                 "action": action,
                 "message": tr(lang, "该自动化的运行位置已在新会话，无需迁移", "This automation already runs in a new session"),
             }
         cmd = [paths.orca_bin, "automations", "edit", target, "--runs-in", "new", "--json"]
-        rc, _, ed_err = _run_cmd(cmd, timeout=12)
-        if rc != 0:
+        rc, ed_out, ed_err = _run_cmd(cmd, timeout=12)
+        envelope_err = ""
+        if rc == 0 and ed_out.strip():
+            try:
+                parsed = json.loads(ed_out)
+                if isinstance(parsed, dict) and parsed.get("ok") is False:
+                    err_obj = parsed.get("error")
+                    if isinstance(err_obj, dict):
+                        envelope_err = str(err_obj.get("message") or err_obj.get("code") or "request rejected")
+                    else:
+                        envelope_err = str(err_obj or "request rejected")
+            except ValueError:
+                pass
+        if rc != 0 or envelope_err:
+            reason = redact_text(envelope_err or ed_err or f"exit {rc}")
             return {
                 "ok": False,
                 "action": action,
                 "message": tr(
                     lang,
-                    f"迁移运行位置失败: {redact_text(ed_err)}（可重试，或手动执行 orca automations edit {target[:8]}… --runs-in new）",
-                    f"Failed to move the run location: {redact_text(ed_err)} (retry, or run "
-                    f"orca automations edit {target[:8]}… --runs-in new manually)",
+                    f"迁移运行位置失败：{reason}（可重试，或手动执行 orca automations edit {target} --runs-in new）",
+                    f"Failed to move run location: {reason} (retry, or run "
+                    f"orca automations edit {target} --runs-in new manually)",
                 ),
             }
         return {

@@ -49,6 +49,7 @@ export interface DoctorGroupBloat {
   warningCount: number
   firstKb?: number | null
   projectedKb?: number | null
+  existingOverflow?: boolean
   members: DoctorGroupBloatMember[]
   automations: DoctorGroupBloatSchedule[]
 }

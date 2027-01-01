@@ -2327,9 +2327,10 @@ class TestOrcaDoctorCli(unittest.TestCase):
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "unsafe")
             self.assertTrue(f["groupKey"].startswith("group-chat-bloat-freeze-risk"))
-            # Exactly one red do-not-remove instruction, on the card hint
+            # Exactly one red do-not-remove instruction, on the card hint; 0-schedule room omits schedule migration
             self.assertEqual(f["hint"].count("别移出单个 Bot"), 1)
-            self.assertIn("先迁走群内定时", f["hint"])
+            self.assertNotIn("先迁走群内定时", f["hint"])
+            self.assertIn("建新群拉同批 Bot", f["hint"])
             self.assertGreaterEqual(f["freezeCheck"]["projectedKb"], cli.GROUP_FREEZE_SAFE_LAST40_KB)
             joined = "\n".join(f["steps"])
             self.assertIn("别移出", joined)
@@ -2429,6 +2430,12 @@ class TestOrcaDoctorCli(unittest.TestCase):
                         "bot": {"runsIn": "chat", "chat": {"sessionId": "bot-group-member-multi-0003"}},
                     },
                     {
+                        "id": "77777777-1111-4d24-87e5-331ed2c950a4",
+                        "name": "Already moved off group",
+                        "enabled": True,
+                        "bot": {"runsIn": "new", "chat": {"sessionId": "bot-group-member-tool-0001"}},
+                    },
+                    {
                         "id": "99999999-1111-4d24-87e5-331ed2c950a4",
                         "name": "Disabled one",
                         "enabled": False,
@@ -2506,6 +2513,11 @@ class TestOrcaDoctorCli(unittest.TestCase):
             plain_swap_en = next(f for f in findings_en if f["groupBloat"]["groupName"] == "Plain Room")["copyCommands"][0]["text"]
             self.assertIn("2. Verify replies in the new group\n", plain_swap_en)
             self.assertNotIn("schedules", plain_swap_en)
+            sched_en = next(f for f in findings_en if f["groupBloat"]["groupName"] == "Schedule Room")
+            self.assertIn("1 in-group schedule:", sched_en["evidence"])
+            self.assertNotIn("schedule(s)", sched_en["evidence"])
+            multi_en = next(f for f in findings_en if f["groupBloat"]["groupName"] == "Multi Room")
+            self.assertIn("2 in-group schedules:", multi_en["evidence"])
 
             serialized = json.dumps(findings, ensure_ascii=False)
             self.assertNotIn("TOOL_SECRET", serialized)
@@ -2575,12 +2587,20 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertIn("已在新会话", res["message"])
 
-            # Edit failure keeps the card actionable with a retry hint
+            # Edit failure keeps the card actionable with the full command and no truncated ellipsis
             with mock.patch.object(cli, "_run_orca_json", side_effect=show_fake(bound_auto)), \
                  mock.patch.object(cli, "_run_cmd", return_value=(1, "", "boom")):
                 res = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="zh")
             self.assertFalse(res["ok"])
-            self.assertIn("--runs-in new", res["message"])
+            self.assertIn(f"orca automations edit {aid} --runs-in new", res["message"])
+
+            # JSON envelope {"ok": false} also fails closed even when rc == 0
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_fake(bound_auto)), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(0, '{"ok": false, "error": {"message": "denied"}}', "")):
+                res = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="en")
+            self.assertFalse(res["ok"])
+            self.assertIn("denied", res["message"])
+            self.assertIn(f"orca automations edit {aid} --runs-in new", res["message"])
 
     def test_cli_strictly_readonly_for_orca_sqlite(self) -> None:
         src_path = Path(cli.__file__)
