@@ -14,8 +14,11 @@ import {
   deactivate,
   defaultRunClipboardCli,
   HANDOFF_MD_PROMPTS,
+  isAllowedGroupAutomationMoveAction,
+  isAllowedSmartHealAction,
   isDismissibleFinding,
   MAX_CLIPBOARD_TEXT_BYTES,
+  MAX_SMART_HEAL_ACTIONS,
   normalizeCodexMcpHealed,
   normalizeDismissedMap,
   ROTATED_REOPEN_DELTA_BYTES,
@@ -1039,11 +1042,29 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
     id: 'group-chat-bloat-grp00001-alpha-bot',
     dimension: 'home_chat_bloat',
     severity: 'error' as const,
-    title: '群聊「测试群」alpha-bot 会话严重膨胀 (4200.0 KB)',
-    evidence: 'session=bot-group-member-demo0001, items=3200, bytes=4300800 (阈值 3500 KB), 请移出再加回刷新',
+    title: '群聊「测试群」成员会话膨胀 · 严重 1 席',
+    evidence: 'session=bot-group-member-demo0001, items=3200, bytes=4300800 (阈值 3.50 MB), 请移出再加回刷新',
     fixable: false,
     fixAction: null,
     fixLabel: null,
+    groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-grp00001',
+    groupBloat: {
+      groupName: '测试群',
+      scope: 'group',
+      threadName: null,
+      flaggedCount: 1,
+      totalMembers: 5,
+      errorCount: 1,
+      warningCount: 0,
+      firstKb: 187,
+      projectedKb: 10650,
+      members: [{
+        botName: 'alpha-bot', agent: 'antigravity', sessionId: 'bot-group-member-demo0001',
+        status: 'error', kb: 4200.0, items: 3200, blobKb: 1100.0, blobPct: 21, warnKb: 1500, errKb: 3500,
+      }],
+      automations: [],
+    },
+    copyCommands: [{ id: 'group-chat-bloat-grp00001:swap-list', label: '复制换群清单', text: '群「测试群」换群清单' }],
   }
   const snap = makeSnapshot({
     status: 'error',
@@ -1105,6 +1126,10 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
   assert.equal(res.summary.totalDimensions, 7)
   assert.equal(res.telemetry?.groupChats?.length, 1)
   assert.equal(res.telemetry?.groupChats?.[0]?.kb, 4200.0)
+  // v1.9.1: the aggregated per-room groupBloat payload survives the worker pipeline untouched
+  assert.equal(res.findings?.[0]?.groupBloat?.members?.[0]?.botName, 'alpha-bot')
+  assert.equal(res.findings?.[0]?.groupBloat?.members?.[0]?.blobPct, 21)
+  assert.equal(res.findings?.[0]?.copyCommands?.[0]?.label, '复制换群清单')
 
   const c1 = await activeWorker.request('doctor.consult', {
     symptom: groupFinding.title,
@@ -1121,6 +1146,307 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
   assert.equal(c2.ok, true)
   assert.equal(c2.alreadyDispatched, true)
   assert.equal(cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length, sendsBefore)
+})
+
+test('panel renders minimal smart group bloat card in default view and keeps full diagnostics inside details drawer', () => {
+  const errUnsafeFinding = {
+    id: 'group-chat-bloat-grp00001',
+    dimension: 'home_chat_bloat',
+    severity: 'error' as const,
+    title: '群聊「测试群」成员会话膨胀 · 严重 1 席',
+    evidence: '群聊「测试群」：alpha-bot（pi）严重 4.20 MB / 3200 条，工具占 70%。',
+    fixable: true,
+    fixAction: 'move_automation_runs_in:05a2b06d-5981-4d24-87e5-331ed2c950a4',
+    fixLabel: '迁走群内定时',
+    groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-grp00001',
+    groupTitle: 'Bot 群聊会话过大（别移出，会撑爆手机端）',
+    summary: '测试群 · 严重 1 席',
+    hint: '别移出单个 Bot：移出会冻结工具快照撑爆手机端首屏。',
+    steps: ['群聊「测试群」：别移出超标成员（严重 1 席）'],
+    metric: { currentKb: 4200, limitKb: 3500 },
+    freezeCheck: { state: 'unsafe' as const, firstKb: 187, projectedKb: 10650 },
+    groupBloat: {
+      groupName: '测试群',
+      scope: 'group' as const,
+      threadName: null,
+      flaggedCount: 1,
+      totalMembers: 3,
+      memberNames: ['alpha-bot', 'helper-a', 'helper-b'],
+      errorCount: 1,
+      warningCount: 0,
+      firstKb: 187,
+      projectedKb: 10650,
+      members: [{
+        botName: 'alpha-bot', agent: 'pi', sessionId: 'bot-group-member-demo0001',
+        status: 'error' as const, kb: 4200, items: 3200, blobKb: 2900, blobPct: 70, warnKb: 800, errKb: 1800,
+      }],
+      automations: [{ id: '05a2b06d-5981-4d24-87e5-331ed2c950a4', shortId: '05a2b06d', name: '每日 09:05 早报' }],
+    },
+    copyCommands: [{ id: 'group-chat-bloat-grp00001:swap-list', label: '复制换群名单', text: '【测试群】新建群拉 3 人：alpha-bot、helper-a、helper-b' }],
+  }
+  const warnUnsafeFinding = {
+    ...errUnsafeFinding,
+    id: 'group-chat-bloat-grp00002',
+    severity: 'warning' as const,
+    title: '群聊「高频群」成员会话膨胀 · 偏高 2 席',
+    summary: '高频群 · 偏高 2 席',
+    groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-grp00002',
+    fixable: false,
+    fixAction: null,
+    fixLabel: null,
+    metric: { currentKb: 1770, limitKb: 1500 },
+    freezeCheck: { state: 'unsafe' as const, firstKb: 88, projectedKb: 6270 },
+    groupBloat: {
+      groupName: '高频群',
+      scope: 'group' as const,
+      threadName: null,
+      flaggedCount: 2,
+      totalMembers: 4,
+      memberNames: ['delta-pi', 'gamma-bot', 'helper-c', 'helper-d'],
+      errorCount: 0,
+      warningCount: 2,
+      firstKb: 88,
+      projectedKb: 6270,
+      members: [
+        {
+          botName: 'gamma-bot', agent: 'grok', sessionId: 'bot-group-member-demo0002',
+          status: 'warning' as const, kb: 1768.4, items: 1157, blobKb: 1250.9, blobPct: 71, warnKb: 1500, errKb: 3500,
+        },
+        {
+          botName: 'delta-pi', agent: 'pi', sessionId: 'bot-group-member-demo0003',
+          status: 'warning' as const, kb: 1103.5, items: 697, blobKb: 303.6, blobPct: 28, warnKb: 800, errKb: 1800,
+        },
+      ],
+      automations: [],
+    },
+    copyCommands: [{ id: 'group-chat-bloat-grp00002:swap-list', label: '复制换群名单', text: '【高频群】新建群拉 4 人：delta-pi、gamma-bot、helper-c、helper-d' }],
+  }
+  const snap = { ...makeSnapshot(), findings: [errUnsafeFinding, warnUnsafeFinding] }
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  runInContext(`snapshot = ${JSON.stringify(snap)}; renderFindings(snapshot)`, ctx)
+  const html = els.findingsBody.innerHTML
+  const [surfaceHtml, drawerHtml] = html.split('<details class="gb-details-drawer"')
+  assert.ok(surfaceHtml && drawerHtml)
+  const surfaceText = surfaceHtml.replace(/<[^>]+>/g, ' ')
+  // Default visible surface stays clean & plain-language: zero engineer jargon in main view
+  assert.ok(surfaceText.includes('2 个群聊快撑爆手机端'))
+  assert.ok(surfaceText.includes('别单独移出成员（会卡死手机端），建新群替换即可'))
+  assert.ok(surfaceText.includes('需先迁 1 个定时，再换新群'))
+  assert.ok(surfaceText.includes('2 席偏高，可直接换新群'))
+  assert.ok(surfaceText.includes('全部忽略'))
+  assert.ok(!surfaceText.includes('187 KB'))
+  assert.ok(!surfaceText.includes('10.65 MB'))
+  assert.ok(!surfaceText.includes('05a2b06d'))
+  assert.ok(!surfaceText.includes('工具 70%'))
+  assert.ok(!surfaceText.includes('grok'))
+  assert.ok(!surfaceText.includes('antigravity'))
+  // State A adaptive primary + lightweight secondary + details trigger (unified member-list wording)
+  assert.ok(surfaceHtml.includes('一键迁定时并复制拉人名单'))
+  assert.ok(surfaceHtml.includes('data-gb-move-copy="move_automation_runs_in:05a2b06d-5981-4d24-87e5-331ed2c950a4"'))
+  assert.ok(surfaceHtml.includes('复制拉人名单'))
+  assert.ok(surfaceHtml.includes('查看细节'))
+  // Full technical evidence stays preserved inside collapsed details drawer
+  assert.ok(drawerHtml.includes('4.20 / 1.80 MB'))
+  assert.ok(drawerHtml.includes('工具 70%'))
+  assert.ok(drawerHtml.includes('1.77 / 1.50 MB'))
+  assert.ok(drawerHtml.includes('工具 71%'))
+  assert.ok(drawerHtml.includes('1.10 MB / 800 KB'))
+  assert.ok(drawerHtml.includes('工具 28%'))
+  assert.ok(drawerHtml.includes('187 KB'))
+  assert.ok(drawerHtml.includes('10.65 MB'))
+  assert.ok(drawerHtml.includes('超上限 2.6×'))
+  assert.ok(drawerHtml.includes('每日 09:05 早报'))
+  assert.ok(drawerHtml.includes('05a2b06d'))
+  assert.ok(drawerHtml.includes('0 群内定时'))
+  assert.ok(drawerHtml.includes('复制拉人名单'))
+  assert.ok(drawerHtml.includes('data-dismiss-ids="group-chat-bloat-grp00001"'))
+  assert.ok(drawerHtml.includes('data-dismiss-ids="group-chat-bloat-grp00002"'))
+  // Decimal-MB units only: no mixed MiB presentation
+  assert.ok(!html.includes('4.1 MiB'))
+  assert.ok(!html.includes('3.4 MiB'))
+})
+
+test('panel group bloat card switches cleanly between State A (multi-schedule batch) and State B (zero-schedule) and completes move-and-copy flow', async () => {
+  const zeroOnly = {
+    id: 'group-chat-bloat-zero0001',
+    dimension: 'home_chat_bloat',
+    severity: 'warning' as const,
+    title: 'Group "Zero Room" member sessions too large · 1 high',
+    evidence: 'Group "Zero Room": quiet-bot (grok) high 1.80 MB / 500 items, tools 44%.',
+    fixable: false,
+    fixAction: null,
+    fixLabel: null,
+    groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-zero0001',
+    groupTitle: 'Bot group sessions too large',
+    summary: 'Zero Room · 1 high',
+    hint: 'Do not remove a single bot.',
+    steps: ['Create a new group'],
+    metric: { currentKb: 1800, limitKb: 1500 },
+    freezeCheck: { state: 'unsafe' as const, firstKb: 95, projectedKb: 5120 },
+    groupBloat: {
+      groupName: 'Zero Room',
+      scope: 'group' as const,
+      threadName: null,
+      flaggedCount: 1,
+      totalMembers: 3,
+      memberNames: ['alpha', 'beta', 'quiet-bot'],
+      errorCount: 0,
+      warningCount: 1,
+      firstKb: 95,
+      projectedKb: 5120,
+      members: [{
+        botName: 'quiet-bot', agent: 'grok', sessionId: 'bot-group-member-zero0001',
+        status: 'warning' as const, kb: 1800, items: 500, blobKb: 792, blobPct: 44, warnKb: 1500, errKb: 3500,
+      }],
+      automations: [],
+    },
+    copyCommands: [{ id: 'group-chat-bloat-zero0001:swap-list', label: 'Copy swap list', text: '[Zero Room] New group (3 bots): alpha, beta, quiet-bot' }],
+  }
+  // State B (0 schedules): primary is Copy member list, secondary is Hand off to Bot, zero schedule chatter
+  const snapZero = { ...makeSnapshot(), findings: [zeroOnly] }
+  const { ctx: ctxZ, els: elsZ } = renderDoctorPanel('en-US', snapZero as unknown as Record<string, unknown>)
+  runInContext(`snapshot = ${JSON.stringify(snapZero)}; renderFindings(snapshot)`, ctxZ)
+  const htmlZ = elsZ.findingsBody.innerHTML
+  assert.ok(htmlZ.includes('data-gb-state="ready-to-swap"'))
+  assert.ok(htmlZ.includes('Copy member list'))
+  assert.ok(htmlZ.includes('Hand off to Bot'))
+  assert.ok(!htmlZ.includes('Move schedules &amp; copy member list'))
+  assert.ok(htmlZ.includes('[Zero Room] New group (3 bots): alpha, beta, quiet-bot'))
+
+  // State A (>=2 schedules): primary uses batch move_group_automations action and transitions to State B on success
+  const multiSched = {
+    ...zeroOnly,
+    id: 'group-chat-bloat-multi001',
+    severity: 'error' as const,
+    groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-multi001',
+    groupBloat: {
+      ...zeroOnly.groupBloat,
+      groupName: 'Busy Room',
+      errorCount: 1,
+      warningCount: 0,
+      automations: [
+        { id: '77cc31f0-aaaa-4d24-87e5-331ed2c950a4', shortId: '77cc31f0', name: 'Watch One' },
+        { id: '99dd52e1-bbbb-4d24-87e5-331ed2c950a4', shortId: '99dd52e1', name: 'Watch Two' },
+      ],
+    },
+  }
+  const snapMulti = { ...makeSnapshot(), findings: [multiSched] }
+  const snapAfterMove = {
+    ...makeSnapshot(),
+    findings: [{ ...multiSched, groupBloat: { ...multiSched.groupBloat, automations: [] } }],
+  }
+  const reqCalls: Array<{ method: string; input: unknown }> = []
+  const copiedTexts: string[] = []
+  let failNextFix = true
+  const { ctx: ctxM, els: elsM } = renderDoctorPanel('zh-CN', snapMulti as unknown as Record<string, unknown>)
+  ;(ctxM as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async (method: string, input?: unknown) => {
+      reqCalls.push({ method, input })
+      if (method === 'doctor.fix') {
+        if (failNextFix) {
+          return { ok: false, action: (input as { action?: string })?.action, message: '迁移失败：网络超时', snapshot: snapMulti }
+        }
+        return { ok: true, action: (input as { action?: string })?.action, message: '已安全迁走 2 个群内定时', snapshot: snapAfterMove }
+      }
+      if (method === 'doctor.copyText') {
+        copiedTexts.push(String((input as { text?: string })?.text || ''))
+        return { ok: true }
+      }
+      return snapMulti
+    },
+  }
+  runInContext(`snapshot = ${JSON.stringify(snapMulti)}; renderFindings(snapshot)`, ctxM)
+  const htmlM = elsM.findingsBody.innerHTML
+  assert.ok(htmlM.includes('data-gb-state="move-first"'))
+  assert.ok(htmlM.includes('需先迁 2 个定时，再换新群'))
+  assert.ok(htmlM.includes('data-gb-move-copy="move_group_automations:77cc31f0-aaaa-4d24-87e5-331ed2c950a4,99dd52e1-bbbb-4d24-87e5-331ed2c950a4"'))
+
+  // Failure path: must NOT copy or claim success
+  const cleanText = '【Busy Room】新建群拉 3 人：alpha、beta、quiet-bot'
+  await runInContext(
+    `doGroupBloatSmartMoveAndCopy('move_group_automations:77cc31f0-aaaa-4d24-87e5-331ed2c950a4,99dd52e1-bbbb-4d24-87e5-331ed2c950a4', ${JSON.stringify(cleanText)}, 2, 'group-chat-bloat-freeze-deck', null)`,
+    ctxM,
+  )
+  assert.equal(copiedTexts.length, 0)
+  assert.ok(elsM.findingsBody.innerHTML.includes('data-gb-state="move-first"'))
+  assert.ok(elsM.findingsBody.innerHTML.includes('迁移失败：网络超时'))
+
+  // Success path: moves schedules, copies clean roster, transitions card to State B
+  failNextFix = false
+  await runInContext(
+    `doGroupBloatSmartMoveAndCopy('move_group_automations:77cc31f0-aaaa-4d24-87e5-331ed2c950a4,99dd52e1-bbbb-4d24-87e5-331ed2c950a4', ${JSON.stringify(cleanText)}, 2, 'group-chat-bloat-freeze-deck', null)`,
+    ctxM,
+  )
+  assert.equal(reqCalls.filter((c) => c.method === 'doctor.fix').length, 2)
+  assert.equal(copiedTexts[0], cleanText)
+  assert.ok(elsM.findingsBody.innerHTML.includes('data-gb-state="ready-to-swap"'))
+  assert.ok(elsM.findingsBody.innerHTML.includes('已安全迁走 2 个定时，拉人名单已复制'))
+  assert.ok(elsM.findingsBody.innerHTML.includes('交给 Bot 跟进'))
+})
+
+test('worker allows batch move_group_automations strictly for IDs observed in current groupBloat findings', async () => {
+  const a1 = '77cc31f0-aaaa-4d24-87e5-331ed2c950a4'
+  const a2 = '99dd52e1-bbbb-4d24-87e5-331ed2c950a4'
+  const rogue = 'ffffffff-cccc-4d24-87e5-331ed2c950a4'
+  const findings = [{
+    id: 'group-chat-bloat-grp00001',
+    dimension: 'home_chat_bloat',
+    severity: 'error' as const,
+    title: '群聊「测试群」成员会话膨胀 · 严重 1 席',
+    evidence: 'test',
+    fixable: false,
+    fixAction: null,
+    fixLabel: null,
+    groupBloat: {
+      groupName: '测试群',
+      scope: 'group' as const,
+      threadName: null,
+      flaggedCount: 1,
+      totalMembers: 2,
+      memberNames: ['alpha', 'beta'],
+      errorCount: 1,
+      warningCount: 0,
+      members: [],
+      automations: [
+        { id: a1, shortId: '77cc31f0', name: 'Job 1' },
+        { id: a2, shortId: '99dd52e1', name: 'Job 2' },
+      ],
+    },
+  }]
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_group_automations:${a1},${a2}`, findings), true)
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_automation_runs_in:${a1}`, findings), true)
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_group_automations:${a1},${rogue}`, findings), false)
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_group_automations:${a1},${a1}`, findings), false)
+  assert.equal(isAllowedGroupAutomationMoveAction('move_group_automations:not-a-uuid', findings), false)
+
+  const host = makeHost()
+  const cliCalls: string[][] = []
+  const snap = makeSnapshot({ status: 'error', findings })
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          orcaBin: '/tmp/fake_orca',
+          runCli: async (args) => {
+            cliCalls.push(args)
+            if (args.includes('audit')) return { stdout: JSON.stringify(snap), stderr: '', exitCode: 2 }
+            return { stdout: JSON.stringify({ ok: true, action: `move_group_automations:${a1},${a2}`, message: 'Moved 2' }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  await activeWorker.request('doctor.snapshot')
+  const blocked = await activeWorker.request('doctor.fix', { action: `move_group_automations:${a1},${rogue}` })
+  assert.equal(blocked.ok, false)
+  assert.equal(cliCalls.filter((c) => c.includes('fix')).length, 0)
+
+  const okRes = await activeWorker.request('doctor.fix', { action: `move_group_automations:${a1},${a2}` })
+  assert.equal(okRes.ok, true)
+  assert.equal(cliCalls.filter((c) => c.includes('fix')).length, 1)
 })
 
 test('trend sampling throttles to 30 minutes, prunes old samples, and reports readiness after 6 hours', () => {
@@ -1506,12 +1832,23 @@ function renderDoctorPanel(language: string, snap: Record<string, unknown>) {
   const panelPath = resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.js')
   const source = readFileSync(panelPath, 'utf8')
   const els: Record<string, HTMLElement> = {}
+  const rootClasses = new Set<string>()
   const sandbox = {
     orca: {},
     els,
     document: {
       documentElement: {
-        classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+        classList: {
+          contains: (name: string) => rootClasses.has(name),
+          toggle: (name: string, force?: boolean) => {
+            const on = force === undefined ? !rootClasses.has(name) : Boolean(force)
+            if (on) rootClasses.add(name)
+            else rootClasses.delete(name)
+            return on
+          },
+          add: (name: string) => { rootClasses.add(name) },
+          remove: (name: string) => { rootClasses.delete(name) },
+        },
         dataset: {},
         lang: '',
       },
@@ -3361,4 +3698,731 @@ test('heal strip offers a direct permanent mute for Codex-managed MCPs in both l
   assert.equal(after.includes('data-mute-ids="codex-mcp-open-node_repl"'), false)
   assert.ok(after.includes('1 已忽略'))
   assert.ok(after.includes('data-restore-dismissed'))
+})
+
+test('doctor.smartHeal executes allowlisted low-risk steps, marks permission-denied moves as delegated, rejects unsafe actions, and respects fixLock', async () => {
+  const aid1 = '11111111-5981-4d24-87e5-331ed2c950a4'
+  const aid2 = '22222222-5981-4d24-87e5-331ed2c950a4'
+  const rid1 = '733b1f33-6355-4624-a50d-ec3ab5455466'
+  const snap = makeSnapshot({
+    status: 'error',
+    findings: [
+      {
+        id: `auto-stuck-${aid1}-${rid1}`,
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: 'Stuck run #590',
+        evidence: 'dispatched',
+        fixable: true,
+        fixAction: `cancel_stuck_automation_run:${aid1}:${rid1}`,
+        fixLabel: '取消停滞的运行',
+      },
+      {
+        id: 'group-chat-bloat-demo01',
+        dimension: 'home_chat_bloat',
+        severity: 'error',
+        title: 'Group Demo Room',
+        evidence: 'bloat',
+        fixable: true,
+        fixAction: `move_automation_runs_in:${aid2}`,
+        fixLabel: '迁走群内定时',
+        groupBloat: {
+          groupName: 'Demo Room',
+          scope: 'group',
+          flaggedCount: 1,
+          totalMembers: 3,
+          errorCount: 1,
+          warningCount: 0,
+          members: [],
+          automations: [{ id: aid2, shortId: '22222222', name: 'Morning Sync' }],
+        },
+      },
+      {
+        id: 'work-tab-bloat-demo01',
+        dimension: 'home_chat_bloat',
+        severity: 'error',
+        title: 'Work tab huge',
+        evidence: '90 MiB',
+        fixable: true,
+        fixAction: 'open_clean_tab:sid-demo-0001',
+        fixLabel: '新建对话',
+      },
+    ],
+    telemetry: {
+      macHistory: [],
+      memoryBuckets: [],
+      botChats: [],
+      automations: { enabledCount: 2, cronCount: 1, eventCount: 0, onceCount: 0, cronJobs: [], collidingMinutes: [] },
+      optimizer: {
+        score: 82,
+        level: 'moderate',
+        summary: '1 safe action',
+        actionableCount: 1,
+        totalReclaimMb: 12,
+        warnSettingsCount: 0,
+        metrics: {
+          totalTabs: 4, agentTabs: 2, busiestTabWorkspace: null, busiestTabCount: 0,
+          sessionDbMb: 40, sessionWalMb: 2, aiVaultDbMb: 1, mainMb: 120, rendererMb: 420,
+          idleRepoCount: 0, rotatedLogMb: 12, releasableWorkerCount: 0,
+        },
+        autoActions: [{ id: 'logs', action: 'trim_rotated_logs:auto', title: 'Trim logs', detail: '', count: 1, reclaimMb: 12, reversible: true }],
+        settingChecks: [],
+      },
+    },
+  })
+
+  // Allowlist helper checks
+  assert.equal(isAllowedSmartHealAction(`cancel_stuck_automation_run:${aid1}:${rid1}`, snap), true)
+  assert.equal(isAllowedSmartHealAction(`move_automation_runs_in:${aid2}`, snap), true)
+  assert.equal(isAllowedSmartHealAction('optimize_all:safe', snap), true)
+  assert.equal(isAllowedSmartHealAction('open_clean_tab:sid-demo-0001', snap), false)
+  assert.equal(isAllowedSmartHealAction('stop_external_worker:ctx_1:term_1', snap), false)
+  assert.equal(isAllowedSmartHealAction('run_workspace_cleanup:auto', snap), false)
+  assert.equal(isAllowedSmartHealAction('move_automation_runs_in:99999999-5981-4d24-87e5-331ed2c950a4', snap), false)
+
+  const host = makeHost()
+  let slowResolve: (() => void) | null = null
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+            const act = args[args.indexOf('--action') + 1]
+            if (act.startsWith('cancel_stuck_automation_run:')) {
+              if (slowResolve) {
+                await new Promise<void>((resolve) => { slowResolve = resolve })
+              }
+              return { stdout: JSON.stringify({ ok: true, action: act, message: 'Cancelled run' }), stderr: '', exitCode: 0 }
+            }
+            if (act.startsWith('move_automation_runs_in:')) {
+              return {
+                stdout: JSON.stringify({
+                  ok: false,
+                  action: act,
+                  delegationSuggested: true,
+                  targetBot: 'OpsBot',
+                  errorCode: 'PERMISSION_DENIED',
+                  reason: 'Only group room seat bot can edit',
+                  humanMessage: 'Protected by group permissions; delegate to OpsBot',
+                  message: 'Permission denied',
+                }),
+                stderr: '',
+                exitCode: 1,
+              }
+            }
+            if (act === 'optimize_all:safe') {
+              return { stdout: JSON.stringify({ ok: true, action: act, totalReclaimedMb: 12.4, message: 'Cleaned logs' }), stderr: '', exitCode: 0 }
+            }
+            return { stdout: JSON.stringify({ ok: false, message: 'unexpected' }), stderr: '', exitCode: 1 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  await activeWorker.request('doctor.snapshot')
+
+  // Rejects unsafe action
+  const bad = await activeWorker.request('doctor.smartHeal', { actions: ['open_clean_tab:sid-demo-0001'] })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.failedCount, 1)
+
+  // Executes safe batch: 2 succeeded + 1 delegated (not counted as failure)
+  const res = await activeWorker.request('doctor.smartHeal', {
+    actions: [`cancel_stuck_automation_run:${aid1}:${rid1}`, `move_automation_runs_in:${aid2}`, 'optimize_all:safe'],
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.totalCount, 3)
+  assert.equal(res.succeededCount, 2)
+  assert.equal(res.delegatedCount, 1)
+  assert.equal(res.failedCount, 0)
+  assert.equal(res.steps[1].status, 'delegated')
+  assert.equal(res.steps[1].targetBot, 'OpsBot')
+  assert.equal(res.steps[1].errorCode, 'PERMISSION_DENIED')
+  assert.equal(res.totalReclaimedMb, 12.4)
+})
+
+test('panel Smart Triage HUD deduplicates 15 findings into 3 calm queues with zero jargon on Needs You surface and hides empty queues', () => {
+  const aid1 = '11111111-5981-4d24-87e5-331ed2c950a4'
+  const aid2 = '22222222-5981-4d24-87e5-331ed2c950a4'
+  const aid3 = '33333333-5981-4d24-87e5-331ed2c950a4'
+  const aid4 = '44444444-5981-4d24-87e5-331ed2c950a4'
+  const snap15 = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 2, totalDimensions: 7, errorCount: 2, warningCount: 13, fixableCount: 6 },
+    findings: [
+      { id: 'work-tab-bloat-01', dimension: 'home_chat_bloat', severity: 'error', title: 'Alpha tab huge (120 MiB)', evidence: '', fixable: true, fixAction: 'open_clean_tab:sid-01', fixLabel: '新建对话' },
+      {
+        id: 'group-chat-bloat-room1', dimension: 'home_chat_bloat', severity: 'error', title: '群聊「项目同步群」膨胀', evidence: '', fixable: true, fixAction: `move_automation_runs_in:${aid4}`, fixLabel: '迁走群内定时',
+        freezeCheck: { state: 'unsafe', firstKb: 187, projectedKb: 10680 },
+        groupBloat: {
+          groupName: '项目同步群', scope: 'group', flaggedCount: 1, totalMembers: 4, memberNames: ['AlphaBot', 'BetaBot'],
+          errorCount: 1, warningCount: 0, firstKb: 187, projectedKb: 10680,
+          members: [{ botName: 'AlphaBot', agent: 'grok', sessionId: 'bot-group-member-01', status: 'error', kb: 4200, items: 2100, blobKb: 2940, blobPct: 70, warnKb: 1500, errKb: 3500 }],
+          automations: [{ id: aid4, shortId: '44444444', name: '每日早报' }],
+        },
+      },
+      { id: `auto-fail-${aid1}-3`, dimension: 'automation_health', severity: 'warning', title: 'Job A failed', evidence: '', fixable: true, fixAction: `rerun_automation:${aid1}`, fixLabel: '重跑' },
+      { id: `auto-fail-${aid2}-3`, dimension: 'automation_health', severity: 'warning', title: 'Job B failed', evidence: '', fixable: true, fixAction: `rerun_automation:${aid2}`, fixLabel: '重跑' },
+      { id: `auto-stuck-${aid3}-r1`, dimension: 'automation_health', severity: 'warning', title: 'Watch #590 stuck', evidence: '', fixable: true, fixAction: `cancel_stuck_automation_run:${aid3}:r1`, fixLabel: '取消' },
+      { id: `auto-stuck-${aid3}-r2`, dimension: 'automation_health', severity: 'warning', title: 'Watch #589 stuck', evidence: '', fixable: true, fixAction: `cancel_stuck_automation_run:${aid3}:r2`, fixLabel: '取消' },
+      { id: 'item-stale-in-progress-572', dimension: 'runtime_watchdog', severity: 'warning', title: '任务 #572 挂在 working', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'item-legacy-stale-summary', dimension: 'runtime_watchdog', severity: 'warning', title: '2 个历史任务停留在 working', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'chat-bloat-helper', dimension: 'home_chat_bloat', severity: 'warning', title: 'helper 主聊天体积偏高', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'work-tab-scan-incomplete', dimension: 'home_chat_bloat', severity: 'warning', title: '扫描不完整', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'bot-3layer-mismatch', dimension: 'home_chat_bloat', severity: 'warning', title: '3 层配置错配', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      {
+        id: 'group-chat-bloat-room2', dimension: 'home_chat_bloat', severity: 'warning', title: '群聊「研发讨论群」膨胀', evidence: '', fixable: false, fixAction: null, fixLabel: null,
+        freezeCheck: { state: 'unsafe', firstKb: 89, projectedKb: 6000 },
+        groupBloat: {
+          groupName: '研发讨论群', scope: 'group', flaggedCount: 2, totalMembers: 5, memberNames: ['GammaBot', 'DeltaBot'],
+          errorCount: 0, warningCount: 2, firstKb: 89, projectedKb: 6000,
+          members: [{ botName: 'GammaBot', agent: 'pi', sessionId: 'bot-group-member-02', status: 'warning', kb: 1700, items: 900, blobKb: 1100, blobPct: 65, warnKb: 1500, errKb: 3500 }],
+          automations: [],
+        },
+      },
+      { id: 'mcp-scan-incomplete-abc', dimension: 'mcp_privilege_boundary', severity: 'warning', title: '无法核验 MCP', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'mac-thermal-sustained', dimension: 'mac_vitals_and_orphans', severity: 'warning', title: 'Mac 偏热', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'idle-worktree-exclusive-cache', dimension: 'mac_vitals_and_orphans', severity: 'warning', title: '闲置工作区独占构建缓存约 1300.7 MiB', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+    ],
+  })
+
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap15 as unknown as Record<string, unknown>)
+  runInContext(`snapshot = ${JSON.stringify(snap15)}; renderSmartTriage(snapshot)`, ctx)
+  const html = els.smartTriageBody.innerHTML
+  assert.ok(html.includes('data-st-queue="auto"'))
+  assert.ok(html.includes('data-st-queue="ai"'))
+  assert.ok(html.includes('data-st-queue="human"'))
+  assert.ok(html.includes('一键智能修复（5 项）'))
+  assert.ok(html.includes('取消 2 条停滞的自动化运行'))
+  assert.ok(html.includes('重跑 2 个失败的自动化'))
+  assert.ok(html.includes('迁走 1 个群内定时任务'))
+  assert.ok(html.includes('2 条滞留任务提醒待核查收口'))
+  assert.ok(html.includes('交给 AI 管家（5 项）'))
+  assert.ok(html.includes('项目同步群'))
+  assert.ok(html.includes('研发讨论群'))
+  assert.ok(html.includes('复制拉人名单'))
+  assert.ok(html.includes('打开 CleanNest'))
+  // Zero system emoji icons on Smart Triage surface (monochrome linear SVG only)
+  for (const emoji of ['⚡', '🤖', '👤', '☀', '🌙', '☾']) {
+    assert.equal(html.includes(emoji), false, `Smart Triage must use linear SVG instead of emoji: ${emoji}`)
+  }
+  assert.ok(els.detailsReconcileBar.textContent.includes('共 15 条原始发现（12 条进首屏 · 3 条低噪留档）；含 1 项群定时拆出迁移，首屏共 13 项行动'))
+  const triInvariant = runInContext(`buildSmartTriage(snapshot, null)`, ctx) as {
+    rawFindingsTotal: number
+    routedFindingsCount: number
+    suppressedNoiseCount: number
+    splitScheduleMovesCount: number
+    maintenanceExtraCount: number
+    dedupedAutoCount: number
+    totalQueuedActions: number
+    autoCount: number
+    aiCount: number
+    humanCount: number
+  }
+  assert.equal(triInvariant.rawFindingsTotal, triInvariant.routedFindingsCount + triInvariant.suppressedNoiseCount)
+  assert.equal(
+    triInvariant.totalQueuedActions,
+    triInvariant.routedFindingsCount + triInvariant.splitScheduleMovesCount + triInvariant.maintenanceExtraCount - triInvariant.dedupedAutoCount,
+  )
+  assert.equal(triInvariant.totalQueuedActions, triInvariant.autoCount + triInvariant.aiCount + triInvariant.humanCount)
+  // Details drawer suppresses legacy "一键自愈 N 项" strip for non-Codex-MCP findings
+  runInContext(`renderFindings(snapshot)`, ctx)
+  assert.equal(els.batchOptimizeBar.hidden, true)
+  assert.equal(els.batchOptimizeBar.innerHTML.includes('一键自愈'), false)
+  // Zero engineering jargon on the main Needs You & Smart Triage surface
+  for (const jargon of ['10.68 MB', '187 KB', '1300.7 MiB', '工具 70%', '44444444', 'grok', 'antigravity', '扫描不完整', '无法核验 MCP']) {
+    assert.equal(html.includes(jargon), false, `Smart Triage main surface must not expose jargon: ${jargon}`)
+  }
+
+  // Healthy snapshot hides all 3 action queues and shows calm all-clear state
+  const healthy = makeSnapshot({ status: 'healthy', findings: [] })
+  runInContext(`snapshot = ${JSON.stringify(healthy)}; renderSmartTriage(snapshot)`, ctx)
+  const healthyHtml = els.smartTriageBody.innerHTML
+  assert.ok(healthyHtml.includes('data-st-queue="nominal"'))
+  assert.ok(healthyHtml.includes('一切正常'))
+  assert.equal(healthyHtml.includes('data-st-queue="auto"'), false)
+  assert.equal(healthyHtml.includes('data-st-queue="ai"'), false)
+  assert.equal(healthyHtml.includes('data-st-queue="human"'), false)
+})
+
+test('panel Smart Triage smart-heal receipt routes permission-denied schedule into AI queue and tracks AI handling state until resolved', async () => {
+  const aid = '44444444-5981-4d24-87e5-331ed2c950a4'
+  const rid = '733b1f33-6355-4624-a50d-ec3ab5455466'
+  const initialSnap = makeSnapshot({
+    status: 'error',
+    findings: [
+      { id: `auto-stuck-${aid}-${rid}`, dimension: 'automation_health', severity: 'warning', title: 'Stuck run', evidence: '', fixable: true, fixAction: `cancel_stuck_automation_run:${aid}:${rid}`, fixLabel: '取消' },
+      {
+        id: 'group-chat-bloat-perm', dimension: 'home_chat_bloat', severity: 'error', title: 'Group Perm', evidence: '', fixable: true, fixAction: `move_automation_runs_in:${aid}`, fixLabel: '迁走',
+        groupBloat: {
+          groupName: 'Perm Room', scope: 'group', flaggedCount: 1, totalMembers: 2, memberNames: ['OpsBot', 'Helper'],
+          errorCount: 1, warningCount: 0, members: [], automations: [{ id: aid, shortId: '44444444', name: 'Daily Sync' }],
+        },
+      },
+    ],
+  })
+  const afterHealSnap = makeSnapshot({
+    status: 'error',
+    findings: [initialSnap.findings[1]],
+  })
+  const consultCalls: Array<Record<string, unknown>> = []
+  const { ctx, els } = renderDoctorPanel('zh-CN', initialSnap as unknown as Record<string, unknown>)
+  ;(ctx as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async (method: string, input?: Record<string, unknown>) => {
+      if (method === 'doctor.smartHeal') {
+        return {
+          ok: true,
+          action: 'smart_heal_all:safe',
+          totalCount: 2,
+          succeededCount: 1,
+          delegatedCount: 1,
+          failedCount: 0,
+          steps: [
+            { action: `cancel_stuck_automation_run:${aid}:${rid}`, label: '取消停滞运行', status: 'succeeded', message: '已取消' },
+            {
+              action: `move_automation_runs_in:${aid}`,
+              label: '迁走群内定时',
+              status: 'delegated',
+              delegationSuggested: true,
+              targetBot: 'OpsBot',
+              errorCode: 'PERMISSION_DENIED',
+              reason: 'Only room seat owner can edit',
+              message: '权限受限，建议转交 AI 管家',
+            },
+          ],
+          message: '成功 1 项 · 转交 AI 管家 1 项',
+          snapshot: afterHealSnap,
+        }
+      }
+      if (method === 'doctor.consult') {
+        consultCalls.push(input || {})
+        return {
+          ok: true,
+          targetBot: 'orca-doctor',
+          findingId: input?.findingId,
+          dispatchedAt: Date.now(),
+          chatId: 'chat-ai-butler-01',
+          message: '已派发给 orca-doctor',
+          snapshot: {
+            ...afterHealSnap,
+            consultedFindings: {
+              [String(input?.findingId)]: {
+                key: `finding:${input?.findingId}`,
+                findingId: String(input?.findingId),
+                targetBot: 'orca-doctor',
+                dispatchedAt: Date.now(),
+                chatId: 'chat-ai-butler-01',
+                subject: 'Smart Triage Prescription',
+              },
+            },
+          },
+        }
+      }
+      return afterHealSnap
+    },
+  }
+  runInContext(`snapshot = ${JSON.stringify(initialSnap)}; renderSmartTriage(snapshot)`, ctx)
+  await runInContext('doSmartHeal()', ctx)
+  const afterHealHtml = els.smartTriageBody.innerHTML
+  assert.ok(afterHealHtml.includes('成功 1 项 · 转交 AI 管家 1 项'))
+  assert.ok(afterHealHtml.includes('OpsBot'))
+  assert.ok(afterHealHtml.includes('data-st-queue="ai"'))
+  assert.ok(afterHealHtml.includes('交给 AI 管家（1 项）'))
+  assert.equal(afterHealHtml.includes('🤖'), false)
+
+  // Delegate Group B to AI Butler -> shows AI Handling badge + Open Thread button
+  await runInContext('doDelegateAiQueue(false)', ctx)
+  assert.equal(consultCalls.length, 1)
+  assert.ok(String(consultCalls[0].symptom).includes('诊断要点'))
+  const handlingHtml = els.smartTriageBody.innerHTML
+  assert.ok(handlingHtml.includes('AI 处理中 · orca-doctor'))
+  assert.ok(handlingHtml.includes('打开处理会话 ↗'))
+  assert.ok(handlingHtml.includes('chat-ai-butler-01'))
+
+  // Next scan resolves all issues -> AI queue clears automatically
+  const clearSnap = makeSnapshot({ status: 'healthy', findings: [] })
+  runInContext(`renderAll(${JSON.stringify(clearSnap)})`, ctx)
+  assert.ok(els.smartTriageBody.innerHTML.includes('data-st-queue="nominal"'))
+  assert.equal(els.smartTriageBody.innerHTML.includes('AI 处理中'), false)
+})
+
+test('panel restores classic Apple collapsible drawers with quiet footer feedback entry and clean group bloat details toggle', () => {
+  const snap = makeSnapshot({
+    findings: [
+      {
+        id: 'group-chat-bloat-flip', dimension: 'home_chat_bloat', severity: 'warning', title: 'Group Flip', evidence: 'ev',
+        fixable: false, fixAction: null, fixLabel: null,
+        freezeCheck: { state: 'unsafe', firstKb: 90, projectedKb: 5000 },
+        groupBloat: {
+          groupName: 'Flip Room', scope: 'group', flaggedCount: 1, totalMembers: 2, memberNames: ['BotA', 'BotB'],
+          errorCount: 0, warningCount: 1, firstKb: 90, projectedKb: 5000,
+          members: [{ botName: 'BotA', agent: 'pi', sessionId: 'bot-group-member-flip', status: 'warning', kb: 1200, items: 400, blobKb: 500, blobPct: 42, warnKb: 800, errKb: 1800 }],
+          automations: [],
+        },
+      },
+    ],
+  })
+  const htmlDoc = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/index.html'), 'utf8')
+  // Classic Hero Pod + Auto-Slim + Apple utility-drawers restored; no 3-column bottom tab bar
+  assert.ok(htmlDoc.includes('class="hero-pod-shell"'))
+  assert.ok(htmlDoc.includes('class="autoslim-card"'))
+  assert.ok(htmlDoc.includes('id="findingsDetails"'))
+  assert.equal(htmlDoc.includes('drawer-tab-bar'), false)
+
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  runInContext(`renderAll(${JSON.stringify(snap)})`, ctx)
+  assert.equal(els.findingsDetailsMeta.textContent, '1 条')
+  assert.ok(els.runtimeGuardsBar.innerHTML.includes('data-open-feedback="1"'))
+  assert.ok(els.runtimeGuardsBar.textContent.includes('意见反馈'))
+
+  // Group bloat details label flips cleanly when openMoreKeys toggles (no duplicate arrow glyphs)
+  runInContext(`snapshot = ${JSON.stringify(snap)}; openMoreKeys.clear(); renderFindings(snapshot)`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes('>查看细节</button>'))
+  runInContext(`openMoreKeys.add('group-chat-bloat-freeze-deck'); renderFindings(snapshot)`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes('>收起细节</button>'))
+})
+
+test('panel native <dialog> feedback form enforces 600-char limit, strips secrets/paths/PII, attaches only anonymized metadata, and generates issue URL', async () => {
+  const snap = makeSnapshot({
+    pluginVersion: '2.0.1',
+    findings: [
+      { id: 'secret-room', dimension: 'home_chat_bloat', severity: 'warning', title: 'Private Group Name Should Never Leak', evidence: '/Users/alice/private.db', fixable: false, fixAction: null, fixLabel: null },
+    ],
+  })
+  const copied: string[] = []
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  ;(ctx as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async (method: string, input?: { text?: string }) => {
+      if (method === 'doctor.copyText') {
+        copied.push(String(input?.text || ''))
+        return { ok: true }
+      }
+      return snap
+    },
+  }
+  runInContext(`snapshot = ${JSON.stringify(snap)}; recordSafeErrorCode('PERMISSION_DENIED'); openFeedbackDialog()`, ctx)
+  assert.equal(els.feedbackDialog.open, true)
+  assert.ok(els.feedbackMetaPreview.innerHTML.includes('v2.0.1'))
+  assert.ok(els.feedbackMetaPreview.innerHTML.includes('PERMISSION_DENIED'))
+  assert.equal(els.feedbackMetaPreview.innerHTML.includes('Private Group Name'), false)
+
+  // Inject sensitive tokens, user home path, internal session id, and >600 chars
+  const fakeSecret = 'sk-' + 'secretToken1234567890'
+  const noisy = `遇到问题 ${fakeSecret} 在 /Users/alice/Documents/chat.md 和 orca_session_id:abc12345 ${'测试内容'.repeat(200)}`
+  els.feedbackBodyInput.value = noisy
+  els.feedbackContactInput.value = '@tester_handle'
+  const result = await runInContext('submitFeedbackForm()', ctx) as { markdown: string; issueUrl: string; copied: boolean }
+  assert.ok(result && result.markdown)
+  assert.equal(result.copied, true)
+  assert.equal(copied.length, 1)
+  assert.equal(result.markdown.includes(fakeSecret), false)
+  assert.equal(result.markdown.includes('/Users/alice/'), false)
+  assert.equal(result.markdown.includes('orca_session_id:abc12345'), false)
+  assert.equal(result.markdown.includes('Private Group Name'), false)
+  assert.ok(result.markdown.includes('<REDACTED>'))
+  assert.ok(result.markdown.includes('<local-path>'))
+  assert.ok(result.markdown.includes('v2.0.1'))
+  assert.ok(result.markdown.includes('PERMISSION_DENIED'))
+  assert.ok(result.issueUrl.startsWith('https://github.com/n9896027/orca-doctor/issues/new?'))
+  assert.equal(els.feedbackForm.hidden, true)
+  assert.equal(els.feedbackReceipt.hidden, false)
+  assert.ok(els.feedbackReceiptTitle.textContent.includes('感谢'))
+  // Sanitized body stays <= 600 chars
+  const sanitized = runInContext(`sanitizeFeedbackUserText(${JSON.stringify('a'.repeat(800))})`, ctx) as string
+  assert.equal(sanitized.length, 600)
+})
+
+test('panel theme button reflects dark/carbon/light state truthfully with linear SVG, restores classic dual-skin tokens, and keeps honest footer', async () => {
+  const snap = makeSnapshot()
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  // Dark obsidian state (monochrome linear SVG + plain label, zero emoji)
+  runInContext(`applyTheme('dark'); applySkin('obsidian'); applyStaticLabels()`, ctx)
+  assert.equal(els.skinBtn.textContent, '黑曜')
+  assert.ok(els.skinBtn.innerHTML.includes('<svg '))
+  assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
+
+  // Cycle 1: dark obsidian -> dark carbon
+  await runInContext('doToggleSkin()', ctx)
+  assert.equal(els.skinBtn.textContent, '碳金')
+  assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
+
+  // Cycle 2: dark carbon -> light mode (must NEVER show 黑曜 on light mode)
+  await runInContext('doToggleSkin()', ctx)
+  assert.equal(els.skinBtn.textContent, '浅色')
+  assert.equal(ctx.document.documentElement.dataset.theme, 'light')
+  assert.equal(ctx.document.documentElement.classList.contains('light'), true)
+  assert.equal(els.skinBtn.textContent.includes('黑曜'), false)
+
+  // Cycle 3: light -> dark obsidian
+  await runInContext('doToggleSkin()', ctx)
+  assert.equal(els.skinBtn.textContent, '黑曜')
+  assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
+  assert.equal(ctx.document.documentElement.classList.contains('light'), false)
+
+  // Footer shows honest runtime status ("Orca 就绪") on left + quiet feedback link on right; never contradictory "运行正常" or "孤儿 0"
+  runInContext(`renderGuardsFooter(${JSON.stringify(snap)})`, ctx)
+  assert.equal(els.runtimeGuardsBar.textContent.includes('孤儿'), false)
+  assert.equal(els.runtimeGuardsBar.textContent.includes('磁盘'), false)
+  assert.equal(els.runtimeGuardsBar.textContent.includes('运行正常'), false)
+  assert.ok(els.runtimeGuardsBar.textContent.includes('Orca 就绪'))
+  assert.ok(els.runtimeGuardsBar.textContent.includes('意见反馈'))
+
+  // Classic origin/main dual-skin tokens, calm single-row 7-key strip, and compact (non-full-width) smart buttons
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(cssBlock(css, ':root,\nhtml[data-skin="obsidian"]').includes('--ok: #7eb6ff'))
+  assert.ok(cssBlock(css, 'html[data-skin="carbon"]').includes('--ok: #dfb25b'))
+  assert.ok(cssBlock(css, 'html.light').includes('--ok: #087f5b'))
+  assert.ok(cssBlock(css, '.matrix-strip').includes('repeat(7, minmax(0, 1fr))'))
+  assert.equal(/@container[\s\S]*\.matrix-strip[\s\S]*repeat\(4/.test(css), false)
+  assert.ok(cssBlock(css, '.st-primary-btn').includes('width: auto'))
+  assert.ok(cssBlock(css, '.st-ai-btn').includes('width: auto'))
+  assert.ok(cssBlock(css, '.st-card').includes('border-left: 2px solid var(--err)'))
+  // Light-mode SSS rank chip/bar use warm gilded gold so only the vermilion emperor seal pops without clashing with error red
+  const lightSssBlock = cssBlock(css, 'html.light .machine-token-usage[data-grade="SSS"]')
+  assert.ok(lightSssBlock.includes('--rank-chip-fg: #8a5300'))
+  assert.equal(lightSssBlock.includes('#991b1b'), false)
+  // Zero stray decorative star characters in panel JS
+  const panelJs = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.js'), 'utf8')
+  assert.equal(panelJs.includes('✦'), false)
+})
+
+test('doctor.smartHeal enforces MAX_SMART_HEAL_ACTIONS cap and deduplicates permuted move_group_automations batches', async () => {
+  assert.equal(MAX_SMART_HEAL_ACTIONS, 40)
+  const ids = [
+    '11111111-5981-4d24-87e5-331ed2c950a4',
+    '22222222-5981-4d24-87e5-331ed2c950a4',
+    '33333333-5981-4d24-87e5-331ed2c950a4',
+    '44444444-5981-4d24-87e5-331ed2c950a4',
+    '55555555-5981-4d24-87e5-331ed2c950a4',
+  ]
+  const snap = makeSnapshot({
+    status: 'error',
+    findings: [
+      {
+        id: 'group-chat-bloat-perm-cap',
+        dimension: 'home_chat_bloat',
+        severity: 'error',
+        title: 'Group Perm Cap',
+        evidence: 'bloat',
+        fixable: true,
+        fixAction: `move_group_automations:${ids.join(',')}`,
+        fixLabel: '迁走群内定时',
+        groupBloat: {
+          groupName: 'Perm Cap Room',
+          scope: 'group',
+          flaggedCount: 1,
+          totalMembers: 3,
+          errorCount: 1,
+          warningCount: 0,
+          members: [],
+          automations: ids.map((id, idx) => ({ id, shortId: id.slice(0, 8), name: `Job ${idx + 1}` })),
+        },
+      },
+    ],
+  })
+
+  // Generate 41 distinct valid permutations of move_group_automations:<ids>
+  const perms: string[] = []
+  const buildPerms = (prefix: string[], rest: string[]) => {
+    if (perms.length >= MAX_SMART_HEAL_ACTIONS + 1) return
+    if (!rest.length) {
+      perms.push(`move_group_automations:${prefix.join(',')}`)
+      return
+    }
+    for (let i = 0; i < rest.length; i += 1) {
+      buildPerms([...prefix, rest[i]], [...rest.slice(0, i), ...rest.slice(i + 1)])
+    }
+  }
+  buildPerms([], ids)
+  assert.equal(perms.length, MAX_SMART_HEAL_ACTIONS + 1)
+  assert.equal(isAllowedSmartHealAction(perms[0], snap), true)
+  assert.equal(isAllowedSmartHealAction(perms[40], snap), true)
+
+  const executedFixActions: string[] = []
+  const host = makeHost()
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+            const act = args[args.indexOf('--action') + 1]
+            executedFixActions.push(act)
+            return { stdout: JSON.stringify({ ok: true, action: act, message: 'Moved' }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  await activeWorker.request('doctor.snapshot')
+
+  // Over-limit batch (41 distinct permutations) is fail-closed rejected without running any CLI action
+  const rejected = await activeWorker.request('doctor.smartHeal', { actions: perms })
+  assert.equal(rejected.ok, false)
+  assert.equal(rejected.failedCount, 1)
+  assert.equal(rejected.steps.length, 0)
+  assert.ok(rejected.message.includes('40'))
+  assert.equal(executedFixActions.length, 0)
+
+  // Equivalent permutations within the cap deduplicate canonically to a single execution
+  const deduped = await activeWorker.request('doctor.smartHeal', {
+    actions: [
+      `move_group_automations:${ids[0]},${ids[1]}`,
+      `move_group_automations:${ids[1]},${ids[0]}`,
+    ],
+  })
+  assert.equal(deduped.ok, true)
+  assert.equal(deduped.totalCount, 1)
+  assert.equal(deduped.succeededCount, 1)
+  assert.equal(executedFixActions.length, 1)
+})
+
+test('panel sanitizeFeedbackUserText redacts github_pat tokens and cookie/api_key key-value pairs consistently with CLI', () => {
+  const snap = makeSnapshot()
+  const { ctx } = renderDoctorPanel('en-US', snap as unknown as Record<string, unknown>)
+  const fakePat = 'github_pat_' + '11ABCDEFG0123456789_abcdef'
+  const fakeWt = 'wt_' + 'ephemeralToken987654'
+  const sample = [
+    `pat=${fakePat}`,
+    `wt=${fakeWt}`,
+    'cookie=session_xyz12345; theme=dark',
+    'Cookie: sid=abc98765; csrftoken=qwerty1234',
+    'api_key=my_secret_key_9988',
+    'api-key: "quoted_secret_7766"',
+    'password=hunter2secret',
+    'Normal diagnostic note: token rank SS looks crisp.',
+  ].join('\n')
+
+  const cleaned = runInContext(`sanitizeFeedbackUserText(${JSON.stringify(sample)})`, ctx) as string
+  assert.equal(cleaned.includes(fakePat), false)
+  assert.equal(cleaned.includes(fakeWt), false)
+  assert.equal(cleaned.includes('session_xyz12345'), false)
+  assert.equal(cleaned.includes('abc98765'), false)
+  assert.equal(cleaned.includes('qwerty1234'), false)
+  assert.equal(cleaned.includes('my_secret_key_9988'), false)
+  assert.equal(cleaned.includes('quoted_secret_7766'), false)
+  assert.equal(cleaned.includes('hunter2secret'), false)
+  assert.ok(cleaned.includes('<REDACTED>'))
+  assert.ok(cleaned.includes('cookie=<REDACTED>; theme=dark'))
+  assert.ok(cleaned.includes('api_key=<REDACTED>'))
+  assert.ok(cleaned.includes('Normal diagnostic note: token rank SS looks crisp.'))
+})
+
+test('doGroupBloatSmartMoveAndCopy and doctor.fix delegate only res.failedId on partial batch permission failure', async () => {
+  const aid1 = '11111111-5981-4d24-87e5-331ed2c950a4'
+  const aid2 = '22222222-5981-4d24-87e5-331ed2c950a4'
+  const batchAction = `move_group_automations:${aid1},${aid2}`
+  const snap = makeSnapshot({
+    status: 'error',
+    findings: [
+      {
+        id: 'group-chat-bloat-partial',
+        dimension: 'home_chat_bloat',
+        severity: 'error',
+        title: 'Group Partial',
+        evidence: 'bloat',
+        fixable: true,
+        fixAction: batchAction,
+        fixLabel: '迁走群内定时',
+        groupBloat: {
+          groupName: 'Partial Room',
+          scope: 'group',
+          flaggedCount: 1,
+          totalMembers: 2,
+          errorCount: 1,
+          warningCount: 0,
+          members: [],
+          automations: [
+            { id: aid1, shortId: '11111111', name: 'Job One' },
+            { id: aid2, shortId: '22222222', name: 'Job Two' },
+          ],
+        },
+      },
+    ],
+  })
+
+  // 1. Worker doctor.fix forwards failedId from CLI partial batch failure
+  const host = makeHost()
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+            return {
+              stdout: JSON.stringify({
+                ok: false,
+                action: batchAction,
+                movedCount: 1,
+                movedIds: [aid1],
+                failedId: aid2,
+                delegationSuggested: true,
+                targetBot: 'OpsBot',
+                errorCode: 'PERMISSION_DENIED',
+                reason: 'Only seat owner can edit',
+                humanMessage: 'Moved 1, then Job Two needs OpsBot',
+                message: 'Permission denied',
+              }),
+              stderr: '',
+              exitCode: 1,
+            }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  await activeWorker.request('doctor.snapshot')
+  const fixRes = await activeWorker.request('doctor.fix', { action: batchAction })
+  assert.equal(fixRes.ok, false)
+  assert.equal(fixRes.delegationSuggested, true)
+  assert.equal(fixRes.failedId, aid2)
+
+  // 2. Panel marks ONLY res.failedId as delegated when no refreshed snapshot is returned
+  const { ctx } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  ;(ctx as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async () => ({
+      ok: false,
+      action: batchAction,
+      failedId: aid2,
+      delegationSuggested: true,
+      targetBot: 'OpsBot',
+      errorCode: 'PERMISSION_DENIED',
+      reason: 'Only seat owner can edit',
+      humanMessage: 'Moved 1, then Job Two needs OpsBot',
+      message: 'Permission denied',
+      snapshot: null,
+    }),
+  }
+  runInContext(`snapshot = ${JSON.stringify(snap)}; delegatedAutoActions.clear()`, ctx)
+  await runInContext(`doGroupBloatSmartMoveAndCopy(${JSON.stringify(batchAction)}, '', 2, 'partial', null)`, ctx)
+  const delegatedKeys = Array.from(runInContext('[...delegatedAutoActions.keys()]', ctx) as string[])
+  assert.deepEqual(delegatedKeys, [`move_automation_runs_in:${aid2}`])
+
+  // 3. Fallback when failedId is absent marks all batch IDs as delegated
+  ;(ctx as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async () => ({
+      ok: false,
+      action: batchAction,
+      delegationSuggested: true,
+      targetBot: 'OpsBot',
+      errorCode: 'PERMISSION_DENIED',
+      message: 'Permission denied',
+      snapshot: null,
+    }),
+  }
+  runInContext(`delegatedAutoActions.clear()`, ctx)
+  await runInContext(`doGroupBloatSmartMoveAndCopy(${JSON.stringify(batchAction)}, '', 2, 'partial', null)`, ctx)
+  const fallbackKeys = Array.from(runInContext('[...delegatedAutoActions.keys()]', ctx) as string[])
+  assert.deepEqual(fallbackKeys, [`move_automation_runs_in:${aid1}`, `move_automation_runs_in:${aid2}`])
 })

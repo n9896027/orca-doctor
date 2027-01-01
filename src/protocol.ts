@@ -15,6 +15,46 @@ export interface DoctorCopyCommand {
   text: string
 }
 
+export interface DoctorGroupBloatMember {
+  botName: string
+  agent: string
+  sessionId: string
+  status: 'error' | 'warning'
+  kb: number
+  items: number
+  blobKb: number
+  /** Share (0-100) of tool output_blob inside the member session's stored bytes. */
+  blobPct: number
+  warnKb: number
+  errKb: number
+}
+
+export interface DoctorGroupBloatSchedule {
+  id: string
+  shortId: string
+  name: string
+}
+
+/**
+ * Group-chat bloat only: one aggregated card per room (group or thread) with the flagged member
+ * rows, in-group schedule dark mines, and the projected Mobile first-screen effect of removal.
+ */
+export interface DoctorGroupBloat {
+  groupName: string
+  scope: 'group' | 'thread'
+  threadName?: string | null
+  flaggedCount: number
+  totalMembers: number
+  memberNames?: string[]
+  errorCount: number
+  warningCount: number
+  firstKb?: number | null
+  projectedKb?: number | null
+  existingOverflow?: boolean
+  members: DoctorGroupBloatMember[]
+  automations: DoctorGroupBloatSchedule[]
+}
+
 export interface DoctorFindingMetric {
   currentKb: number
   limitKb: number
@@ -46,6 +86,8 @@ export interface DoctorFinding {
   issueDraft?: DoctorIssueDraft | null
   /** Safe one-line summary with no message text. */
   safeSummary?: string
+  /** Aggregated per-room group bloat payload (v1.9.1+); members stay fine-grained underneath. */
+  groupBloat?: DoctorGroupBloat
   /** Owning bot display name when the finding is about one bot. */
   botName?: string
   /** Commands the sidebar can copy. Text is a command, never message contents. */
@@ -564,6 +606,37 @@ export interface DoctorFixResponse {
   ok: boolean
   action: string
   message: string
+  reason?: string
+  errorCode?: string
+  failedId?: string
+  delegationSuggested?: boolean
+  targetBot?: string
+  humanMessage?: string
+  snapshot: DoctorSnapshot | null
+}
+
+export interface DoctorSmartHealStep {
+  action: string
+  label: string
+  status: 'succeeded' | 'delegated' | 'failed'
+  message: string
+  reason?: string
+  errorCode?: string
+  delegationSuggested?: boolean
+  targetBot?: string
+  reclaimedMb?: number
+}
+
+export interface DoctorSmartHealResponse {
+  ok: boolean
+  action: string
+  totalCount: number
+  succeededCount: number
+  delegatedCount: number
+  failedCount: number
+  totalReclaimedMb?: number
+  steps: DoctorSmartHealStep[]
+  message: string
   snapshot: DoctorSnapshot | null
 }
 
@@ -623,6 +696,10 @@ declare module 'orca' {
     'doctor.setLanguage': { input: { language: DoctorLang }; output: DoctorSnapshot }
     'doctor.setSkin': { input: { skin: DoctorSkin }; output: { skin: DoctorSkin } }
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
+    'doctor.smartHeal': {
+      input?: { actions?: string[]; includeOptimize?: boolean; includeAutoSlim?: boolean } | null
+      output: DoctorSmartHealResponse
+    }
     'doctor.autoSlim': { input: { action?: 'enable' | 'disable' | 'apply'; dryRun?: boolean; timeBudgetSec?: number }; output: DoctorAutoSlimResponse }
     'doctor.optimize': { input: { action?: string } | null | undefined; output: DoctorOptimizeResponse }
     'doctor.consult': { input: { symptom: string; findingId?: string; force?: boolean }; output: DoctorConsultResponse }

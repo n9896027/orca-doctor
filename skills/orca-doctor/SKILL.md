@@ -44,6 +44,9 @@ Supported allowlisted actions:
 - `add_once_deadline:<automationId>`
 - `stagger_pi_schedule:<automationId>`
 - `cancel_stuck_automation_run:<automationId>:<runId>`
+- `rerun_automation:<automationId>`
+- `move_automation_runs_in:<automationId>` / `move_group_automations:<id1,id2,...>` (moves enabled group-seat automations to `--runs-in new`; automatically adjusts `--results-to chat` for scheduled thread jobs and returns structured `delegationSuggested` + owner `targetBot` if group-room permissions block direct editing)
+- `smart_heal_all:safe` (allowlisted batch runner for low-risk reversible self-heal actions only, with per-step fail-closed isolation and structured receipts; excludes `open_clean_tab` and `stop_external_worker`)
 - `stop_external_worker:<dispatchId>:<terminalHandle>` (explicit per-worker request, preserve the terminal unless current ownership and exit are confirmed)
 - `disable_faulty_plugin:<pluginKey>` (refuses to disable `local.doctor` / `n9896027.doctor`)
 - `append_soul_no_reply_rule:<botFolder>`
