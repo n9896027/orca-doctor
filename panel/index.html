@@ -13,13 +13,15 @@
           <div class="title-group">
             <span class="pulse-dot" id="pulseDot" data-state="neutral" aria-hidden="true"></span>
             <h1>Doctor</h1>
-            <span class="ver-pill" id="versionPill">v1.9.0</span>
+            <span class="ver-pill" id="versionPill">v2.0.1</span>
           </div>
           <div class="top-actions">
             <span class="badge" id="statusBadge" data-state="neutral">--</span>
-            <button type="button" class="btn-pill btn-skin" id="skinBtn" title="切换材质主题 / Switch Material Skin">◆ 黑曜</button>
+            <button type="button" class="btn-pill btn-skin" id="skinBtn" title="切换材质主题 / Switch Skin">黑曜</button>
             <button type="button" class="btn-pill btn-lang" id="langBtn" title="Switch Language / 切换语言">EN</button>
-            <button type="button" class="btn-pill btn-refresh" id="rescanBtn" title="立即体检" aria-label="Rescan">↻</button>
+            <button type="button" class="btn-pill btn-refresh" id="rescanBtn" title="立即体检" aria-label="Rescan">
+              <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.75v2.75h-2.75"/></svg>
+            </button>
           </div>
         </header>
         <div class="hud-led-row">
@@ -31,7 +33,7 @@
       <div class="banner" id="feedbackBanner" role="status" hidden></div>
 
       <main class="content">
-        <!-- 首屏成就主仪表（战术副表头 + 毛笔段位主舞台 + 证据底栏） -->
+        <!-- 1. 原装经典首屏成就主仪表舱（战术副表头 + 完整毛笔段位朱印舞台 + 证据底栏） -->
         <section class="hero-pod-shell" id="optimizerSection" aria-labelledby="optimizerTitle">
           <div class="hero-pod-in">
             <div class="hero-tactical-bar">
@@ -72,6 +74,7 @@
           </div>
         </section>
 
+        <!-- 2. 原装 Auto-Slim 磁盘自动瘦身三态卡 -->
         <div class="maintenance-bento-grid" id="maintenanceBentoGrid" data-paired="false">
           <section class="autoslim-card" id="autoSlimCard" aria-labelledby="autoSlimTitle">
             <div class="autoslim-head">
@@ -88,18 +91,16 @@
               <button type="button" class="btn btn-secondary btn-compact" id="autoSlimApply" hidden></button>
             </div>
           </section>
-
-          <section class="heal-strip-shell" id="batchOptimizeBar" aria-label="Batch Safe Optimize" hidden></section>
         </div>
 
-        <!-- 合并自愈与异常分拣区 -->
-        <section class="section-triage" id="findingsSection" aria-label="Action Queue">
-          <div id="findingsBody" class="findings-list">
-            <p class="empty-note" id="loadingFindingsNote">Collecting 7-dimension runtime baseline…</p>
+        <!-- 3. 原装极简告警语法承载的 v2.0.1 Smart Triage 智能处置区 -->
+        <section class="smart-triage-hub" id="smartTriageSection" aria-label="Smart Triage Action Hub">
+          <div id="smartTriageBody" class="smart-triage-list">
+            <p class="empty-note" id="loadingSmartTriageNote">正在采集 7 维运行态基线…</p>
           </div>
         </section>
 
-        <!-- 全宽统一内存 & 热力光谱带 -->
+        <!-- 4. 原装全宽统一内存 & 热力光谱带 -->
         <section class="vitals-band" id="vitalsBand" aria-labelledby="memoryTitle">
           <div class="band-head">
             <div class="band-head-l">
@@ -119,7 +120,7 @@
           <div class="cn-promo" id="cnPromoBox" hidden></div>
         </section>
 
-        <!-- 3 合 1 分段遥测台（工作区 / Bot 水位 / 定时刻度） -->
+        <!-- 5. 原装 3 合 1 分段遥测台（工作区 / Bot 水位 / 定时刻度） -->
         <section class="deck-card" id="fleetWorkspacesCard" aria-label="Live Workloads">
           <div class="seg-bar" id="deckTabBar" role="tablist">
             <button type="button" class="seg-tab is-active" id="tabBtnWs" data-deck-tab="ws" role="tab" aria-selected="true">工作区</button>
@@ -163,8 +164,25 @@
           </div>
         </section>
 
-        <!-- 折叠工具抽屉组（流畅度设置 / 深度会诊 / 7 维凭单） -->
+        <!-- 6. 原装 Apple 风格折叠细节列表 -->
         <section class="utility-drawers" aria-label="Clinical Utilities">
+          <details class="util-drawer" id="findingsDetails">
+            <summary class="util-summary">
+              <span id="findingsDetailsTitle">全部异常详情与证据</span>
+              <span class="count-meta mono" id="findingsDetailsMeta">0</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <p class="details-reconcile-bar" id="detailsReconcileBar" hidden></p>
+              <section class="heal-strip-shell" id="batchOptimizeBar" aria-label="Batch Safe Optimize" hidden></section>
+              <section class="section-triage" id="findingsSection" aria-label="Engineer Findings View">
+                <div id="findingsBody" class="findings-list">
+                  <p class="empty-note" id="loadingFindingsNote">Collecting 7-dimension runtime baseline…</p>
+                </div>
+              </section>
+            </div>
+          </details>
+
           <details class="util-drawer" id="worktreeHygieneDetails" hidden>
             <summary class="util-summary">
               <span id="worktreeHygieneTitle">Idle worktrees</span>
@@ -229,10 +247,82 @@
           </details>
         </section>
 
-        <!-- 极简底部守护与磁盘一行总结 -->
+        <!-- 7. 极轻单行页脚（左诚实运行态，右安静意见反馈轻入口） -->
         <footer class="guards-foot mono" id="runtimeGuardsBar"></footer>
       </main>
     </div>
+
+    <!-- 原地原生 <dialog> 免登录脱敏意见反馈弹窗（0 新增网络权限，100% 沿用原装双皮肤 Token） -->
+    <dialog class="feedback-dialog" id="feedbackDialog" closedby="any" aria-labelledby="feedbackDialogTitle">
+      <div class="fb-dialog-inner">
+        <header class="fb-dialog-head">
+          <div class="fb-dialog-title-wrap">
+            <h2 id="feedbackDialogTitle">意见反馈</h2>
+            <p class="fb-dialog-sub" id="feedbackDialogSub">免登录生成脱敏反馈单，绝不上传聊天或隐私</p>
+          </div>
+          <button type="button" class="fb-close-btn" id="feedbackCloseBtn" aria-label="关闭">×</button>
+        </header>
+
+        <form class="fb-form" id="feedbackForm" novalidate>
+          <fieldset class="fb-fieldset">
+            <legend class="fb-label" id="feedbackCatLabel">反馈分类</legend>
+            <div class="fb-cat-grid" id="feedbackCatGroup" role="radiogroup">
+              <button type="button" class="fb-cat-chip is-selected" data-fb-cat="bug" role="radio" aria-checked="true">Bug 故障</button>
+              <button type="button" class="fb-cat-chip" data-fb-cat="suggestion" role="radio" aria-checked="false">体验建议</button>
+              <button type="button" class="fb-cat-chip" data-fb-cat="false_positive" role="radio" aria-checked="false">误报反馈</button>
+              <button type="button" class="fb-cat-chip" data-fb-cat="other" role="radio" aria-checked="false">其他</button>
+            </div>
+          </fieldset>
+
+          <div class="fb-field">
+            <div class="fb-field-head">
+              <label class="fb-label" for="feedbackBodyInput" id="feedbackBodyLabel">详细描述</label>
+              <span class="fb-counter mono" id="feedbackCharCounter">0 / 600</span>
+            </div>
+            <textarea
+              id="feedbackBodyInput"
+              class="fb-textarea"
+              maxlength="600"
+              rows="4"
+              placeholder="简述遇到的问题、预期效果或改进建议…"
+            ></textarea>
+          </div>
+
+          <div class="fb-field">
+            <label class="fb-label" for="feedbackContactInput" id="feedbackContactLabel">联系方式（选填）</label>
+            <input
+              id="feedbackContactInput"
+              class="fb-input"
+              type="text"
+              maxlength="80"
+              autocomplete="off"
+              placeholder="X 账号或邮箱，方便回访（留空也可提交）"
+            />
+          </div>
+
+          <div class="fb-meta-box" id="feedbackMetaPreview" aria-label="Attached anonymized metadata"></div>
+          <p class="fb-privacy-note" id="feedbackPrivacyNote">仅附带脱敏版本与环境元信息；不截屏，绝不附带聊天内容、群名、路径或凭据。</p>
+
+          <p class="fb-error-note" id="feedbackErrorNote" role="alert" hidden></p>
+
+          <div class="fb-actions">
+            <button type="button" class="btn btn-ghost" id="feedbackCancelBtn">取消</button>
+            <button type="submit" class="btn btn-primary" id="feedbackSubmitBtn">复制脱敏反馈单</button>
+          </div>
+        </form>
+
+        <div class="fb-receipt" id="feedbackReceipt" hidden>
+          <p class="fb-receipt-title" id="feedbackReceiptTitle">✓ 已生成并复制脱敏反馈单，感谢你的建议！</p>
+          <pre class="fb-receipt-preview mono" id="feedbackReceiptPreview"></pre>
+          <div class="fb-receipt-actions">
+            <button type="button" class="btn btn-primary" id="feedbackOpenIssueBtn">前往 GitHub Issue 提交 ↗</button>
+            <button type="button" class="btn" id="feedbackCopyAgainBtn">再次复制</button>
+            <button type="button" class="btn btn-ghost" id="feedbackDoneBtn">完成</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
     <script type="module" src="./doctor.js"></script>
   </body>
 </html>

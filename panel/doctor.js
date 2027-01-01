@@ -3,11 +3,102 @@ const $ = (id) => document.getElementById(id)
 
 const CLEANNEST_REPO_URL = 'https://github.com/n9896027/CleanNest'
 const CLEANNEST_BREW_CMD = 'brew install --cask n9896027/tap/cleannest'
+const DOCTOR_REPO_ISSUES_URL = 'https://github.com/n9896027/orca-doctor/issues/new'
 const SKIN_STORAGE_KEY = 'orca.doctor.skin'
+const FEEDBACK_MAX_CHARS = 600
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_:-]{2,48}$/
+
+let currentTheme = document.documentElement.classList.contains('light') ? 'light' : 'dark'
+
+function uiIcon(name) {
+  const attrs = {
+    class: 'ui-ico',
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.6',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }
+  switch (name) {
+    case 'obsidian':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M12.6 9.8A5.2 5.2 0 1 1 6.2 3.4a4.1 4.1 0 0 0 6.4 6.4Z' }),
+      )
+    case 'carbon':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M8 2.2 13.4 8 8 13.8 2.6 8 8 2.2Z' }),
+        svgElement('path', { d: 'M8 5.2 10.6 8 8 10.8 5.4 8 8 5.2Z' }),
+      )
+    case 'light':
+      return svgElement('svg', attrs,
+        svgElement('circle', { cx: '8', cy: '8', r: '2.7' }),
+        svgElement('path', { d: 'M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.75 3.75l1 1M11.25 11.25l1 1M12.25 3.75l-1 1M4.75 11.25l-1 1' }),
+      )
+    case 'refresh':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M13.5 8a5.5 5.5 0 1 1-1.45-3.72' }),
+        svgElement('path', { d: 'M13.5 2.75v2.75h-2.75' }),
+      )
+    case 'heal':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M8.8 2.2 4.3 8.5h3.5L7.2 13.8l4.5-6.3H8.2l.6-5.3Z' }),
+      )
+    case 'ai':
+      return svgElement('svg', attrs,
+        svgElement('rect', { x: '3', y: '4.2', width: '10', height: '7.6', rx: '2' }),
+        svgElement('path', { d: 'M8 2.2v2M6.2 8h.01M9.8 8h.01' }),
+      )
+    case 'human':
+      return svgElement('svg', attrs,
+        svgElement('circle', { cx: '8', cy: '5.3', r: '2.3' }),
+        svgElement('path', { d: 'M3.6 13.3a4.4 4.4 0 0 1 8.8 0' }),
+      )
+    case 'check':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M3.4 8.3 6.5 11.4 12.8 4.8' }),
+      )
+    case 'forward':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M4.5 11.5 11.5 4.5M6.8 4.5h4.7v4.7' }),
+      )
+    default:
+      return svgElement('svg', attrs, svgElement('circle', { cx: '8', cy: '8', r: '2.5' }))
+  }
+}
+
+function syncThemeButton() {
+  const skinBtn = $('skinBtn')
+  if (!skinBtn) return
+  let dict = null
+  try {
+    dict = typeof t === 'function' ? t() : null
+  } catch {
+    return
+  }
+  if (!dict) return
+  if (currentTheme === 'light') {
+    replaceContent(skinBtn, uiIcon('light'), dict.skinLight)
+    skinBtn.title = dict.skinTipLight
+    skinBtn.dataset.themeState = 'light'
+  } else if (currentSkin === 'carbon') {
+    replaceContent(skinBtn, uiIcon('carbon'), dict.skinCarbon)
+    skinBtn.title = dict.skinTipCarbon
+    skinBtn.dataset.themeState = 'carbon'
+  } else {
+    replaceContent(skinBtn, uiIcon('obsidian'), dict.skinObsidian)
+    skinBtn.title = dict.skinTipObsidian
+    skinBtn.dataset.themeState = 'obsidian'
+  }
+}
 
 function applyTheme(scheme) {
-  const isLight = scheme === 'light' || document.documentElement.classList.contains('light')
+  const isLight = scheme === 'light' || (scheme !== 'dark' && document.documentElement.classList.contains('light'))
+  currentTheme = isLight ? 'light' : 'dark'
   document.documentElement.classList.toggle('light', isLight)
+  document.documentElement.dataset.theme = currentTheme
+  syncThemeButton()
 }
 
 if (api?.on) {
@@ -67,6 +158,15 @@ let laterTierUserPref = null
 let lastRenderedLaterOpen = false
 let lastAutoSlimPreview = null
 let lastAutoSlimRefreshAt = 0
+let gbSmartBusy = false
+let gbSmartFeedback = null
+let smartHealing = false
+let smartHealProgress = ''
+let smartHealReceipt = null
+const delegatedAutoActions = new Map()
+let lastSafeErrorCode = ''
+let feedbackCategory = 'bug'
+let lastFeedbackDraft = null
 
 function applySkin(skin) {
   currentSkin = normalizeSkin(skin)
@@ -77,9 +177,13 @@ function applySkin(skin) {
 const I18N = {
   zh: {
     statusLabels: { healthy: '正常', warning: '待处理', error: '故障', neutral: '扫描中' },
-    skinObsidian: '◆ 黑曜',
-    skinCarbon: '◆ 碳金',
-    skinTip: '切换主题材质（A1 黑曜薄膜 ⇄ A3 锻造碳金）',
+    skinObsidian: '黑曜',
+    skinCarbon: '碳金',
+    skinLight: '浅色',
+    skinTip: '切换主题（深色黑曜 ⇄ 深色碳金 ⇄ 浅色）',
+    skinTipObsidian: '当前深色黑曜 · 点击切换至深色碳金',
+    skinTipCarbon: '当前深色碳金 · 点击切换至浅色模式',
+    skinTipLight: '当前浅色模式 · 点击切换至深色黑曜',
     dimShort: {
       runtime_watchdog: '守护',
       home_chat_bloat: '聊天',
@@ -120,8 +224,8 @@ const I18N = {
     machineTokenTotal: (tokens) => `累计 ${tokens} tokens`,
     machineTokenShortSample: '短样本按 3 天折算',
     machineTokenEngineNames: { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code', pi: 'Pi 本地', opencode: 'OpenCode', other: '其他估算' },
-    healBtnObsidian: (n) => `一键自愈 ${n} 项 ✦`,
-    healBtnCarbon: (n) => `一键自愈 ${n} 项 ◆`,
+    healBtnObsidian: (n) => `一键自愈 ${n} 项`,
+    healBtnCarbon: (n) => `一键自愈 ${n} 项`,
     healSubBase: '合并队列与安全优化，一次收口',
     healSub: (dismissed) => (dismissed > 0 ? `合并队列与安全优化 · ${dismissed} 项已忽略` : '合并队列与安全优化，一次收口'),
     nominalLine: '运行态最优 · 在线清理项已精简',
@@ -159,6 +263,151 @@ const I18N = {
     openCleanTabOk: '已按相同配置新建对话并收起该提醒。',
     fixFailedHint: (m) => `操作失败：${m}`,
     groupCount: (n) => `${n} 项`,
+    groupBloatDeckTitle: (n) => (n > 1 ? `${n} 个群聊快撑爆手机端` : '群聊会话过大'),
+    groupBloatDeckCount: (n) => `${n} 个群`,
+    groupBloatSubtitle: '别单独移出成员（会卡死手机端），建新群替换即可',
+    groupBloatRowNeedMove: (n) => `需先迁 ${n} 个定时，再换新群`,
+    groupBloatRowReadyErr: (n) => `${n} 席严重，可直接换新群`,
+    groupBloatRowReadyWarn: (n) => `${n} 席偏高，可直接换新群`,
+    groupBloatRowSafe: (n) => `${n} 席偏高，可安全刷新或换群`,
+    groupBloatSmartMoveCopyBtn: '一键迁定时并复制拉人名单',
+    groupBloatSmartMovingBtn: '迁定时中…',
+    groupBloatCopySwapBtn: '复制拉人名单',
+    groupBloatCopyOneSwapBtn: '复制拉人名单',
+    groupBloatHandoffBtn: '交给 Bot 跟进',
+    groupBloatHandoffBusyBtn: '发送中…',
+    groupBloatHandoffSentBtn: '已交 Bot',
+    groupBloatHandoffOpenBtn: '查看跟进 ↗',
+    groupBloatDetailsToggle: '查看细节',
+    groupBloatDetailsCollapse: '收起细节',
+    // v2.0.1 Smart Triage HUD & Drawers & Feedback
+    healthTitleHealthy: '一切正常',
+    healthTitleWarning: '建议处理',
+    healthTitleError: '需关注',
+    healthTitleNeutral: '正在扫描',
+    healthRankExpand: '算力',
+    healthRankCollapse: '收起',
+    healthAllClearSub: '各项运行平稳，当前无需处理',
+    healthSummaryAuto: (n) => `${n} 项一键修`,
+    healthSummaryAi: (n) => `${n} 项交 AI`,
+    healthSummaryHuman: (n) => `${n} 项手动`,
+    healthSummaryObserved: (n) => `${n} 项轻微观察`,
+    stNominalTitle: '一切正常',
+    stNominalSub: '所有核心维度平稳运行，暂无需要介入的事项。',
+    stNominalNoise: (n) => `另有 ${n} 项轻微观察记录已收纳在「7 维详情」。`,
+    stAutoTitle: '一键自动处理',
+    stAutoDesc: '低风险可逆操作，修复后自动复检',
+    stAutoCount: (n) => `${n} 项`,
+    stAutoBtn: (n) => `一键智能修复（${n} 项）`,
+    stAutoBusy: (p) => p || '正在智能修复…',
+    stAutoStuck: (n) => `取消 ${n} 条停滞的自动化运行`,
+    stAutoRerun: (n) => `重跑 ${n} 个失败的自动化`,
+    stAutoSchedCalibrate: (n) => `校准 ${n} 项自动化调度规则`,
+    stAutoMoveGroup: (n) => `迁走 ${n} 个群内定时任务`,
+    stAutoPlugin: (n) => `停用 ${n} 个故障插件`,
+    stAutoSoul: (n) => `补齐 ${n} 个 Bot 群聊静默守则`,
+    stAutoMcp: (n) => `收紧 ${n} 项高权限全局 MCP`,
+    stAutoOptimize: '1 项历史日志归档与在线安全优化',
+    stAutoSlim: '1 项无损磁盘安全瘦身',
+    stReceiptSummary: (ok, del, fail) => {
+      const parts = []
+      if (ok > 0) parts.push(`成功 ${ok} 项`)
+      if (del > 0) parts.push(`转交 AI 管家 ${del} 项`)
+      if (fail > 0) parts.push(`未完成 ${fail} 项`)
+      return parts.join(' · ') || '已处理'
+    },
+    stReceiptDismiss: '收起回执',
+    stReceiptDelegatedTag: (bot) => (bot ? `权限受限 · 已自动转交下方 AI 管家（责任 Bot：${bot}）` : '权限受限 · 已自动转交下方 AI 管家'),
+    stAiTitle: '交给 AI 管家闭环处理',
+    stAiDesc: '需多步交接或跨 Bot 权限，自动整理诊断要点派发',
+    stAiCount: (n) => `${n} 项`,
+    stAiBtn: (n) => `交给 AI 管家（${n} 项）`,
+    stAiBusy: '正在派发给 AI 管家…',
+    stAiInProgress: (bot) => (bot ? `AI 处理中 · ${bot}` : 'AI 处理中'),
+    stAiOpenChat: '打开处理会话 ↗',
+    stAiRedispatch: '重新派发',
+    stAiAutoClearHint: '下次体检确认问题消失后将自动核销',
+    stAiWorkTab: (n) => `${n} 个工作页上下文偏大（先保存交接再开新页）`,
+    stAiStaleItems: (n) => `${n} 条滞留任务提醒待核查收口`,
+    stAiHomeChat: (n) => `${n} 个 Bot 主聊天偏大，建议安全轮换`,
+    stAiLayers: (n) => `${n} 项 Bot 模型与档位配置调优`,
+    stAiDelegatedMove: (n, bots) => (bots ? `${n} 个群内定时受权限保护，需由所属 Bot（${bots}）代迁` : `${n} 个群内定时受权限保护，需交由 AI 管家代迁`),
+    stAiLostReply: (n) => `${n} 条群聊回复待补发核对`,
+    stAiGeneral: (n) => `${n} 项运行态异常需排查定位`,
+    stHumanTitle: '仅需你手动处理',
+    stHumanDesc: '仅保留需在界面中确认的操作',
+    stHumanCount: (n) => `${n} 项`,
+    stHumanGroupSubhead: '膨胀群聊替换',
+    stHumanGroupIntro: '别单独移出成员，新建群拉同批人后再整组删旧群',
+    stHumanRoomMoveFirst: '先迁定时，再建新群替换',
+    stHumanRoomSwapNow: '可直接建新群替换',
+    stHumanCopyRoster: '复制拉人名单',
+    stHumanCacheSubhead: '构建缓存清理',
+    stHumanCacheLine: '清理闲置项目构建缓存',
+    stHumanOpenCleanNest: '打开 CleanNest',
+    stHumanWorktreeLine: '清理已合并的闲置工作区',
+    stHumanViewWorktree: '查看回收命令',
+    findingsDetailsTitle: '全部异常详情与证据',
+    drawerVitals: '系统体征',
+    drawerDetails: '7 维详情',
+    drawerDetailsMeta: (n) => `${n} 条`,
+    feedbackEntry: '意见反馈',
+    detailsReconcile: (total, routed, obs, splitMoves, maint, deduped, totalActions) => {
+      const base = obs > 0
+        ? `共 ${total} 条原始发现（${routed} 条进首屏 · ${obs} 条低噪留档）`
+        : `共 ${total} 条原始发现已全部归入首屏`
+      const extras = []
+      if (splitMoves > 0) extras.push(`含 ${splitMoves} 项群定时拆出迁移`)
+      if (maint > 0) extras.push(`另并入 ${maint} 项系统维护优化`)
+      if (deduped > 0) extras.push(`合并 ${deduped} 项重复修复`)
+      return extras.length
+        ? `${base}；${extras.join('、')}，首屏共 ${totalActions} 项行动`
+        : `${base}，首屏共 ${totalActions} 项行动`
+    },
+    drawerFeedback: '意见反馈',
+    drawerFeedbackMeta: '免登录',
+    groupBloatMoveCopiedOk: (n) => `已安全迁走 ${n} 个定时，拉人名单已复制 — 建新群拉人后整组删旧群`,
+    groupBloatMoveManualCopyOk: (n) => `已安全迁走 ${n} 个定时，请从上方文本框复制拉人名单`,
+    groupBloatCopiedSwapHint: '已复制拉人名单 · 建新群后整组删旧群',
+    groupBloatCopiedOneHint: (name) => `已复制「${name}」拉人名单`,
+    fbTitle: '意见反馈',
+    fbSub: '免登录生成脱敏反馈单，绝不上传聊天内容或隐私',
+    fbCatLabel: '反馈分类',
+    fbCats: { bug: 'Bug 故障', suggestion: '体验建议', false_positive: '误报反馈', other: '其他' },
+    fbBodyLabel: '详细描述',
+    fbBodyPlaceholder: '简述遇到的问题、预期效果或改进建议（最多 600 字）…',
+    fbContactLabel: '联系方式（选填）',
+    fbContactPlaceholder: 'X 账号或邮箱，方便回访（留空也可提交）',
+    fbPrivacyNote: '仅附带版本、语言、主题、系统平台与非敏感错误码；不截屏，绝不附带任何聊天内容、群名、文件路径或凭据。',
+    fbMetaTitle: '将自动附带的脱敏元信息',
+    fbMetaVersion: '版本',
+    fbMetaLang: '语言',
+    fbMetaTheme: '主题',
+    fbMetaOs: '平台',
+    fbMetaErr: '错误码',
+    fbCancel: '取消',
+    fbSubmit: '生成并复制脱敏反馈单',
+    fbErrEmpty: '请先填写反馈内容（至少 4 个字）。',
+    fbReceiptTitle: '✓ 已生成并复制脱敏反馈单，感谢你的反馈！',
+    fbReceiptTitleManual: '已生成脱敏反馈单，请复制下方内容后前往提交：',
+    fbOpenIssue: '前往 GitHub Issue 提交 ↗',
+    fbCopyAgain: '再次复制',
+    fbDone: '完成',
+    fbCloseAria: '关闭意见反馈弹窗',
+    groupBloatSeatErr: (n) => `严重 ${n} 席`,
+    groupBloatSeatWarn: (n) => `偏高 ${n} 席`,
+    groupBloatScreenLabel: '手机首屏',
+    groupBloatScreenOver: (mult) => `超上限 ${mult}×`,
+    groupBloatScreenAlreadyOver: '首屏已超限',
+    groupBloatScreenNear: '逼近上限',
+    groupBloatScreenSafe: '安全线内',
+    groupBloatScreen: (cur, proj) => `手机首屏 ${cur} → 移出后约 ${proj}`,
+    groupBloatItems: (n) => `${n} 条`,
+    groupBloatToolPct: (p) => `工具 ${p}%`,
+    groupBloatAutoMineTitle: (n) => `群内定时 · ${n} 条`,
+    groupBloatAutoMineHint: () => '删旧群会断流；只改绑新群 7 天后仍复发，请先迁至新会话',
+    groupBloatAutoMine: (names) => `群内定时暗雷 ${names} —— 直接删旧群会断流；只改绑新群 7 天后仍会复发，需先迁移`,
+    groupBloatAutoNone: '0 群内定时 · 成员直接在群座位执行重工具堆积',
     tierLater: (n) => `可稍后处理（${n}）`,
     fixAllBusy: '自愈中…',
     fixAllDone: (ok, total) => `已自愈 ${ok}/${total} 项`,
@@ -311,8 +560,8 @@ const I18N = {
     dimsMeta: (p, t) => `${p}/${t}`,
     dimNoDetails: '无额外明细',
     orcaOffline: '离线',
-    daemonsOnline: (n, orph) => (typeof orph === 'number' ? `${n} 守护在线 · 孤儿 ${orph}` : `${n} 守护在线`),
-    orphansLabel: (v) => `孤儿 ${v ?? '--'}`,
+    daemonsOnline: (n) => (n > 0 ? `Orca 就绪 · ${n} 项后台守护在线` : 'Orca 就绪'),
+    orphansLabel: (v) => `发现 ${v ?? '--'} 个残留进程`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `磁盘余 ${v}G` : '磁盘 --'),
     pollLive: (s) => `${s}s 实时`,
     pollBg: (s) => `${s}s 后台`,
@@ -336,9 +585,13 @@ const I18N = {
   },
   en: {
     statusLabels: { healthy: 'Nominal', warning: 'Attention', error: 'Critical', neutral: 'Scanning' },
-    skinObsidian: '◆ Obsidian',
-    skinCarbon: '◆ Carbon',
-    skinTip: 'Toggle material skin (A1 Obsidian Halo ⇄ A3 Forged Carbon Gold)',
+    skinObsidian: 'Obsidian',
+    skinCarbon: 'Carbon',
+    skinLight: 'Light',
+    skinTip: 'Toggle theme (Obsidian Dark ⇄ Carbon Gold ⇄ Light)',
+    skinTipObsidian: 'Obsidian Dark · Click to switch to Carbon Gold',
+    skinTipCarbon: 'Carbon Gold · Click to switch to Light mode',
+    skinTipLight: 'Light mode · Click to switch to Obsidian Dark',
     dimShort: {
       runtime_watchdog: 'Core',
       home_chat_bloat: 'Chat',
@@ -379,8 +632,8 @@ const I18N = {
     machineTokenTotal: (tokens) => `${tokens} tokens total`,
     machineTokenShortSample: 'Short sample normalized to 3 days',
     machineTokenEngineNames: { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code', pi: 'Pi local', opencode: 'OpenCode', other: 'Other estimate' },
-    healBtnObsidian: (n) => `Self-Heal ${n} ✦`,
-    healBtnCarbon: (n) => `Self-Heal ${n} ◆`,
+    healBtnObsidian: (n) => `Self-Heal ${n}`,
+    healBtnCarbon: (n) => `Self-Heal ${n}`,
     healSubBase: 'Unified queue & safe cleanup',
     healSub: (dismissed) => (dismissed > 0 ? `Unified queue & safe cleanup · ${dismissed} muted` : 'Unified queue & safe cleanup'),
     nominalLine: 'Runtime optimal · online cleanups clear',
@@ -418,6 +671,160 @@ const I18N = {
     openCleanTabOk: 'Opened a clean matching tab and dismissed this alert.',
     fixFailedHint: (m) => `Action failed: ${m}`,
     groupCount: (n) => `${n} items`,
+    groupBloatDeckTitle: (n) => (n > 1 ? `${n} group chats risk freezing Mobile` : 'Group chat session too large'),
+    groupBloatDeckCount: (n) => `${n} rooms`,
+    groupBloatSubtitle: "Don't remove single bots (it freezes Mobile) — create a new group instead.",
+    groupBloatRowNeedMove: (n) => (n === 1 ? 'Move 1 schedule first, then swap' : `Move ${n} schedules first, then swap`),
+    groupBloatRowReadyErr: (n) => `${n} critical · ready to swap`,
+    groupBloatRowReadyWarn: (n) => `${n} bloated · ready to swap`,
+    groupBloatRowSafe: (n) => `${n} bloated · safe to reset or swap`,
+    groupBloatSmartMoveCopyBtn: 'Move schedules & copy member list',
+    groupBloatSmartMovingBtn: 'Moving…',
+    groupBloatCopySwapBtn: 'Copy member list',
+    groupBloatCopyOneSwapBtn: 'Copy member list',
+    groupBloatHandoffBtn: 'Hand off to Bot',
+    groupBloatHandoffBusyBtn: 'Sending…',
+    groupBloatHandoffSentBtn: 'Handed off',
+    groupBloatHandoffOpenBtn: 'Open thread ↗',
+    groupBloatDetailsToggle: 'View details',
+    groupBloatDetailsCollapse: 'Hide details',
+    // v2.0.1 Smart Triage HUD & Drawers & Feedback
+    healthTitleHealthy: 'All Clear',
+    healthTitleWarning: 'Recommended',
+    healthTitleError: 'Needs Attention',
+    healthTitleNeutral: 'Scanning',
+    healthRankExpand: 'Rank',
+    healthRankCollapse: 'Hide',
+    healthAllClearSub: 'Everything is running smoothly; nothing to act on',
+    healthSummaryAuto: (n) => `${n} auto-heal`,
+    healthSummaryAi: (n) => `${n} AI Butler`,
+    healthSummaryHuman: (n) => `${n} manual`,
+    healthSummaryObserved: (n) => `${n} quiet note(s)`,
+    stNominalTitle: 'Everything Looks Good',
+    stNominalSub: 'All core checks are steady and no intervention is needed right now.',
+    stNominalNoise: (n) => `${n} quiet observation(s) are available inside 7-Dim Details.`,
+    stAutoTitle: 'Auto-Heal Queue',
+    stAutoDesc: 'Low-risk reversible fixes with automatic re-verification',
+    stAutoCount: (n) => `${n}`,
+    stAutoBtn: (n) => `Smart Heal All (${n})`,
+    stAutoBusy: (p) => p || 'Smart-healing…',
+    stAutoStuck: (n) => `Cancel ${n} stuck automation run${n > 1 ? 's' : ''}`,
+    stAutoRerun: (n) => `Rerun ${n} failed automation${n > 1 ? 's' : ''}`,
+    stAutoSchedCalibrate: (n) => `Calibrate ${n} automation schedule rule${n > 1 ? 's' : ''}`,
+    stAutoMoveGroup: (n) => `Move ${n} in-group schedule${n > 1 ? 's' : ''} off room seat`,
+    stAutoPlugin: (n) => `Disable ${n} faulty plugin${n > 1 ? 's' : ''}`,
+    stAutoSoul: (n) => `Add group silence rule to ${n} bot${n > 1 ? 's' : ''}`,
+    stAutoMcp: (n) => `Tighten ${n} high-privilege global MCP${n > 1 ? 's' : ''}`,
+    stAutoOptimize: '1 safe online log archive & cleanup',
+    stAutoSlim: '1 lossless disk Auto-Slim pass',
+    stReceiptSummary: (ok, del, fail) => {
+      const parts = []
+      if (ok > 0) parts.push(`${ok} succeeded`)
+      if (del > 0) parts.push(`${del} routed to AI Butler`)
+      if (fail > 0) parts.push(`${fail} failed`)
+      return parts.join(' · ') || 'Finished'
+    },
+    stReceiptDismiss: 'Dismiss',
+    stReceiptDelegatedTag: (bot) => (bot ? `Permission boundary · moved to AI Butler queue (owner bot: ${bot})` : 'Permission boundary · moved to AI Butler queue'),
+    stAiTitle: 'Delegate to AI Butler',
+    stAiDesc: 'Multi-step handoffs or cross-bot permissions compiled into a diagnostic brief',
+    stAiCount: (n) => `${n}`,
+    stAiBtn: (n) => `AI Butler (${n})`,
+    stAiBusy: 'Sending to AI Butler…',
+    stAiInProgress: (bot) => (bot ? `AI Handling · ${bot}` : 'AI Handling'),
+    stAiOpenChat: 'Open Thread ↗',
+    stAiRedispatch: 'Re-send',
+    stAiAutoClearHint: 'Clears automatically once the next scan confirms resolution',
+    stAiWorkTab: (n) => `${n} oversized work tab${n > 1 ? 's' : ''} (save handoff before rotating)`,
+    stAiStaleItems: (n) => `${n} stalled item alert${n > 1 ? 's' : ''} needing triage & closure`,
+    stAiHomeChat: (n) => `${n} oversized bot Home Chat${n > 1 ? 's' : ''} to rotate safely`,
+    stAiLayers: (n) => `${n} bot model & effort config tuning`,
+    stAiDelegatedMove: (n, bots) => (bots ? `${n} in-group schedule${n > 1 ? 's' : ''} require owner bot (${bots}) to migrate` : `${n} in-group schedule${n > 1 ? 's' : ''} require AI Butler migration`),
+    stAiLostReply: (n) => `${n} unposted group repl${n > 1 ? 'ies' : 'y'} to verify`,
+    stAiGeneral: (n) => `${n} runtime issue${n > 1 ? 's' : ''} needing investigation`,
+    stHumanTitle: 'Needs You',
+    stHumanDesc: 'Only steps that must be done directly in the UI',
+    stHumanCount: (n) => `${n}`,
+    stHumanGroupSubhead: 'Oversized Group Replacement',
+    stHumanGroupIntro: 'Create a fresh group with the same members, then delete the old group',
+    stHumanRoomMoveFirst: 'Move schedule first, then swap group',
+    stHumanRoomSwapNow: 'Ready to swap to a new group',
+    stHumanCopyRoster: 'Copy member list',
+    stHumanCacheSubhead: 'Build Cache Cleanup',
+    stHumanCacheLine: 'Clean idle project build caches',
+    stHumanOpenCleanNest: 'Open CleanNest',
+    stHumanWorktreeLine: 'Reclaim merged idle worktrees',
+    stHumanViewWorktree: 'View commands',
+    findingsDetailsTitle: 'All Findings & Evidence',
+    drawerVitals: 'System Vitals',
+    drawerDetails: '7-Dim Details',
+    drawerDetailsMeta: (n) => `${n}`,
+    feedbackEntry: 'Feedback',
+    detailsReconcile: (total, routed, obs, splitMoves, maint, deduped, totalActions) => {
+      const base = obs > 0
+        ? `${total} raw findings (${routed} routed · ${obs} quiet archived)`
+        : `${total} raw findings, all routed`
+      const extras = []
+      if (splitMoves > 0) extras.push(`+${splitMoves} split schedule move${splitMoves > 1 ? 's' : ''}`)
+      if (maint > 0) extras.push(`+${maint} system maintenance`)
+      if (deduped > 0) extras.push(`-${deduped} merged duplicate${deduped > 1 ? 's' : ''}`)
+      return extras.length
+        ? `${base}; ${extras.join(', ')} = ${totalActions} queued actions`
+        : `${base} = ${totalActions} queued actions`
+    },
+    drawerFeedback: 'Feedback',
+    drawerFeedbackMeta: 'Local',
+    groupBloatMoveCopiedOk: (n) =>
+      n === 1
+        ? 'Moved 1 schedule and copied member list — create the new group, then delete the old one'
+        : `Moved ${n} schedules and copied member list — create the new group, then delete the old one`,
+    groupBloatMoveManualCopyOk: (n) =>
+      n === 1
+        ? 'Moved 1 schedule. Copy the member list from the box above.'
+        : `Moved ${n} schedules. Copy the member list from the box above.`,
+    groupBloatCopiedSwapHint: 'Copied member list · create new group, then delete old one',
+    groupBloatCopiedOneHint: (name) => `Copied member list for "${name}"`,
+    fbTitle: 'Send Feedback',
+    fbSub: 'No sign-in needed · anonymized local report, never uploads chats or secrets',
+    fbCatLabel: 'Category',
+    fbCats: { bug: 'Bug Report', suggestion: 'Suggestion', false_positive: 'False Positive', other: 'Other' },
+    fbBodyLabel: 'Details',
+    fbBodyPlaceholder: 'Describe what happened, expected behavior, or ideas (up to 600 chars)…',
+    fbContactLabel: 'Contact (optional)',
+    fbContactPlaceholder: 'X handle or email for follow-up (optional)',
+    fbPrivacyNote: 'Attaches only version, language, theme, OS, and safe error code. No screenshots, chat contents, group names, file paths, or credentials.',
+    fbMetaTitle: 'Anonymized metadata included',
+    fbMetaVersion: 'Version',
+    fbMetaLang: 'Lang',
+    fbMetaTheme: 'Theme',
+    fbMetaOs: 'OS',
+    fbMetaErr: 'Code',
+    fbCancel: 'Cancel',
+    fbSubmit: 'Copy Anonymized Report',
+    fbErrEmpty: 'Please enter a short description first (at least 4 characters).',
+    fbReceiptTitle: '✓ Anonymized report copied to clipboard — thank you!',
+    fbReceiptTitleManual: 'Anonymized report ready — copy below to submit:',
+    fbOpenIssue: 'Open GitHub Issue ↗',
+    fbCopyAgain: 'Copy Again',
+    fbDone: 'Done',
+    fbCloseAria: 'Close feedback dialog',
+    groupBloatSeatErr: (n) => `${n} critical`,
+    groupBloatSeatWarn: (n) => `${n} high`,
+    groupBloatScreenLabel: 'Mobile screen',
+    groupBloatScreenOver: (mult) => `${mult}× limit`,
+    groupBloatScreenAlreadyOver: 'already over',
+    groupBloatScreenNear: 'near limit',
+    groupBloatScreenSafe: 'within limit',
+    groupBloatScreen: (cur, proj) => `Mobile first screen ${cur} → about ${proj} after removal`,
+    groupBloatItems: (n) => `${n} items`,
+    groupBloatToolPct: (p) => `tools ${p}%`,
+    groupBloatAutoMineTitle: (n) => (n === 1 ? 'In-group schedule · 1' : `In-group schedules · ${n}`),
+    groupBloatAutoMineHint: (n) =>
+      n === 1
+        ? 'Deleting the old group breaks it; rebinding alone regrows in 7 days — move it first.'
+        : 'Deleting the old group breaks them; rebinding alone regrows in 7 days — move them first.',
+    groupBloatAutoMine: (names) => `In-group schedules: ${names} — deleting the old group breaks them; rebinding alone regrows in 7 days, move them first`,
+    groupBloatAutoNone: '0 in-group schedules · members pile heavy tool work directly in group seats',
     tierLater: (n) => `Can wait (${n})`,
     fixAllBusy: 'Healing…',
     fixAllDone: (ok, total) => `Healed ${ok}/${total}`,
@@ -570,8 +977,8 @@ const I18N = {
     dimsMeta: (p, t) => `${p}/${t}`,
     dimNoDetails: 'No extra details',
     orcaOffline: 'offline',
-    daemonsOnline: (n, orph) => (typeof orph === 'number' ? `${n} daemons online · Orphans ${orph}` : `${n} daemons online`),
-    orphansLabel: (v) => `Orphans ${v ?? '--'}`,
+    daemonsOnline: (n) => (n > 0 ? `Orca ready · ${n} daemons online` : 'Orca ready'),
+    orphansLabel: (v) => `${v ?? '--'} stray helper(s)`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `Disk ${v}G` : 'Disk --'),
     pollLive: (s) => `${s}s live`,
     pollBg: (s) => `${s}s bg`,
@@ -711,6 +1118,24 @@ function fmtKb(kb) {
   return n >= 1024 ? `${(n / 1024).toFixed(1)} MiB` : `${Math.round(n)} KB`
 }
 
+// Mirrors the backend _fmt_group_size_kb: integer KB below 1000 KB, decimal MB with two
+// decimals above, so group cards never mix `3500 KB` with `3.4 MiB`.
+function fmtGroupKb(kb) {
+  const n = Number(kb) || 0
+  return n >= 1000 ? `${(n / 1000).toFixed(2)} MB` : `${Math.round(n)} KB`
+}
+
+function fmtGroupRatio(kb, limitKb) {
+  const cur = Number(kb) || 0
+  const lim = Number(limitKb) || 0
+  if (lim <= 0) return fmtGroupKb(cur)
+  const curMb = cur >= 1000
+  const limMb = lim >= 1000
+  if (curMb && limMb) return `${(cur / 1000).toFixed(2)} / ${(lim / 1000).toFixed(2)} MB`
+  if (!curMb && !limMb) return `${Math.round(cur)} / ${Math.round(lim)} KB`
+  return `${fmtGroupKb(cur)} / ${fmtGroupKb(lim)}`
+}
+
 function fmtBytes(bytes) {
   const n = Math.max(0, Number(bytes) || 0)
   if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MiB`
@@ -747,14 +1172,10 @@ function applyStaticLabels() {
   document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en'
   const langBtn = $('langBtn')
   if (langBtn) langBtn.textContent = dict.langSwitchLabel
-  const skinBtn = $('skinBtn')
-  if (skinBtn) {
-    skinBtn.textContent = currentSkin === 'carbon' ? dict.skinCarbon : dict.skinObsidian
-    skinBtn.title = dict.skinTip
-  }
+  syncThemeButton()
   const rescanBtn = $('rescanBtn')
   if (rescanBtn) {
-    rescanBtn.textContent = scanning ? dict.rescanBusy : '↻'
+    replaceContent(rescanBtn, scanning ? dict.rescanBusy : uiIcon('refresh'))
     if (!snapshot) rescanBtn.title = dict.rescanTitle
   }
   if ($('heroLeverageKicker')) $('heroLeverageKicker').textContent = dict.heroLeverageKicker
@@ -768,10 +1189,15 @@ function applyStaticLabels() {
   if ($('testAlertBtn')) $('testAlertBtn').textContent = testingAlert ? dict.testAlertBusy : dict.testAlertBtn
   if ($('copyCliBtn')) $('copyCliBtn').textContent = dict.copyCliBtn
   if ($('dimsTitle')) $('dimsTitle').textContent = dict.dimsTitle
+  if ($('findingsDetailsTitle')) $('findingsDetailsTitle').textContent = dict.findingsDetailsTitle
   if ($('worktreeHygieneTitle') && !snapshot) $('worktreeHygieneTitle').textContent = dict.wtHygieneTitle
   if ($('loadingFindingsNote')) $('loadingFindingsNote').textContent = dict.loadingFindings
+  if ($('loadingSmartTriageNote')) $('loadingSmartTriageNote').textContent = dict.loadingFindings
+  if (typeof renderFeedbackDialogLabels === 'function') renderFeedbackDialogLabels()
   if (!snapshot) {
     if ($('statusBadge')) $('statusBadge').textContent = dict.statusLabels.neutral
+    if ($('machineTokenMain')) $('machineTokenMain').textContent = dict.machineTokenLoading
+    if ($('machineTokenTier')) $('machineTokenTier').textContent = ''
     if ($('tabBtnWs')) $('tabBtnWs').textContent = dict.deckTabWs(0)
     if ($('tabBtnBots')) $('tabBtnBots').textContent = dict.deckTabBots(0)
     if ($('tabBtnCron')) $('tabBtnCron').textContent = dict.deckTabCron(0)
@@ -1133,14 +1559,14 @@ function buildRankBrushSvg(grade) {
     svgElement('ellipse', { cx: '118', cy: '23', rx: '1.1', ry: '0.7', transform: 'rotate(-18 118 23)', fill: `url(#${gradId})`, opacity: '0.62' }),
     svgElement('circle', { cx: '15', cy: '89', r: '1.4', fill: `url(#${gradId})`, opacity: '0.68' }),
     svgElement('ellipse', { cx: '10', cy: '83', rx: '1.3', ry: '0.65', transform: 'rotate(-24 10 83)', fill: `url(#${gradId})`, opacity: '0.52' }),
-    // Restrained 18x18 vermilion noble-title seal chop (帝/王/公/侯/伯/子) at bottom-right corner
+    // Enlarged high-clarity vermilion noble-title seal chop (帝/王/公/侯/伯/子) at bottom-right corner
     (() => {
       const seal = RANK_NOBLE_SEALS[grade] || RANK_NOBLE_SEALS.C
       return svgElement('g', {
         class: `rank-seal-chop${seal.doubleFrame ? ' is-emperor' : ''}`,
         'data-seal': seal.char,
         'data-grade': grade,
-        transform: 'translate(105 77) rotate(2.8)',
+        transform: 'translate(99 71) scale(1.28) rotate(2.2)',
       },
         svgElement('rect', {
           class: 'rank-seal-frame',
@@ -1151,7 +1577,7 @@ function buildRankBrushSvg(grade) {
           rx: '2.2',
           fill: seal.doubleFrame ? 'var(--seal-emperor-bg, rgba(196, 48, 38, 0.2))' : 'var(--seal-bg, rgba(201, 56, 46, 0.14))',
           stroke: seal.doubleFrame ? 'var(--seal-emperor-border, #d84336)' : 'var(--seal-border, #c9382e)',
-          'stroke-width': seal.doubleFrame ? '1.42' : '1.3',
+          'stroke-width': seal.doubleFrame ? '1.46' : '1.35',
         }),
         seal.doubleFrame
           ? svgElement('rect', {
@@ -1163,8 +1589,8 @@ function buildRankBrushSvg(grade) {
             rx: '1.3',
             fill: 'none',
             stroke: 'var(--seal-emperor-border, #d84336)',
-            'stroke-width': '0.52',
-            opacity: '0.58',
+            'stroke-width': '0.58',
+            opacity: '0.64',
           })
           : null,
         svgElement('path', {
@@ -1172,7 +1598,7 @@ function buildRankBrushSvg(grade) {
           d: seal.d,
           fill: 'none',
           stroke: seal.doubleFrame ? 'var(--seal-emperor-ink, #e24d40)' : 'var(--seal-ink, #d6453a)',
-          'stroke-width': seal.strokeWidth,
+          'stroke-width': String(Math.max(1.18, Number(seal.strokeWidth) + 0.12)),
           'stroke-linecap': 'round',
           'stroke-linejoin': 'round',
         }),
@@ -1402,7 +1828,8 @@ function getConsultedRecord(snap, findingId) {
 
 function isManualPerItemAction(action) {
   const act = String(action || '')
-  return act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')
+  return act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:') ||
+    act.startsWith('move_automation_runs_in:') || act.startsWith('move_group_automations:')
 }
 
 function isBatchAutoFixable(f) {
@@ -1460,11 +1887,17 @@ function mergeGroupSteps(items) {
   return out
 }
 
+function isGroupBloatFreezeRisk(g) {
+  return Boolean(g && g.items.length === 1 && g.lead?.groupBloat && g.lead?.freezeCheck?.state === 'unsafe')
+}
+
 function triageFindings(snap) {
   const groups = groupFindings(snap.findings)
   const autoItems = []
   const you = []
   const later = []
+  const freezeRooms = []
+  let freezeInsertAt = -1
   for (const g of groups) {
     if (g.autoBatchable) {
       for (const f of g.items) {
@@ -1476,11 +1909,30 @@ function triageFindings(snap) {
           ...(isCodexManagedMcpFinding(f) ? { muteId: f.id, muteName: String(f.fixAction).split(':')[1] } : {}),
         })
       }
+    } else if (isGroupBloatFreezeRisk(g)) {
+      if (freezeInsertAt < 0) freezeInsertAt = you.length
+      freezeRooms.push(g)
     } else if (g.severity === 'error') {
       you.push(g)
     } else {
       later.push(g)
     }
+  }
+  if (freezeRooms.length) {
+    freezeRooms.sort((a, b) => {
+      const sevDiff = (a.severity === 'error' ? 0 : 1) - (b.severity === 'error' ? 0 : 1)
+      if (sevDiff !== 0) return sevDiff
+      return (Number(b.lead?.metric?.currentKb) || 0) - (Number(a.lead?.metric?.currentKb) || 0)
+    })
+    const deck = {
+      kind: 'groupBloatDeck',
+      key: 'group-chat-bloat-freeze-deck',
+      severity: freezeRooms.some((r) => r.severity === 'error') ? 'error' : 'warning',
+      items: freezeRooms.flatMap((r) => r.items),
+      rooms: freezeRooms,
+      lead: freezeRooms[0].lead,
+    }
+    you.splice(freezeInsertAt >= 0 ? freezeInsertAt : you.length, 0, deck)
   }
   for (const a of snap.telemetry?.optimizer?.autoActions || []) {
     if (a.action === 'run_workspace_cleanup:auto') continue
@@ -1631,6 +2083,395 @@ function renderAutoTier(tri, dismissedCount) {
   )
 }
 
+const GROUP_MOBILE_LIMIT_KB = 4096
+
+function roomMemberNamesOf(f) {
+  const gb = f && f.groupBloat
+  if (!gb) return []
+  if (Array.isArray(gb.memberNames) && gb.memberNames.length) {
+    return gb.memberNames.map((n) => String(n || '').trim()).filter(Boolean)
+  }
+  const seen = new Set()
+  const out = []
+  for (const m of gb.members || []) {
+    const name = String(m?.botName || '').trim()
+    if (name && !seen.has(name)) {
+      seen.add(name)
+      out.push(name)
+    }
+  }
+  return out
+}
+
+function buildGroupSwapListText(rooms, { includeSchedules = true } = {}) {
+  const isEn = currentLang === 'en'
+  const sep = isEn ? ', ' : '、'
+  const blocks = []
+  for (const item of rooms || []) {
+    const f = item?.lead || item
+    const gb = f && f.groupBloat
+    if (!gb) continue
+    const roomTag = gb.threadName ? `${gb.groupName} / ${gb.threadName}` : String(gb.groupName || '')
+    const names = roomMemberNamesOf(f)
+    const count = names.length || Number(gb.totalMembers) || 0
+    const lines = []
+    if (isEn) {
+      const botWord = count === 1 ? 'bot' : 'bots'
+      lines.push(`[${roomTag}] New group (${count} ${botWord}): ${names.join(sep)}`)
+    } else {
+      lines.push(`【${roomTag}】新建群拉 ${count} 人：${names.join(sep)}`)
+    }
+    const autos = Array.isArray(gb.automations) ? gb.automations : []
+    if (includeSchedules && autos.length) {
+      if (isEn) {
+        lines.push(autos.length === 1 ? 'Move schedule first (1):' : `Move schedules first (${autos.length}):`)
+        for (const a of autos) {
+          lines.push(`  · ${a.name} (${a.shortId}) → orca automations edit ${a.id} --runs-in new`)
+        }
+      } else {
+        lines.push(`需先迁定时（${autos.length}）：`)
+        for (const a of autos) {
+          lines.push(`  · ${a.name}（${a.shortId}）→ orca automations edit ${a.id} --runs-in new`)
+        }
+      }
+    }
+    blocks.push(lines.join('\n'))
+  }
+  return blocks.join('\n')
+}
+
+function collectRoomAutomations(rooms) {
+  const seen = new Set()
+  const out = []
+  for (const r of rooms || []) {
+    const f = r?.lead || r
+    for (const a of f?.groupBloat?.automations || []) {
+      const id = String(a?.id || '').trim()
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      out.push(a)
+    }
+  }
+  return out
+}
+
+function buildMoveAutomationsAction(autos) {
+  if (!autos || !autos.length) return ''
+  if (autos.length === 1) return `move_automation_runs_in:${autos[0].id}`
+  return `move_group_automations:${autos.map((a) => a.id).join(',')}`
+}
+
+function groupRoomRowSummaryText(f, dict) {
+  const gb = f && f.groupBloat
+  if (!gb) return ''
+  const autos = Array.isArray(gb.automations) ? gb.automations : []
+  if (autos.length) return dict.groupBloatRowNeedMove(autos.length)
+  const flagged = Number(gb.flaggedCount) || (Array.isArray(gb.members) ? gb.members.length : 0)
+  if (f.freezeCheck?.state === 'safe') return dict.groupBloatRowSafe(flagged)
+  if (Number(gb.errorCount) > 0 || f.severity === 'error') return dict.groupBloatRowReadyErr(flagged)
+  return dict.groupBloatRowReadyWarn(flagged)
+}
+
+function renderGroupBloatScreenBar(f) {
+  const dict = t()
+  const gb = f && f.groupBloat
+  if (!gb) return ''
+  const cur = Number(gb.firstKb)
+  const proj = Number(gb.projectedKb)
+  if (!(cur > 0 && proj > 0)) return ''
+  const state = f.freezeCheck?.state || 'unknown'
+  const isUnsafe = state === 'unsafe'
+  let badgeText = ''
+  if (isUnsafe) {
+    if (gb.existingOverflow) badgeText = dict.groupBloatScreenAlreadyOver
+    else if (proj >= GROUP_MOBILE_LIMIT_KB) badgeText = dict.groupBloatScreenOver((proj / GROUP_MOBILE_LIMIT_KB).toFixed(1))
+    else badgeText = dict.groupBloatScreenNear
+  } else if (state === 'safe') {
+    badgeText = dict.groupBloatScreenSafe
+  }
+  return element('div', { class: `gb-screen-strip${isUnsafe ? ' is-unsafe' : ' is-safe'}` },
+    element('div', { class: 'gb-screen-main' },
+      element('span', { class: 'gb-screen-lbl' }, dict.groupBloatScreenLabel),
+      element('span', { class: 'gb-screen-val' },
+        element('span', { class: 'gb-screen-from' }, fmtGroupKb(cur)),
+        element('span', { class: 'gb-screen-arrow', 'aria-hidden': 'true' }, '→'),
+        element('strong', { class: 'gb-screen-to' }, fmtGroupKb(proj)),
+      ),
+    ),
+    badgeText ? element('span', { class: 'gb-screen-badge' }, badgeText) : '',
+  )
+}
+
+function renderGroupBloatDetailRoom(g, snap) {
+  const dict = t()
+  const f = g.lead
+  const gb = f && f.groupBloat
+  if (!gb || !Array.isArray(gb.members) || !gb.members.length) return ''
+  const isErrRoom = Number(gb.errorCount) > 0 || f.severity === 'error'
+  const seatPills = [
+    Number(gb.errorCount) > 0
+      ? element('span', { class: 'gb-seat-pill is-err' }, dict.groupBloatSeatErr(Number(gb.errorCount)))
+      : '',
+    Number(gb.warningCount) > 0
+      ? element('span', { class: 'gb-seat-pill is-warn' }, dict.groupBloatSeatWarn(Number(gb.warningCount)))
+      : '',
+  ].filter(Boolean)
+
+  const singleSwapText = buildGroupSwapListText([g], { includeSchedules: true })
+  const roomHead = element('div', { class: 'gb-detail-head' },
+    element('div', { class: 'gb-room-title-group' },
+      element('h4', { class: 'gb-room-name' }, gb.groupName || f.title),
+      gb.threadName ? element('span', { class: 'gb-thread-tag' }, `/ ${gb.threadName}`) : '',
+      seatPills.length ? element('span', { class: 'gb-seat-pills' }, seatPills) : '',
+    ),
+    element('div', { class: 'gb-detail-head-actions' },
+      element('button', {
+        type: 'button',
+        class: 'btn btn-compact gb-copy-one-btn',
+        'data-gb-copy-one': singleSwapText,
+        'data-gb-room-name': gb.groupName || '',
+        'data-copy-id': `${f.id}:swap-list`,
+      }, dict.groupBloatCopyOneSwapBtn),
+      renderDismissButton(g),
+    ),
+  )
+
+  const screenBar = renderGroupBloatScreenBar(f)
+
+  const members = element('ul', { class: 'gb-members group-bloat-members' },
+    gb.members.map((mem) => {
+      const isErr = mem.status === 'error'
+      const limitKb = isErr ? Number(mem.errKb) : Number(mem.warnKb)
+      const pct = Number(mem.blobPct) || 0
+      const pctTone = pct >= 50 ? 'is-high' : pct >= 20 ? 'is-mid' : 'is-low'
+      const itemsCount = Number(mem.items) || 0
+      return element('li', { class: `gb-member-row${isErr ? ' is-err' : ' is-warn'}` },
+        element('div', { class: 'gb-mem-ident' },
+          element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
+          element('span', { class: 'gb-mem-name' }, mem.botName),
+          mem.agent ? element('span', { class: 'gb-mem-agent mono' }, mem.agent) : '',
+        ),
+        element('div', { class: 'gb-mem-metrics' },
+          element('span', { class: 'gb-mem-size-group' },
+            element('span', { class: 'gb-mem-ratio' }, fmtGroupRatio(mem.kb, limitKb)),
+            itemsCount > 0 ? element('span', { class: 'gb-mem-items' }, dict.groupBloatItems(itemsCount)) : '',
+          ),
+          pct > 0
+            ? element('span', { class: `gb-mem-pct ${pctTone}` }, dict.groupBloatToolPct(pct))
+            : '',
+        ),
+      )
+    }),
+  )
+
+  const autos = Array.isArray(gb.automations) ? gb.automations : []
+  const scheduleBox = autos.length
+    ? element('div', { class: 'gb-schedule-box is-auto-mine' },
+      element('div', { class: 'gb-schedule-head' },
+        element('i', { class: 'gb-schedule-dot', 'aria-hidden': 'true' }),
+        element('span', { class: 'gb-schedule-title' }, dict.groupBloatAutoMineTitle(autos.length)),
+      ),
+      element('ul', { class: 'gb-schedule-list' },
+        autos.map((a) =>
+          element('li', { class: 'gb-schedule-item' },
+            element('span', { class: 'gb-schedule-name' }, a.name),
+            element('code', { class: 'gb-schedule-id mono' }, a.shortId),
+          ),
+        ),
+      ),
+      element('p', { class: 'gb-schedule-sub' }, dict.groupBloatAutoMineHint(autos.length)),
+    )
+    : element('div', { class: 'gb-schedule-box is-zero' },
+      element('i', { class: 'gb-schedule-dot', 'aria-hidden': 'true' }),
+      element('span', { class: 'gb-schedule-zero-txt' }, dict.groupBloatAutoNone),
+    )
+
+  const evidenceFold = f.evidence
+    ? element('details', { class: 'finding-evidence-fold gb-evidence-fold' },
+      element('summary', {}, dict.evidenceTitle),
+      element('p', { class: 'finding-evidence' }, f.evidence),
+    )
+    : ''
+
+  return element('section', {
+    class: `gb-detail-room ${isErrRoom ? 'is-err' : 'is-warn'}`,
+    'data-finding-id': f.id || '',
+  },
+    roomHead,
+    screenBar,
+    members,
+    scheduleBox,
+    evidenceFold,
+  )
+}
+
+function renderGroupBloatHandoffButton(rooms, snap) {
+  const dict = t()
+  const lead = rooms[0]?.lead
+  if (!lead) return ''
+  const isConsulting = consultingFindings.has(lead.id)
+  const consulted = getConsultedRecord(snap, lead.id)
+  if (isConsulting) {
+    return element('button', { type: 'button', class: 'btn gb-secondary-btn', disabled: true }, dict.groupBloatHandoffBusyBtn)
+  }
+  if (consulted && consulted.chatId) {
+    const botName = consulted.targetBot || 'bot'
+    const isOpening = openingConsultChatId === consulted.chatId
+    return element('button', {
+      type: 'button',
+      class: 'btn gb-secondary-btn',
+      'data-open-consult-bot': botName,
+      'data-open-consult-chat': consulted.chatId,
+      disabled: isOpening,
+    }, isOpening ? dict.openingConsultChatBtn : dict.groupBloatHandoffOpenBtn)
+  }
+  if (consulted) {
+    return element('button', {
+      type: 'button',
+      class: 'btn gb-secondary-btn',
+      'data-gb-handoff': lead.id,
+      title: consulted.subject || dict.groupBloatHandoffSentBtn,
+    }, dict.groupBloatHandoffSentBtn)
+  }
+  return element('button', {
+    type: 'button',
+    class: 'btn gb-secondary-btn',
+    'data-gb-handoff': lead.id,
+  }, dict.groupBloatHandoffBtn)
+}
+
+function renderGroupBloatSmartCard(rooms, snap, { key, isUnsafeDeck = true } = {}) {
+  const dict = t()
+  if (!rooms || !rooms.length) return ''
+  const cardKey = key || rooms[0].key || 'group-chat-bloat-freeze-deck'
+  const isOpen = openMoreKeys.has(cardKey)
+  const allIds = rooms.flatMap((r) => r.items.filter(isDismissibleFinding).map((f) => f.id))
+  const allAutos = collectRoomAutomations(rooms)
+  const hasSchedules = allAutos.length > 0
+  const moveAction = buildMoveAutomationsAction(allAutos)
+  const cleanSwapText = buildGroupSwapListText(rooms, { includeSchedules: false })
+  const currentSwapText = buildGroupSwapListText(rooms, { includeSchedules: true })
+  const isMoving = gbSmartBusy || (moveAction && fixingActions.has(moveAction))
+
+  const head = element('div', { class: 'gb-head' },
+    element('h3', { class: 'tri-title gb-title' }, dict.groupBloatDeckTitle(rooms.length)),
+    element('div', { class: 'gb-head-right' },
+      allIds.length
+        ? element('button', {
+          type: 'button',
+          class: 'btn btn-ghost gb-dismiss-btn',
+          'data-dismiss-ids': allIds.join(','),
+          disabled: dismissBusy,
+        }, rooms.length > 1 ? dict.dismissAllBtn : dict.dismissBtn)
+        : '',
+    ),
+  )
+
+  const subtitleText = isUnsafeDeck
+    ? dict.groupBloatSubtitle
+    : (rooms[0].lead?.hint || dict.groupBloatSubtitle)
+  const subtitle = element('p', { class: 'gb-subtitle' }, subtitleText)
+
+  const summaryList = element('ul', { class: 'gb-summary-list' },
+    rooms.map((r) => {
+      const f = r.lead
+      const gb = f.groupBloat
+      const isErr = Number(gb.errorCount) > 0 || f.severity === 'error'
+      const hasAuto = Array.isArray(gb.automations) && gb.automations.length > 0
+      const label = gb.threadName ? `${gb.groupName} / ${gb.threadName}` : gb.groupName
+      return element('li', { class: `gb-summary-row${isErr ? ' is-err' : ' is-warn'}` },
+        element('button', {
+          type: 'button',
+          class: 'gb-summary-btn',
+          'data-gb-toggle-details': cardKey,
+          'aria-expanded': isOpen ? 'true' : 'false',
+        },
+          element('span', { class: 'gb-summary-left' },
+            element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
+            element('span', { class: 'gb-summary-name' }, label),
+          ),
+          element('span', { class: `gb-summary-status${hasAuto ? ' is-mine' : ' is-ready'}` },
+            groupRoomRowSummaryText(f, dict),
+          ),
+        ),
+      )
+    }),
+  )
+
+  const primaryBtn = hasSchedules
+    ? element('button', {
+      type: 'button',
+      class: 'btn btn-primary gb-primary-btn',
+      'data-gb-move-copy': moveAction,
+      'data-gb-swap-text': cleanSwapText,
+      'data-gb-auto-count': String(allAutos.length),
+      disabled: isMoving,
+    }, isMoving ? dict.groupBloatSmartMovingBtn : dict.groupBloatSmartMoveCopyBtn)
+    : element('button', {
+      type: 'button',
+      class: 'btn btn-primary gb-primary-btn',
+      'data-gb-copy-swap': cleanSwapText,
+      'data-gb-deck-copy': '1',
+    }, dict.groupBloatCopySwapBtn)
+
+  const secondaryBtn = hasSchedules
+    ? element('button', {
+      type: 'button',
+      class: 'btn gb-secondary-btn',
+      'data-gb-copy-swap': currentSwapText,
+      'data-gb-deck-copy': '1',
+    }, dict.groupBloatCopySwapBtn)
+    : renderGroupBloatHandoffButton(rooms, snap)
+
+  const detailsBtn = element('button', {
+    type: 'button',
+    class: 'tri-more-btn is-gb-more',
+    'data-gb-toggle-details': cardKey,
+    'aria-expanded': isOpen ? 'true' : 'false',
+  }, isOpen ? dict.groupBloatDetailsCollapse : dict.groupBloatDetailsToggle)
+
+  const actionBar = element('div', { class: 'gb-action-bar' },
+    primaryBtn,
+    element('div', { class: 'gb-action-subrow' },
+      secondaryBtn,
+      detailsBtn,
+    ),
+  )
+
+  const feedbackNode = gbSmartFeedback && gbSmartFeedback.key === cardKey && gbSmartFeedback.text
+    ? element('p', { class: `gb-inline-feedback is-${gbSmartFeedback.tone || 'ok'}`, role: 'status' }, gbSmartFeedback.text)
+    : ''
+
+  const drawer = element('details', {
+    class: 'gb-details-drawer',
+    'data-more-key': cardKey,
+    open: isOpen,
+  },
+    element('summary', { class: 'sr-only' }, dict.groupBloatDetailsToggle),
+    element('div', { class: 'gb-detail-rooms' },
+      rooms.map((r) => renderGroupBloatDetailRoom(r, snap)),
+    ),
+  )
+
+  const hasErr = rooms.some((r) => r.severity === 'error' || Number(r.lead?.groupBloat?.errorCount) > 0)
+  return element('article', {
+    class: `tri-card is-you gb-deck${hasErr ? '' : ' is-warn-deck'}${isUnsafeDeck ? '' : ' is-later-deck'}`,
+    'data-dim': rooms[0].lead?.dimension || 'home_chat_bloat',
+    'data-gb-state': hasSchedules ? 'move-first' : 'ready-to-swap',
+  },
+    head,
+    subtitle,
+    summaryList,
+    actionBar,
+    feedbackNode,
+    drawer,
+  )
+}
+
+function renderGroupBloatFreezeDeck(deck, snap) {
+  return renderGroupBloatSmartCard(deck.rooms || [], snap, { key: deck.key, isUnsafeDeck: true })
+}
+
 function renderRows(g, maxRows) {
   const dict = t()
   const rows = g.items.slice(0, maxRows)
@@ -1722,8 +2563,9 @@ function renderDetails(g, snap, label, openByDefault, hasInlineTrigger = false) 
   const failHint = consult.consultFailMsg
     ? element('span', { class: 'finding-fail-hint' }, dict.lastConsultFailed(consult.consultFailMsg))
     : ''
+  const hasFrontCopyButtons = hasFrontHandoffButtons(g) || Boolean(g.lead?.groupBloat)
   const buttons = [
-    hasFrontHandoffButtons(g) ? [] : renderCopyButtons(g),
+    hasFrontCopyButtons ? [] : renderCopyButtons(g),
     steps.length > 1 ? element('button', { type: 'button', class: 'btn', 'data-copy-steps': g.key }, dict.copySteps) : '',
     issueDraft ? element('button', { type: 'button', class: 'btn', 'data-copy-issue': g.key }, dict.copyIssue) : '',
     consult.actionNodes,
@@ -1772,6 +2614,12 @@ function renderLostReply(g) {
 }
 
 function renderYouCard(g, snap) {
+  if (g.kind === 'groupBloatDeck') {
+    return renderGroupBloatFreezeDeck(g, snap)
+  }
+  if (g.items.length === 1 && g.lead?.groupBloat) {
+    return renderGroupBloatSmartCard([g], snap, { key: g.key, isUnsafeDeck: g.lead?.freezeCheck?.state === 'unsafe' })
+  }
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
   const m = g.items.length === 1 ? g.lead.metric : null
@@ -1818,6 +2666,11 @@ function renderLaterTier(tri, snap) {
       : ''
   const items = tri.later
     .map((g) => {
+      if (g.items.length === 1 && g.lead?.groupBloat) {
+        return element('div', { class: 'tri-later-item is-gb-later', 'data-dim': g.lead.dimension || '' },
+          renderGroupBloatSmartCard([g], snap, { key: g.key, isUnsafeDeck: false }),
+        )
+      }
       const isOpen = openMoreKeys.has(g.key)
       const oneLine = g.lead.hint || g.lead.summary || ''
       const frontHandoff = hasFrontHandoffButtons(g)
@@ -1863,7 +2716,11 @@ function renderFindings(snap) {
   const bentoGrid = $('maintenanceBentoGrid')
   const dismissedCount = Number(snap.dismissedCount) || 0
   const tri = triageFindings(snap)
-  const autoNode = renderAutoTier(tri, dismissedCount)
+  // Avoid duplicate legacy self-heal strips inside the collapsible details drawer:
+  // primary self-heal lives in the Smart Triage action hub; keep the legacy strip strictly
+  // when Codex-managed MCP items require dedicated per-server permanent-mute controls.
+  const hasCodexMcp = tri.autoItems.some((item) => item && item.kind === 'fix' && typeof item.muteId === 'string')
+  const autoNode = hasCodexMcp ? renderAutoTier(tri, dismissedCount) : ''
   const hasBatch = Boolean(autoNode)
 
   if (batchBar) {
@@ -1878,7 +2735,15 @@ function renderFindings(snap) {
     renderAutoSlim(snap)
   }
 
-  if (!tri.autoItems.length && !tri.you.length && !tri.later.length) {
+  // When legacy batch strip is hidden, keep auto-fixable findings visible individually in 7-Dim Details
+  // so engineers can still inspect evidence or run targeted single-item fixes without duplicate batch counters.
+  const rawAutoFindings = !hasCodexMcp
+    ? groupFindings((snap.findings || []).filter((f) => f && isBatchAutoFixable(f)))
+    : []
+  const detailsLater = rawAutoFindings.length ? [...rawAutoFindings, ...tri.later] : tri.later
+  const detailsTri = rawAutoFindings.length ? { ...tri, later: detailsLater } : tri
+
+  if (!tri.autoItems.length && !tri.you.length && !detailsLater.length) {
     const partial = snap.dimensions?.find((d) => d.homeChatScan === 'incomplete')
     if (partial) {
       replaceContent(listEl, element('p', { class: 'empty-note' }, partial.summary), renderDismissedFooter(dismissedCount))
@@ -1891,18 +2756,18 @@ function renderFindings(snap) {
         )
         : ''
     replaceContent(listEl, element('div', { class: 'nominal-ribbon' },
-      element('span', {}, element('strong', {}, '✦'), ' ', dict.nominalLine),
+      element('span', { class: 'st-nominal-left' }, element('span', { class: 'st-nominal-ico', 'aria-hidden': 'true' }, uiIcon('check')), dict.nominalLine),
       restoreBtn,
     ))
     return
   }
 
   const youNodes = tri.you.length ? element('div', { class: 'tier-you' }, tri.you.map((g) => renderYouCard(g, snap))) : ''
-  const showSeparateFooter = !tri.autoItems.length && dismissedCount > 0
+  const showSeparateFooter = !hasBatch && dismissedCount > 0
   replaceContent(listEl,
     batchBar ? '' : autoNode,
     youNodes,
-    renderLaterTier(tri, snap),
+    renderLaterTier(detailsTri, snap),
     showSeparateFooter ? renderDismissedFooter(dismissedCount) : '',
   )
 }
@@ -2252,6 +3117,7 @@ async function refreshAutoSlim(force = false) {
     if (!res?.ok || !res.autoSlim) throw new Error(res?.message || t().autoSlimFailed('preview'))
     lastAutoSlimRefreshAt = Date.now()
     renderAutoSlim(snapshot, res.autoSlim)
+    if (snapshot) renderSmartTriage(snapshot)
   } catch (error) {
     if (card) card.dataset.state = 'error'
     if (stats) stats.textContent = t().autoSlimFailed(String(error?.message || '').trim())
@@ -3125,7 +3991,15 @@ function renderGuardsFooter(snap) {
   const badDaemons = daemons.filter((d) => !d.ok)
   const orphans = mac.orphanMcpCount
   const hasOrphans = typeof orphans === 'number' && orphans > 0
-  const diskStr = dict.diskFreeLabel(mac.diskFreeGb)
+
+  const feedbackBtn = element('button', {
+    type: 'button',
+    class: 'footer-feedback-btn',
+    id: 'openFeedbackBtn',
+    'data-open-feedback': '1',
+    'aria-haspopup': 'dialog',
+    'aria-controls': 'feedbackDialog',
+  }, dict.feedbackEntry)
 
   if (rtOk && badDaemons.length === 0 && !hasOrphans) {
     const tipParts = [
@@ -3133,32 +4007,1018 @@ function renderGuardsFooter(snap) {
       ...daemons.map((d) => `${shortDaemonName(d.label)}: ok`),
     ]
     replaceContent(el,
-      element('span', { title: tipParts.join(' · ') },
-        element('i', { class: 'guard-dot', style: 'display:inline-block;margin-right:5px' }),
-        dict.daemonsOnline(daemons.length, mac.cleannestInstalled !== false ? orphans : null),
+      element('span', { class: 'guards-foot-left' },
+        element('span', { class: 'guards-foot-status', title: tipParts.join(' · ') },
+          element('i', { class: 'guard-dot', 'aria-hidden': 'true' }),
+          dict.daemonsOnline(daemons.length),
+        ),
       ),
-      element('span', {}, diskStr),
+      feedbackBtn,
     )
     return
   }
 
   const pills = [
     element('span', { class: 'guard-pill' },
-      element('i', { class: `guard-dot ${rtOk ? '' : 'is-err'}` }),
+      element('i', { class: `guard-dot ${rtOk ? '' : 'is-err'}`, 'aria-hidden': 'true' }),
       'Orca ',
       rt.pid ? `PID ${rt.pid}` : dict.orcaOffline,
     ),
     ...badDaemons.map((d) => element('span', { class: 'guard-pill' },
-      element('i', { class: 'guard-dot is-warn' }),
+      element('i', { class: 'guard-dot is-warn', 'aria-hidden': 'true' }),
       shortDaemonName(d.label),
     )),
     ...(hasOrphans ? [element('span', { class: 'guard-pill' },
-      element('i', { class: 'guard-dot is-warn' }),
+      element('i', { class: 'guard-dot is-warn', 'aria-hidden': 'true' }),
       dict.orphansLabel(orphans),
     )] : []),
-    element('span', { class: 'guard-pill' }, diskStr),
   ]
-  replaceContent(el, pills)
+  replaceContent(el,
+    element('span', { class: 'guards-foot-left' }, pills),
+    feedbackBtn,
+  )
+}
+
+function shortHashHex(str) {
+  let h = 0x811c9dc5
+  const s = String(str || '')
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return (h >>> 0).toString(16).padStart(8, '0')
+}
+
+function recordSafeErrorCode(raw) {
+  const code = String(raw || '').trim().toUpperCase()
+  if (SAFE_ERROR_CODE_RE.test(code)) {
+    lastSafeErrorCode = code
+  }
+}
+
+function isTransientNoiseFinding(f) {
+  if (!f) return false
+  const id = String(f.id || '')
+  if (id === 'work-tab-scan-incomplete' || id.includes('-scan-incomplete')) return true
+  if (f.severity !== 'error' && !f.fixable) {
+    if (id === 'mac-thermal-sustained' || id.startsWith('trend-') || id === 'mac-orphan-mcp') return true
+  }
+  return false
+}
+
+/**
+ * v2.0.1 Smart Triage Engine:
+ * Deduplicates and folds raw 7-dimension findings into at most 3 calm action queues:
+ *   A. Auto-Heal Queue (low-risk reversible allowlisted actions)
+ *   B. Delegate to AI Butler Queue (multi-step / cross-bot / handoff items)
+ *   C. Needs You Queue (only UI-required human actions, zero technical jargon)
+ */
+function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
+  const dict = t()
+  const findings = Array.isArray(snap?.findings) ? snap.findings : []
+  const autoActions = []
+  const seenAutoAct = new Set()
+  const pushAutoAct = (act) => {
+    const clean = String(act || '').trim()
+    if (!clean || seenAutoAct.has(clean)) return false
+    seenAutoAct.add(clean)
+    autoActions.push(clean)
+    return true
+  }
+
+  // Group A buckets
+  let stuckCount = 0
+  let rerunCount = 0
+  let schedCalibCount = 0
+  let moveGroupCount = 0
+  let pluginCount = 0
+  let soulCount = 0
+  let mcpCount = 0
+  let dedupedAutoCount = 0
+  const activeGroupMoveIds = new Set()
+
+  // Group B buckets
+  const aiDelegatedMoves = []
+  const aiWorkTabs = []
+  const aiStaleItems = []
+  const aiHomeChats = []
+  const aiLayers = []
+  const aiLostReplies = []
+  const aiGeneral = []
+
+  // Group C buckets
+  const humanRooms = []
+  let humanCacheFinding = null
+  let humanWorktreeFinding = null
+  let suppressedNoiseCount = 0
+
+  for (const f of findings) {
+    if (!f) continue
+    const id = String(f.id || '')
+    const act = String(f.fixAction || '').trim()
+
+    if (isTransientNoiseFinding(f)) {
+      suppressedNoiseCount += 1
+      continue
+    }
+
+    // Group bloat rooms: move schedules -> Group A (or Group B if permission-delegated), room swap -> Group C
+    if (f.groupBloat) {
+      const gb = f.groupBloat
+      const autos = Array.isArray(gb.automations) ? gb.automations : []
+      let roomHasPendingMove = false
+      for (const a of autos) {
+        const aid = String(a?.id || '').trim()
+        if (!aid) continue
+        const moveAct = `move_automation_runs_in:${aid}`
+        activeGroupMoveIds.add(moveAct)
+        const delegatedRec = delegatedAutoActions.get(moveAct)
+        if (delegatedRec) {
+          aiDelegatedMoves.push({
+            id: `delegated-move:${aid}`,
+            action: moveAct,
+            name: a.name || aid.slice(0, 8),
+            shortId: a.shortId || aid.slice(0, 8),
+            targetBot: delegatedRec.targetBot || '',
+            reason: delegatedRec.reason || '',
+          })
+          roomHasPendingMove = true
+        } else if (pushAutoAct(moveAct)) {
+          moveGroupCount += 1
+          roomHasPendingMove = true
+        }
+      }
+      humanRooms.push({
+        id,
+        groupName: gb.groupName || f.title,
+        threadName: gb.threadName || null,
+        hasPendingMove: roomHasPendingMove,
+        swapText: buildGroupSwapListText([f], { includeSchedules: false }),
+        finding: f,
+      })
+      continue
+    }
+
+    // Group C non-group human items
+    if (id === 'idle-worktree-exclusive-cache') {
+      humanCacheFinding = f
+      continue
+    }
+    if (id === 'squash-merged-idle-worktrees') {
+      humanWorktreeFinding = f
+      continue
+    }
+
+    // Group A allowlisted low-risk reversible fixes
+    if (f.fixable && act) {
+      if (act.startsWith('cancel_stuck_automation_run:')) {
+        if (pushAutoAct(act)) stuckCount += 1
+        else dedupedAutoCount += 1
+        continue
+      }
+      if (act.startsWith('rerun_automation:')) {
+        if (pushAutoAct(act)) rerunCount += 1
+        else dedupedAutoCount += 1
+        continue
+      }
+      if (
+        act.startsWith('dedupe_automation_triggers:') ||
+        act.startsWith('add_once_deadline:') ||
+        act.startsWith('stagger_pi_schedule:')
+      ) {
+        if (pushAutoAct(act)) schedCalibCount += 1
+        else dedupedAutoCount += 1
+        continue
+      }
+      if (act.startsWith('disable_faulty_plugin:')) {
+        if (pushAutoAct(act)) pluginCount += 1
+        else dedupedAutoCount += 1
+        continue
+      }
+      if (act.startsWith('append_soul_no_reply_rule:')) {
+        if (pushAutoAct(act)) soulCount += 1
+        else dedupedAutoCount += 1
+        continue
+      }
+      if (act.startsWith('tighten_codex_global_mcp:')) {
+        if (pushAutoAct(act)) mcpCount += 1
+        else dedupedAutoCount += 1
+        continue
+      }
+      if (act.startsWith('open_clean_tab:')) {
+        aiWorkTabs.push(f)
+        continue
+      }
+      if (act.startsWith('stop_external_worker:')) {
+        aiStaleItems.push(f)
+        continue
+      }
+    }
+
+    // Group B multi-step / judgment / context handoff items
+    if (id.startsWith('work-tab-bloat-')) {
+      aiWorkTabs.push(f)
+    } else if (
+      id === 'item-legacy-stale-summary' ||
+      id.startsWith('item-stale-') ||
+      id.startsWith('item-dead-worker-') ||
+      id.startsWith('worker-early-crash-') ||
+      id.startsWith('external-worker-stuck-')
+    ) {
+      aiStaleItems.push(f)
+    } else if (id.startsWith('chat-bloat-')) {
+      aiHomeChats.push(f)
+    } else if (id === 'bot-3layer-mismatch') {
+      aiLayers.push(f)
+    } else if (f.lostReply) {
+      aiLostReplies.push(f)
+    } else {
+      aiGeneral.push(f)
+    }
+  }
+
+  // Prune stale delegated move entries once resolved by a newer scan
+  for (const key of [...delegatedAutoActions.keys()]) {
+    if (!activeGroupMoveIds.has(key)) delegatedAutoActions.delete(key)
+  }
+
+  const hasSafeOpt = (snap?.telemetry?.optimizer?.autoActions || []).some(
+    (a) => a && a.action && a.action !== 'run_workspace_cleanup:auto',
+  )
+  if (hasSafeOpt) {
+    pushAutoAct('optimize_all:safe')
+  }
+  const hasReclaimSlim = Boolean(slimPreview && Number(slimPreview.reclaimableBytes) > 0)
+  if (hasReclaimSlim) {
+    pushAutoAct('auto_slim:apply')
+  }
+
+  const autoLines = []
+  if (stuckCount > 0) autoLines.push(dict.stAutoStuck(stuckCount))
+  if (rerunCount > 0) autoLines.push(dict.stAutoRerun(rerunCount))
+  if (moveGroupCount > 0) autoLines.push(dict.stAutoMoveGroup(moveGroupCount))
+  if (schedCalibCount > 0) autoLines.push(dict.stAutoSchedCalibrate(schedCalibCount))
+  if (pluginCount > 0) autoLines.push(dict.stAutoPlugin(pluginCount))
+  if (soulCount > 0) autoLines.push(dict.stAutoSoul(soulCount))
+  if (mcpCount > 0) autoLines.push(dict.stAutoMcp(mcpCount))
+  if (hasSafeOpt) autoLines.push(dict.stAutoOptimize)
+  if (hasReclaimSlim) autoLines.push(dict.stAutoSlim)
+
+  const aiLines = []
+  const aiSourceItems = []
+  if (aiDelegatedMoves.length > 0) {
+    const bots = [...new Set(aiDelegatedMoves.map((x) => x.targetBot).filter(Boolean))].join(' / ')
+    aiLines.push({ kind: 'delegated-move', text: dict.stAiDelegatedMove(aiDelegatedMoves.length, bots) })
+    aiSourceItems.push(...aiDelegatedMoves.map((x) => ({
+      id: x.id,
+      kind: 'delegated-move',
+      title: `Migrate group schedule "${x.name}" (${x.shortId}) to --runs-in new`,
+      targetBot: x.targetBot,
+      detail: x.reason || 'Protected by group-room edit permission policy',
+      action: x.action,
+    })))
+  }
+  if (aiWorkTabs.length > 0) {
+    aiLines.push({ kind: 'work-tab', text: dict.stAiWorkTab(aiWorkTabs.length) })
+    aiSourceItems.push(...aiWorkTabs.map((f) => ({
+      id: f.id,
+      kind: 'work-tab',
+      title: f.summary || f.title,
+      targetBot: f.botName || '',
+      detail: f.hint || f.evidence || '',
+    })))
+  }
+  if (aiStaleItems.length > 0) {
+    aiLines.push({ kind: 'stale-items', text: dict.stAiStaleItems(aiStaleItems.length) })
+    aiSourceItems.push(...aiStaleItems.map((f) => ({
+      id: f.id,
+      kind: 'stale-items',
+      title: f.title,
+      targetBot: f.botName || '',
+      detail: f.summary || f.hint || '',
+    })))
+  }
+  if (aiHomeChats.length > 0) {
+    aiLines.push({ kind: 'home-chat', text: dict.stAiHomeChat(aiHomeChats.length) })
+    aiSourceItems.push(...aiHomeChats.map((f) => ({
+      id: f.id,
+      kind: 'home-chat',
+      title: f.title,
+      targetBot: f.botName || '',
+      detail: f.hint || '',
+    })))
+  }
+  if (aiLayers.length > 0) {
+    aiLines.push({ kind: 'layers', text: dict.stAiLayers(aiLayers.length) })
+    aiSourceItems.push(...aiLayers.map((f) => ({
+      id: f.id,
+      kind: 'layers',
+      title: f.summary || f.title,
+      targetBot: '',
+      detail: f.hint || '',
+    })))
+  }
+  if (aiLostReplies.length > 0) {
+    aiLines.push({ kind: 'lost-reply', text: dict.stAiLostReply(aiLostReplies.length) })
+    aiSourceItems.push(...aiLostReplies.map((f) => ({
+      id: f.id,
+      kind: 'lost-reply',
+      title: f.title,
+      targetBot: f.lostReply?.latest?.botName || f.botName || '',
+      detail: f.safeSummary || f.hint || '',
+    })))
+  }
+  if (aiGeneral.length > 0) {
+    aiLines.push({ kind: 'general', text: dict.stAiGeneral(aiGeneral.length) })
+    aiSourceItems.push(...aiGeneral.map((f) => ({
+      id: f.id,
+      kind: 'general',
+      title: f.summary || f.title,
+      targetBot: f.botName || '',
+      detail: f.hint || '',
+    })))
+  }
+
+  const aiKeySeed = aiSourceItems.map((x) => x.id).sort().join('|')
+  const aiBatchFindingId = aiSourceItems.length ? `smart-triage-ai:${shortHashHex(aiKeySeed)}` : ''
+
+  const humanCount = humanRooms.length + (humanCacheFinding ? 1 : 0) + (humanWorktreeFinding ? 1 : 0)
+  const rawFindingsTotal = findings.length
+  const routedFindingsCount = Math.max(0, rawFindingsTotal - suppressedNoiseCount)
+  const splitScheduleMovesCount = moveGroupCount + aiDelegatedMoves.length
+  const maintenanceExtraCount = (hasSafeOpt ? 1 : 0) + (hasReclaimSlim ? 1 : 0)
+  const totalQueuedActions = autoActions.length + aiSourceItems.length + humanCount
+
+  return {
+    autoActions,
+    autoLines,
+    autoCount: autoActions.length,
+    aiLines,
+    aiSourceItems,
+    aiCount: aiSourceItems.length,
+    aiRawCount: aiSourceItems.length,
+    aiBatchFindingId,
+    humanRooms,
+    humanCacheFinding,
+    humanWorktreeFinding,
+    humanCount,
+    suppressedNoiseCount,
+    rawFindingsTotal,
+    routedFindingsCount,
+    splitScheduleMovesCount,
+    maintenanceExtraCount,
+    dedupedAutoCount,
+    totalQueuedActions,
+    isAllClear: autoActions.length === 0 && aiSourceItems.length === 0 && humanCount === 0,
+  }
+}
+
+function buildAiPrescription(snap, tri, lang) {
+  const isEn = lang === 'en'
+  const lines = []
+  if (isEn) {
+    lines.push(`Doctor v${snap?.pluginVersion || '2.0.1'} Diagnostic Brief (${tri.aiSourceItems.length} item(s))`)
+    lines.push('Guardrails: Read-only audit first; never write Orca SQLite; never interrupt active worktrees; ask confirmation before risky mutations.')
+    lines.push('Items to handle:')
+  } else {
+    lines.push(`Doctor v${snap?.pluginVersion || '2.0.1'} 智能分诊诊断要点（共 ${tri.aiSourceItems.length} 项）`)
+    lines.push('安全边界：先只读核验再处理，严禁写 Orca SQLite，严禁中断进行中的活跃工作区，涉及不可逆改动前先确认。')
+    lines.push('待闭环事项：')
+  }
+  tri.aiSourceItems.slice(0, 12).forEach((item, idx) => {
+    const owner = item.targetBot ? (isEn ? ` [owner bot: ${item.targetBot}]` : ` [责任 Bot：${item.targetBot}]`) : ''
+    const detail = item.detail ? ` — ${String(item.detail).slice(0, 120)}` : ''
+    lines.push(`${idx + 1}. ${item.title}${owner}${detail}`)
+  })
+  lines.push(
+    isEn
+      ? 'Acceptance: Re-run read-only audit after handling and confirm all listed findings have cleared.'
+      : '验收标准：处理完毕后只读复跑体检，确认上述事项均已消除并回报结论。',
+  )
+  return lines.join('\n')
+}
+
+function renderReconcileMeta(snap, tri) {
+  const dict = t()
+  const reconcileEl = $('detailsReconcileBar')
+  if (reconcileEl) {
+    if (tri.rawFindingsTotal > 0) {
+      reconcileEl.hidden = false
+      reconcileEl.textContent = dict.detailsReconcile(
+        tri.rawFindingsTotal,
+        tri.routedFindingsCount,
+        tri.suppressedNoiseCount,
+        tri.splitScheduleMovesCount,
+        tri.maintenanceExtraCount,
+        tri.dedupedAutoCount,
+        tri.totalQueuedActions,
+      )
+    } else {
+      reconcileEl.hidden = true
+      reconcileEl.textContent = ''
+    }
+  }
+  const metaEl = $('findingsDetailsMeta')
+  if (metaEl) {
+    const total = Array.isArray(snap?.findings) ? snap.findings.length : 0
+    metaEl.textContent = dict.drawerDetailsMeta ? dict.drawerDetailsMeta(total) : String(total)
+  }
+}
+
+function renderSmartHealReceipt() {
+  const dict = t()
+  if (!smartHealReceipt) return ''
+  const r = smartHealReceipt
+  const steps = Array.isArray(r.steps) ? r.steps : []
+  const tone = r.failedCount > 0 ? 'is-err' : r.delegatedCount > 0 ? 'is-delegated' : 'is-ok'
+  return element('div', { class: `st-receipt ${tone}`, role: 'status' },
+    element('div', { class: 'st-receipt-head' },
+      element('span', { class: 'st-receipt-summary' }, dict.stReceiptSummary(r.succeededCount, r.delegatedCount, r.failedCount)),
+      element('button', { type: 'button', class: 'btn-link st-receipt-close', 'data-st-clear-receipt': '1' }, dict.stReceiptDismiss),
+    ),
+    steps.length
+      ? element('ul', { class: 'st-receipt-list' },
+        steps.map((s) => {
+          const glyphNode = s.status === 'succeeded'
+            ? '✓'
+            : s.status === 'delegated'
+              ? uiIcon('forward')
+              : '✕'
+          const subText =
+            s.status === 'delegated'
+              ? dict.stReceiptDelegatedTag(s.targetBot)
+              : s.status === 'failed'
+                ? (s.reason || s.message)
+                : ''
+          return element('li', { class: `st-receipt-row is-${s.status}` },
+            element('span', { class: 'st-receipt-glyph', 'aria-hidden': 'true' }, glyphNode),
+            element('div', { class: 'st-receipt-copy' },
+              element('span', { class: 'st-receipt-label' }, s.label || s.action),
+              subText ? element('span', { class: 'st-receipt-note' }, subText) : '',
+            ),
+          )
+        }),
+      )
+      : '',
+  )
+}
+
+function renderSmartTriage(snap) {
+  const dict = t()
+  const host = $('smartTriageBody')
+  if (!host) return
+  const tri = buildSmartTriage(snap, lastAutoSlimPreview)
+  renderReconcileMeta(snap, tri)
+
+  const receiptNode = renderSmartHealReceipt()
+
+  if (tri.isAllClear) {
+    replaceContent(host,
+      receiptNode,
+      element('div', { class: 'st-nominal-bar', 'data-st-queue': 'nominal' },
+        element('span', { class: 'st-nominal-left' },
+          element('span', { class: 'st-nominal-ico', 'aria-hidden': 'true' }, uiIcon('check')),
+          element('span', { class: 'st-nominal-title' }, dict.stNominalTitle),
+          element('span', { class: 'st-nominal-sub' }, `· ${dict.stNominalSub}`),
+        ),
+        tri.suppressedNoiseCount > 0
+          ? element('span', { class: 'st-nominal-sub' }, dict.stNominalNoise(tri.suppressedNoiseCount))
+          : '',
+      ),
+    )
+    return
+  }
+
+  const cardSeverity = snap.status === 'error' ? 'error' : 'warning'
+  const headTitle = cardSeverity === 'error' ? dict.healthTitleError : dict.healthTitleWarning
+  const passed = snap.summary?.passedDimensions ?? 0
+  const totalDims = snap.summary?.totalDimensions ?? 7
+  const summaryParts = [dict.ledNominal(passed, totalDims)]
+  if (tri.autoCount > 0) summaryParts.push(dict.healthSummaryAuto(tri.autoCount))
+  if (tri.aiCount > 0) summaryParts.push(dict.healthSummaryAi(tri.aiCount))
+  if (tri.humanCount > 0) summaryParts.push(dict.healthSummaryHuman(tri.humanCount))
+
+  const actionNodes = []
+  if (tri.autoCount > 0) {
+    const busy = smartHealing || fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
+    actionNodes.push(
+      element('button', {
+        type: 'button',
+        class: 'btn st-primary-btn',
+        'data-st-smart-heal': '1',
+        disabled: busy,
+      },
+        uiIcon('heal'),
+        busy ? dict.stAutoBusy(smartHealProgress) : dict.stAutoBtn(tri.autoCount),
+      ),
+    )
+  }
+
+  let aiConsulted = null
+  let aiFailMsg = ''
+  if (tri.aiCount > 0) {
+    const fid = tri.aiBatchFindingId
+    const isDispatching = consultingFindings.has(fid)
+    aiConsulted = getConsultedRecord(snap, fid)
+    aiFailMsg = failedConsultMessages.get(fid) || ''
+    const botName = aiConsulted?.targetBot || ''
+    const isOpening = Boolean(aiConsulted?.chatId) && openingConsultChatId === aiConsulted.chatId
+
+    if (aiConsulted) {
+      actionNodes.push(
+        element('div', { class: 'st-ai-status-strip' },
+          element('span', { class: 'st-ai-badge' }, uiIcon('ai'), dict.stAiInProgress(botName)),
+          aiConsulted.chatId
+            ? element('button', {
+              type: 'button',
+              class: 'btn st-ai-open-btn',
+              'data-open-consult-bot': botName,
+              'data-open-consult-chat': aiConsulted.chatId,
+              disabled: isOpening,
+            }, isOpening ? dict.openingConsultChatBtn : dict.stAiOpenChat)
+            : '',
+          element('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-compact',
+            'data-st-delegate-ai': 'force',
+            disabled: isDispatching,
+          }, dict.stAiRedispatch),
+        ),
+      )
+    } else {
+      actionNodes.push(
+        element('button', {
+          type: 'button',
+          class: 'btn st-ai-btn',
+          'data-st-delegate-ai': '1',
+          disabled: isDispatching,
+        },
+          uiIcon('ai'),
+          isDispatching ? dict.stAiBusy : dict.stAiBtn(tri.aiCount),
+        ),
+      )
+    }
+  }
+
+  const sections = []
+
+  // Group A: Auto-Heal Queue
+  if (tri.autoCount > 0) {
+    sections.push(
+      element('div', { class: 'st-group', 'data-st-queue': 'auto' },
+        element('div', { class: 'st-group-head' },
+          element('span', { class: 'st-group-label' }, uiIcon('heal'), dict.stAutoTitle),
+          element('span', { class: 'st-group-count mono' }, dict.stAutoCount(tri.autoCount)),
+        ),
+        element('ul', { class: 'st-preview-list' },
+          tri.autoLines.map((line) =>
+            element('li', { class: 'st-preview-row' },
+              element('i', { class: 'st-bullet is-auto', 'aria-hidden': 'true' }),
+              element('span', { class: 'st-preview-text' }, line),
+            ),
+          ),
+        ),
+      ),
+    )
+  }
+
+  // Group B: Delegate to AI Butler Queue
+  if (tri.aiCount > 0) {
+    sections.push(
+      element('div', { class: `st-group${aiConsulted ? ' is-handling' : ''}`, 'data-st-queue': 'ai' },
+        element('div', { class: 'st-group-head' },
+          element('span', { class: 'st-group-label' }, uiIcon('ai'), dict.stAiTitle),
+          element('span', { class: 'st-group-count mono' },
+            aiConsulted ? dict.stAiInProgress('') : dict.stAiCount(tri.aiCount),
+          ),
+        ),
+        element('ul', { class: 'st-preview-list' },
+          tri.aiLines.map((item) =>
+            element('li', { class: 'st-preview-row' },
+              element('i', { class: `st-bullet ${item.kind === 'delegated-move' ? 'is-warn' : 'is-ai'}`, 'aria-hidden': 'true' }),
+              element('span', { class: 'st-preview-text' }, item.text),
+            ),
+          ),
+        ),
+        aiConsulted ? element('p', { class: 'st-ai-clear-hint' }, dict.stAiAutoClearHint) : '',
+        aiFailMsg ? element('p', { class: 'finding-fail-hint' }, dict.lastConsultFailed(aiFailMsg)) : '',
+      ),
+    )
+  }
+
+  // Group C: Needs You Queue (strictly zero technical jargon on main surface; swap hint scoped to group rooms only)
+  if (tri.humanCount > 0) {
+    const humanParts = []
+    if (tri.humanRooms.length > 0) {
+      const roomRows = tri.humanRooms.map((room) => {
+        const roomLabel = room.threadName ? `${room.groupName} / ${room.threadName}` : room.groupName
+        return element('div', { class: 'st-human-row' },
+          element('div', { class: 'st-human-copy' },
+            element('span', { class: 'st-human-name' }, roomLabel),
+            element('span', { class: 'st-human-meta' },
+              room.hasPendingMove ? dict.stHumanRoomMoveFirst : dict.stHumanRoomSwapNow,
+            ),
+          ),
+          element('button', {
+            type: 'button',
+            class: 'btn st-human-btn',
+            'data-st-copy-roster': room.swapText,
+            'data-st-room-name': room.groupName,
+          }, dict.stHumanCopyRoster),
+        )
+      })
+      humanParts.push(
+        element('div', { class: 'st-human-sub' },
+          element('p', { class: 'st-human-note' }, dict.stHumanGroupIntro),
+          element('div', { class: 'st-human-list' }, roomRows),
+        ),
+      )
+    }
+    const extraRows = []
+    if (tri.humanCacheFinding) {
+      extraRows.push(
+        element('div', { class: 'st-human-row' },
+          element('div', { class: 'st-human-copy' },
+            element('span', { class: 'st-human-name' }, dict.stHumanCacheLine),
+          ),
+          element('button', {
+            type: 'button',
+            class: 'btn st-human-btn',
+            'data-st-open-cleannest': '1',
+          }, dict.stHumanOpenCleanNest),
+        ),
+      )
+    }
+    if (tri.humanWorktreeFinding) {
+      extraRows.push(
+        element('div', { class: 'st-human-row' },
+          element('div', { class: 'st-human-copy' },
+            element('span', { class: 'st-human-name' }, dict.stHumanWorktreeLine),
+          ),
+          element('button', {
+            type: 'button',
+            class: 'btn st-human-btn',
+            'data-st-open-worktree': '1',
+          }, dict.stHumanViewWorktree),
+        ),
+      )
+    }
+    if (extraRows.length > 0) {
+      humanParts.push(
+        element('div', { class: `st-human-sub${tri.humanRooms.length > 0 ? ' is-separated' : ''}` },
+          element('div', { class: 'st-human-list' }, extraRows),
+        ),
+      )
+    }
+    sections.push(
+      element('div', { class: 'st-group', 'data-st-queue': 'human' },
+        element('div', { class: 'st-group-head' },
+          element('span', { class: 'st-group-label' }, uiIcon('human'), dict.stHumanTitle),
+          element('span', { class: 'st-group-count mono' }, dict.stHumanCount(tri.humanCount)),
+        ),
+        humanParts,
+      ),
+    )
+  }
+
+  replaceContent(host,
+    element('article', { class: 'st-card', 'data-severity': cardSeverity },
+      element('div', { class: 'st-head' },
+        element('div', { class: 'st-head-left' },
+          element('h2', { class: 'st-head-title' }, headTitle),
+          element('span', { class: 'st-head-meta mono' }, summaryParts.join(' · ')),
+        ),
+      ),
+      actionNodes.length ? element('div', { class: 'st-action-bar' }, actionNodes) : '',
+      receiptNode,
+      element('div', { class: 'st-groups' }, sections),
+    ),
+  )
+}
+
+async function doSmartHeal() {
+  if (smartHealing || fixingAll || !api?.plugin || !snapshot) return
+  const dict = t()
+  const tri = buildSmartTriage(snapshot, lastAutoSlimPreview)
+  if (!tri.autoActions.length) return
+
+  smartHealing = true
+  smartHealReceipt = null
+  smartHealProgress = currentLang === 'en'
+    ? `Healing ${tri.autoActions.length} item(s)…`
+    : `正在修复 ${tri.autoActions.length} 项…`
+  renderSmartTriage(snapshot)
+
+  try {
+    let res = null
+    try {
+      res = await api.plugin.request('doctor.smartHeal', { actions: tri.autoActions })
+    } catch {
+      res = null
+    }
+    // Graceful fallback if talking to an older mocked bridge without doctor.smartHeal
+    if (!res || !Array.isArray(res.steps)) {
+      const steps = []
+      let succeededCount = 0
+      let delegatedCount = 0
+      let failedCount = 0
+      let lastSnap = snapshot
+      for (let i = 0; i < tri.autoActions.length; i += 1) {
+        const act = tri.autoActions[i]
+        smartHealProgress = currentLang === 'en'
+          ? `Healing (${i + 1}/${tri.autoActions.length})…`
+          : `正在修复 (${i + 1}/${tri.autoActions.length})…`
+        renderSmartTriage(snapshot)
+        let r = null
+        try {
+          if (act === 'optimize_all:safe') {
+            r = await api.plugin.request('doctor.optimize', { action: act })
+          } else if (act === 'auto_slim:apply') {
+            r = await api.plugin.request('doctor.autoSlim', { action: 'apply' })
+          } else {
+            r = await api.plugin.request('doctor.fix', { action: act })
+          }
+        } catch (e) {
+          r = { ok: false, message: e?.message || String(e) }
+        }
+        if (r?.snapshot) lastSnap = r.snapshot
+        const delegated = !r?.ok && r?.delegationSuggested === true
+        const status = r?.ok ? 'succeeded' : delegated ? 'delegated' : 'failed'
+        if (status === 'succeeded') succeededCount += 1
+        else if (status === 'delegated') delegatedCount += 1
+        else failedCount += 1
+        steps.push({
+          action: act,
+          label: act,
+          status,
+          message: String(r?.humanMessage || r?.message || ''),
+          reason: r?.reason || '',
+          errorCode: r?.errorCode || '',
+          delegationSuggested: delegated,
+          targetBot: r?.targetBot || '',
+        })
+      }
+      res = {
+        ok: failedCount === 0,
+        action: 'smart_heal_all:safe',
+        totalCount: steps.length,
+        succeededCount,
+        delegatedCount,
+        failedCount,
+        steps,
+        message: dict.stReceiptSummary(succeededCount, delegatedCount, failedCount),
+        snapshot: lastSnap,
+      }
+    }
+
+    for (const step of res.steps || []) {
+      if (step.errorCode) recordSafeErrorCode(step.errorCode)
+      if (step.status === 'delegated' || step.delegationSuggested) {
+        delegatedAutoActions.set(step.action, {
+          action: step.action,
+          label: step.label || step.action,
+          targetBot: step.targetBot || '',
+          reason: step.reason || step.message || '',
+          errorCode: step.errorCode || '',
+        })
+      }
+    }
+
+    smartHealReceipt = res
+    if (res.snapshot) {
+      renderAll(res.snapshot)
+    } else if (snapshot) {
+      renderSmartTriage(snapshot)
+    }
+    showBanner(res.failedCount > 0 ? 'err' : 'ok', res.message || dict.stReceiptSummary(res.succeededCount, res.delegatedCount, res.failedCount))
+  } catch (err) {
+    const msg = err?.message || String(err)
+    smartHealReceipt = {
+      ok: false,
+      totalCount: tri.autoActions.length,
+      succeededCount: 0,
+      delegatedCount: 0,
+      failedCount: 1,
+      steps: [{ action: 'smart_heal_all:safe', label: dict.stAutoTitle, status: 'failed', message: msg, reason: msg }],
+      message: msg,
+    }
+    if (snapshot) renderSmartTriage(snapshot)
+    showBanner('err', t().fixCallErr(msg))
+  } finally {
+    smartHealing = false
+    smartHealProgress = ''
+    if (snapshot) renderSmartTriage(snapshot)
+  }
+}
+
+async function doDelegateAiQueue(force = false) {
+  if (!snapshot || !api?.plugin) return
+  const tri = buildSmartTriage(snapshot, lastAutoSlimPreview)
+  if (!tri.aiCount || !tri.aiBatchFindingId) return
+  const prescription = buildAiPrescription(snapshot, tri, currentLang)
+  await doConsult(prescription, tri.aiBatchFindingId, { force })
+  if (snapshot) renderSmartTriage(snapshot)
+}
+
+function detectSafeOsLabel() {
+  const ua = String(navigator?.userAgent || navigator?.platform || '').toLowerCase()
+  if (ua.includes('mac')) return 'macOS'
+  if (ua.includes('win')) return 'Windows'
+  if (ua.includes('linux')) return 'Linux'
+  return 'Unknown'
+}
+
+function collectSanitizedFeedbackMeta() {
+  const version = String(snapshot?.pluginVersion || '2.0.1').replace(/[^0-9.a-zA-Z-]/g, '').slice(0, 24) || '2.0.1'
+  const lang = currentLang === 'zh' ? 'zh' : 'en'
+  const themeMode = document.documentElement.classList.contains('light') ? 'light' : 'dark'
+  const skin = currentSkin === 'carbon' ? 'carbon' : 'obsidian'
+  const os = detectSafeOsLabel()
+  const errorCode = SAFE_ERROR_CODE_RE.test(lastSafeErrorCode) ? lastSafeErrorCode : 'none'
+  return { version, lang, theme: `${themeMode}/${skin}`, os, errorCode }
+}
+
+function sanitizeFeedbackUserText(raw, maxLen = FEEDBACK_MAX_CHARS) {
+  return String(raw || '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, '')
+    .replace(
+      /\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{16,}|wt_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|Authorization\s*:\s*Basic\s+[A-Za-z0-9+/=._-]{6,}|Basic\s+[A-Za-z0-9+/=]{12,})/gi,
+      '<REDACTED>',
+    )
+    .replace(/(["']\bcookie\b["']\s*[:=]\s*["'])([^"'\r\n]{4,})/gi, '$1<REDACTED>')
+    .replace(/(\bcookie\s*:\s*)([^\r\n"'}]{4,})/gi, '$1<REDACTED>')
+    .replace(
+      /(["']?\b(?:token|api[_-]?key|secret|password|passwd|auth|bearer|cookie)\b["']?\s*[:=]\s*["']?)([^\s"',;\]})]{4,})/gi,
+      '$1<REDACTED>',
+    )
+    .replace(/(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^\s"'`<>]+/g, '<local-path>')
+    .replace(/\b(?:orca_session_id:[A-Za-z0-9_-]+|task_[0-9a-f]{12})\b/gi, '<redacted-id>')
+    .replace(/```/g, "'''")
+    .trim()
+    .slice(0, maxLen)
+}
+
+function buildFeedbackSubmission({ category, body, contact } = {}) {
+  const dict = t()
+  const validCat = ['bug', 'suggestion', 'false_positive', 'other'].includes(category) ? category : 'bug'
+  const cleanBody = sanitizeFeedbackUserText(body, FEEDBACK_MAX_CHARS)
+  const cleanContact = sanitizeFeedbackUserText(contact, 80).replace(/[\r\n]+/g, ' ')
+  const meta = collectSanitizedFeedbackMeta()
+  const catLabelEn = { bug: 'Bug', suggestion: 'Suggestion', false_positive: 'False Positive', other: 'Other' }[validCat]
+  const catLabelLocal = dict.fbCats?.[validCat] || catLabelEn
+  const firstLine = cleanBody.split(/\r?\n/)[0].slice(0, 60)
+  const issueTitle = `[${catLabelEn}] ${firstLine || 'Doctor for Orca feedback'}`
+  const mdLines = [
+    `### ${catLabelLocal} (${catLabelEn})`,
+    '',
+    cleanBody,
+    '',
+    ...(cleanContact ? [`- **Contact**: ${cleanContact}`] : []),
+    '',
+    '### Anonymized Environment Metadata',
+    `- **Doctor Version**: v${meta.version}`,
+    `- **Language**: ${meta.lang}`,
+    `- **Theme**: ${meta.theme}`,
+    `- **OS**: ${meta.os}`,
+    `- **Error Code**: ${meta.errorCode}`,
+    '- **Privacy**: Generated locally without screenshots, chat contents, room names, file paths, or credentials.',
+  ]
+  const markdown = mdLines.join('\n')
+  const query = [
+    `title=${encodeURIComponent(issueTitle)}`,
+    `body=${encodeURIComponent(markdown.slice(0, 1800))}`,
+    `labels=${encodeURIComponent(validCat === 'bug' ? 'bug' : 'feedback')}`,
+  ].join('&')
+  return {
+    category: validCat,
+    meta,
+    title: issueTitle,
+    markdown,
+    issueUrl: `${DOCTOR_REPO_ISSUES_URL}?${query}`,
+  }
+}
+
+function renderFeedbackDialogLabels() {
+  const dict = t()
+  if ($('feedbackDialogTitle')) $('feedbackDialogTitle').textContent = dict.fbTitle
+  if ($('feedbackDialogSub')) $('feedbackDialogSub').textContent = dict.fbSub
+  if ($('feedbackCloseBtn')) $('feedbackCloseBtn').setAttribute('aria-label', dict.fbCloseAria)
+  if ($('feedbackCatLabel')) $('feedbackCatLabel').textContent = dict.fbCatLabel
+  if ($('feedbackBodyLabel')) $('feedbackBodyLabel').textContent = dict.fbBodyLabel
+  if ($('feedbackBodyInput')) $('feedbackBodyInput').placeholder = dict.fbBodyPlaceholder
+  if ($('feedbackContactLabel')) $('feedbackContactLabel').textContent = dict.fbContactLabel
+  if ($('feedbackContactInput')) $('feedbackContactInput').placeholder = dict.fbContactPlaceholder
+  if ($('feedbackPrivacyNote')) $('feedbackPrivacyNote').textContent = dict.fbPrivacyNote
+  if ($('feedbackCancelBtn')) $('feedbackCancelBtn').textContent = dict.fbCancel
+  if ($('feedbackSubmitBtn')) $('feedbackSubmitBtn').textContent = dict.fbSubmit
+  if ($('feedbackOpenIssueBtn')) $('feedbackOpenIssueBtn').textContent = dict.fbOpenIssue
+  if ($('feedbackCopyAgainBtn')) $('feedbackCopyAgainBtn').textContent = dict.fbCopyAgain
+  if ($('feedbackDoneBtn')) $('feedbackDoneBtn').textContent = dict.fbDone
+
+  const group = $('feedbackCatGroup')
+  if (group) {
+    for (const btn of group.querySelectorAll?.('[data-fb-cat]') || []) {
+      const cat = btn.dataset?.fbCat || btn.getAttribute?.('data-fb-cat')
+      if (cat && dict.fbCats?.[cat]) btn.textContent = dict.fbCats[cat]
+      const sel = cat === feedbackCategory
+      btn.classList?.toggle('is-selected', sel)
+      btn.setAttribute?.('aria-checked', sel ? 'true' : 'false')
+    }
+  }
+
+  const metaBox = $('feedbackMetaPreview')
+  if (metaBox) {
+    const meta = collectSanitizedFeedbackMeta()
+    replaceContent(metaBox,
+      element('div', { class: 'fb-meta-title' }, dict.fbMetaTitle),
+      element('div', { class: 'fb-meta-chips mono' },
+        element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaVersion}: v${meta.version}`),
+        element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaLang}: ${meta.lang}`),
+        element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaOs}: ${meta.os}`),
+        element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaTheme}: ${meta.theme}`),
+        element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaErr}: ${meta.errorCode}`),
+      ),
+    )
+  }
+}
+
+function updateFeedbackCharCount() {
+  const input = $('feedbackBodyInput')
+  const counter = $('feedbackCharCounter')
+  if (!input || !counter) return
+  const len = String(input.value || '').length
+  counter.textContent = `${len} / ${FEEDBACK_MAX_CHARS}`
+  counter.classList.toggle('is-near-limit', len >= FEEDBACK_MAX_CHARS - 40)
+}
+
+function openFeedbackDialog() {
+  const dlg = $('feedbackDialog')
+  if (!dlg) return
+  lastFeedbackDraft = null
+  if ($('feedbackForm')) $('feedbackForm').hidden = false
+  if ($('feedbackReceipt')) $('feedbackReceipt').hidden = true
+  if ($('feedbackErrorNote')) {
+    $('feedbackErrorNote').hidden = true
+    $('feedbackErrorNote').textContent = ''
+  }
+  renderFeedbackDialogLabels()
+  updateFeedbackCharCount()
+  if (typeof dlg.showModal === 'function') {
+    if (!dlg.open) dlg.showModal()
+  } else {
+    dlg.open = true
+    dlg.setAttribute?.('open', '')
+  }
+  $('feedbackBodyInput')?.focus?.()
+}
+
+function closeFeedbackDialog() {
+  const dlg = $('feedbackDialog')
+  if (!dlg) return
+  if (typeof dlg.close === 'function') {
+    if (dlg.open) dlg.close()
+  } else {
+    dlg.open = false
+    dlg.removeAttribute?.('open')
+  }
+}
+
+async function submitFeedbackForm() {
+  const dict = t()
+  const bodyEl = $('feedbackBodyInput')
+  const contactEl = $('feedbackContactInput')
+  const errEl = $('feedbackErrorNote')
+  const rawBody = String(bodyEl?.value || '').trim()
+  if (rawBody.length < 4) {
+    if (errEl) {
+      errEl.textContent = dict.fbErrEmpty
+      errEl.hidden = false
+    }
+    bodyEl?.focus?.()
+    return null
+  }
+  if (errEl) {
+    errEl.hidden = true
+    errEl.textContent = ''
+  }
+  const submission = buildFeedbackSubmission({
+    category: feedbackCategory,
+    body: rawBody,
+    contact: contactEl?.value || '',
+  })
+  lastFeedbackDraft = submission
+  const copyRes = await writeClipboardReliable(submission.markdown)
+  if ($('feedbackForm')) $('feedbackForm').hidden = true
+  if ($('feedbackReceipt')) $('feedbackReceipt').hidden = false
+  if ($('feedbackReceiptTitle')) {
+    $('feedbackReceiptTitle').textContent = copyRes.ok ? dict.fbReceiptTitle : dict.fbReceiptTitleManual
+  }
+  if ($('feedbackReceiptPreview')) {
+    $('feedbackReceiptPreview').textContent = submission.markdown
+  }
+  if (bodyEl) bodyEl.value = ''
+  updateFeedbackCharCount()
+  return { ...submission, copied: copyRes.ok }
 }
 
 function renderAll(snap) {
@@ -3185,7 +5045,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.9.0'
+    const ver = snap.pluginVersion || '2.0.1'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)
@@ -3196,6 +5056,7 @@ function renderAll(snap) {
 
   renderHeaderAndMatrix(snap)
   renderHeroPod(snap)
+  renderSmartTriage(snap)
   renderFindings(snap)
   renderVitalsBand(snap)
   renderAutoSlim(snap)
@@ -3402,18 +5263,30 @@ async function openCleanNestRepo() {
 
 async function doToggleSkin() {
   if (switchingSkin) return
-  const next = currentSkin === 'carbon' ? 'obsidian' : 'carbon'
-  applySkin(next)
+  let nextSkin = currentSkin
+  let nextTheme = currentTheme
+  if (currentTheme === 'light') {
+    nextTheme = 'dark'
+    nextSkin = 'obsidian'
+  } else if (currentSkin === 'obsidian') {
+    nextTheme = 'dark'
+    nextSkin = 'carbon'
+  } else {
+    nextTheme = 'light'
+    nextSkin = 'obsidian'
+  }
+  applyTheme(nextTheme)
+  applySkin(nextSkin)
   applyStaticLabels()
   if (snapshot) {
-    renderAll({ ...snapshot, skin: next })
+    renderAll({ ...snapshot, skin: nextSkin })
   }
   if (!api?.plugin) return
   switchingSkin = true
   const btn = $('skinBtn')
   if (btn) btn.disabled = true
   try {
-    await api.plugin.request('doctor.setSkin', { skin: next })
+    await api.plugin.request('doctor.setSkin', { skin: nextSkin })
   } catch {
     // local preference already applied visually
   } finally {
@@ -3469,7 +5342,7 @@ async function doRescan() {
     scanning = false
     if (btn) {
       btn.disabled = false
-      btn.textContent = '↻'
+      replaceContent(btn, uiIcon('refresh'))
     }
   }
 }
@@ -3580,13 +5453,24 @@ async function doFix(action) {
       if (nextSnap) renderAll(nextSnap)
       showBanner('ok', res.message || (isCleanTab ? dict.openCleanTabOk : dict.fixOkDefault))
     } else {
+      if (res?.errorCode) recordSafeErrorCode(res.errorCode)
+      if (res?.delegationSuggested === true && action.startsWith('move_automation_runs_in:')) {
+        delegatedAutoActions.set(action, {
+          action,
+          targetBot: res?.targetBot || '',
+          reason: res?.reason || res?.humanMessage || res?.message || '',
+          errorCode: res?.errorCode || '',
+        })
+      }
       if (res?.snapshot) renderAll(res.snapshot)
-      failedFixMessages.set(action, res?.message || dict.fixErrDefault)
+      const shownMsg = res?.humanMessage || res?.message || dict.fixErrDefault
+      failedFixMessages.set(action, shownMsg)
       if (snapshot) {
         renderHeaderAndMatrix(snapshot)
+        renderSmartTriage(snapshot)
         renderFindings(snapshot)
       }
-      showBanner('err', res?.message || dict.fixErrDefault)
+      showBanner('err', shownMsg)
     }
   } catch (err) {
     const msg = err?.message || String(err)
@@ -3685,7 +5569,10 @@ async function doConsult(symptom, findingId, options = {}) {
     consultingFindings.add(fid)
     failedConsultMessages.delete(fid)
     if (confirmReconsultFindingId === fid) confirmReconsultFindingId = ''
-    if (snapshot) renderFindings(snapshot)
+    if (snapshot) {
+      renderSmartTriage(snapshot)
+      renderFindings(snapshot)
+    }
     try {
       const res = await api.plugin.request('doctor.consult', { symptom: clean, findingId: fid, force })
       if (res?.ok) {
@@ -3703,6 +5590,7 @@ async function doConsult(symptom, findingId, options = {}) {
         if (res.snapshot) renderAll(res.snapshot)
         else if (snapshot) {
           snapshot = { ...snapshot, consultedFindings: { ...(snapshot.consultedFindings || {}), [resolvedId]: nextRec } }
+          renderSmartTriage(snapshot)
           renderFindings(snapshot)
         }
         showBanner('ok', res.message)
@@ -3717,7 +5605,10 @@ async function doConsult(symptom, findingId, options = {}) {
       showBanner('err', t().consultCallErr(msg))
     } finally {
       consultingFindings.delete(fid)
-      if (snapshot) renderFindings(snapshot)
+      if (snapshot) {
+        renderSmartTriage(snapshot)
+        renderFindings(snapshot)
+      }
     }
     return
   }
@@ -3748,10 +5639,95 @@ async function doConsult(symptom, findingId, options = {}) {
   }
 }
 
+async function doGroupBloatSmartMoveAndCopy(action, cleanSwapText, autoCount, cardKey, triggerBtn) {
+  if (!action || gbSmartBusy || fixingActions.has(action) || !api?.plugin) return
+  const dict = t()
+  gbSmartBusy = true
+  fixingActions.add(action)
+  gbSmartFeedback = null
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.fix', { action })
+    if (res?.ok) {
+      const movedCount = Math.max(1, Number(autoCount) || 1)
+      let copied = false
+      if (cleanSwapText) {
+        copied = await copyQuiet(
+          cleanSwapText,
+          dict.groupBloatMoveCopiedOk(movedCount),
+          { triggerBtn, copyId: `${cardKey}:swap-list` },
+        )
+      }
+      gbSmartFeedback = {
+        key: cardKey,
+        tone: 'ok',
+        text: copied ? dict.groupBloatMoveCopiedOk(movedCount) : dict.groupBloatMoveManualCopyOk(movedCount),
+      }
+      if (res.snapshot) {
+        renderAll(res.snapshot)
+      } else if (snapshot) {
+        renderFindings(snapshot)
+      }
+      if (copied) showBanner('ok', gbSmartFeedback.text)
+    } else {
+      if (res?.errorCode) recordSafeErrorCode(res.errorCode)
+      if (res?.delegationSuggested === true) {
+        const moveIds = action.startsWith('move_group_automations:')
+          ? action.slice('move_group_automations:'.length).split(',').map((s) => s.trim()).filter(Boolean)
+          : action.startsWith('move_automation_runs_in:')
+            ? [action.slice('move_automation_runs_in:'.length).trim()].filter(Boolean)
+            : []
+        const failedId = typeof res?.failedId === 'string' ? res.failedId.trim() : ''
+        const delegatedIds = failedId && moveIds.includes(failedId) ? [failedId] : moveIds
+        for (const aid of delegatedIds) {
+          delegatedAutoActions.set(`move_automation_runs_in:${aid}`, {
+            action: `move_automation_runs_in:${aid}`,
+            targetBot: res?.targetBot || '',
+            reason: res?.reason || res?.humanMessage || res?.message || '',
+            errorCode: res?.errorCode || '',
+          })
+        }
+      }
+      const msg = res?.humanMessage || res?.message || dict.fixErrDefault
+      gbSmartFeedback = { key: cardKey, tone: 'err', text: msg }
+      if (res?.snapshot) {
+        renderAll(res.snapshot)
+      } else if (snapshot) {
+        renderSmartTriage(snapshot)
+        renderFindings(snapshot)
+      }
+      showBanner('err', msg)
+    }
+  } catch (err) {
+    const msg = err?.message || String(err)
+    gbSmartFeedback = { key: cardKey, tone: 'err', text: dict.fixCallErr(msg) }
+    if (snapshot) renderFindings(snapshot)
+    showBanner('err', dict.fixCallErr(msg))
+  } finally {
+    gbSmartBusy = false
+    fixingActions.delete(action)
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
+async function doGroupBloatCopySwap(text, cardKey, triggerBtn, okMsg) {
+  if (!text) return
+  const dict = t()
+  const msg = okMsg || dict.groupBloatCopiedSwapHint
+  const copied = await copyQuiet(text, msg, { triggerBtn, copyId: `${cardKey}:swap-list` })
+  if (copied && cardKey) {
+    gbSmartFeedback = { key: cardKey, tone: 'ok', text: msg }
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
 async function doOpenConsultChat(targetBot, chatId) {
   if (!targetBot || !chatId || openingConsultChatId || !api?.plugin) return
   openingConsultChatId = chatId
-  if (snapshot) renderFindings(snapshot)
+  if (snapshot) {
+    renderSmartTriage(snapshot)
+    renderFindings(snapshot)
+  }
   try {
     const res = await api.plugin.request('doctor.openConsultChat', { targetBot, chatId })
     showBanner(res?.ok ? 'ok' : 'err', res?.message || 'OK')
@@ -3759,7 +5735,10 @@ async function doOpenConsultChat(targetBot, chatId) {
     showBanner('err', t().openConsultErr(err?.message || String(err)))
   } finally {
     openingConsultChatId = ''
-    if (snapshot) renderFindings(snapshot)
+    if (snapshot) {
+      renderSmartTriage(snapshot)
+      renderFindings(snapshot)
+    }
   }
 }
 
@@ -3811,6 +5790,136 @@ async function doTestAlert() {
 $('skinBtn')?.addEventListener('click', () => void doToggleSkin())
 $('langBtn')?.addEventListener('click', () => void doToggleLanguage())
 $('rescanBtn')?.addEventListener('click', () => void doRescan())
+
+$('smartTriageBody')?.addEventListener('click', (e) => {
+  const healBtn = e.target.closest('[data-st-smart-heal]')
+  if (healBtn) {
+    void doSmartHeal()
+    return
+  }
+  const clearReceiptBtn = e.target.closest('[data-st-clear-receipt]')
+  if (clearReceiptBtn) {
+    smartHealReceipt = null
+    if (snapshot) renderSmartTriage(snapshot)
+    return
+  }
+  const aiBtn = e.target.closest('[data-st-delegate-ai]')
+  if (aiBtn) {
+    void doDelegateAiQueue(aiBtn.dataset.stDelegateAi === 'force')
+    return
+  }
+  const openBtn = e.target.closest('[data-open-consult-chat]')
+  if (openBtn) {
+    void doOpenConsultChat(openBtn.dataset.openConsultBot, openBtn.dataset.openConsultChat)
+    return
+  }
+  const copyRosterBtn = e.target.closest('[data-st-copy-roster]')
+  if (copyRosterBtn && copyRosterBtn.dataset.stCopyRoster) {
+    const roomName = copyRosterBtn.dataset.stRoomName || ''
+    const okMsg = roomName ? t().groupBloatCopiedOneHint(roomName) : t().groupBloatCopiedSwapHint
+    void copyQuiet(copyRosterBtn.dataset.stCopyRoster, okMsg, { triggerBtn: copyRosterBtn })
+    return
+  }
+  const openCnBtn = e.target.closest('[data-st-open-cleannest]')
+  if (openCnBtn) {
+    void openCleanNestRepo()
+    return
+  }
+  const openWtBtn = e.target.closest('[data-st-open-worktree]')
+  if (openWtBtn) {
+    const det = $('worktreeHygieneDetails')
+    if (det) {
+      det.hidden = false
+      det.open = true
+      scrollToItem(det)
+    }
+  }
+})
+
+$('runtimeGuardsBar')?.addEventListener('click', (e) => {
+  const fbBtn = e.target.closest('[data-open-feedback]')
+  if (fbBtn) {
+    openFeedbackDialog()
+  }
+})
+
+$('feedbackCloseBtn')?.addEventListener('click', () => closeFeedbackDialog())
+$('feedbackCancelBtn')?.addEventListener('click', () => closeFeedbackDialog())
+$('feedbackDoneBtn')?.addEventListener('click', () => closeFeedbackDialog())
+
+$('feedbackCatGroup')?.addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-fb-cat]')
+  if (!chip || !chip.dataset.fbCat) return
+  feedbackCategory = chip.dataset.fbCat
+  renderFeedbackDialogLabels()
+})
+
+$('feedbackBodyInput')?.addEventListener('input', () => {
+  updateFeedbackCharCount()
+  if ($('feedbackErrorNote')) $('feedbackErrorNote').hidden = true
+})
+
+// IME-safe shortcut (Cmd/Ctrl+Enter) without hijacking CJK composition confirmation Enter
+$('feedbackBodyInput')?.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    if (e.isComposing || e.keyCode === 229) return
+    e.preventDefault()
+    void submitFeedbackForm()
+  }
+})
+
+$('feedbackContactInput')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) {
+    e.preventDefault()
+  }
+})
+
+$('feedbackForm')?.addEventListener('submit', (e) => {
+  e.preventDefault()
+  void submitFeedbackForm()
+})
+
+$('feedbackCopyAgainBtn')?.addEventListener('click', () => {
+  if (lastFeedbackDraft?.markdown) {
+    void copyTextWithFeedback(lastFeedbackDraft.markdown, t().copiedBadge, t().copyFallback, {
+      triggerBtn: $('feedbackCopyAgainBtn'),
+    })
+  }
+})
+
+$('feedbackOpenIssueBtn')?.addEventListener('click', async () => {
+  if (!lastFeedbackDraft?.issueUrl) return
+  const url = lastFeedbackDraft.issueUrl
+  try {
+    if (api?.shell?.openExternal) {
+      await api.shell.openExternal(url)
+      return
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    globalThis.open?.(url, '_blank', 'noopener,noreferrer')
+  } catch {
+    await copyTextWithFeedback(url, t().copiedBadge, t().copyFallback, { triggerBtn: $('feedbackOpenIssueBtn') })
+  }
+})
+
+// Safari / legacy fallback for <dialog closedby="any"> backdrop light-dismiss
+const feedbackDialogEl = $('feedbackDialog')
+if (feedbackDialogEl && (typeof HTMLDialogElement === 'undefined' || !('closedBy' in HTMLDialogElement.prototype))) {
+  feedbackDialogEl.addEventListener('click', (event) => {
+    if (event.target !== feedbackDialogEl) return
+    const rect = feedbackDialogEl.getBoundingClientRect?.()
+    if (!rect) return
+    const inside =
+      rect.top <= event.clientY &&
+      event.clientY <= rect.top + rect.height &&
+      rect.left <= event.clientX &&
+      event.clientX <= rect.left + rect.width
+    if (!inside) closeFeedbackDialog()
+  })
+}
 
 $('heroSmoothSub')?.addEventListener('click', () => {
   const det = $('optimizerSettingsDetails')
@@ -3906,10 +6015,12 @@ $('dimInspector')?.addEventListener('click', (e) => {
   const locateBtn = e.target.closest('[data-locate-dim]')
   if (locateBtn) {
     const dimId = locateBtn.dataset.locateDim
+    const findingsDrawer = $('findingsDetails')
     const card = [...($('findingsBody')?.querySelectorAll('[data-dim]') || [])].find((el) => el.dataset.dim === dimId)
     activeInspectorDim = ''
     if (snapshot) renderHeaderAndMatrix(snapshot)
     if (card) {
+      if (findingsDrawer instanceof HTMLDetailsElement) findingsDrawer.open = true
       const laterDetails = card.closest('.tier-later')
       if (laterDetails instanceof HTMLDetailsElement && !laterDetails.open) {
         laterTierUserPref = true
@@ -3985,6 +6096,72 @@ $('findingsBody')?.addEventListener('click', (e) => {
     void doRestoreDismissed()
     return
   }
+  const gbToggleBtn = e.target.closest('[data-gb-toggle-details]')
+  if (gbToggleBtn && gbToggleBtn.dataset.gbToggleDetails) {
+    const key = gbToggleBtn.dataset.gbToggleDetails
+    const willOpen = !openMoreKeys.has(key)
+    if (willOpen) openMoreKeys.add(key)
+    else openMoreKeys.delete(key)
+    const dict = t()
+    const card = gbToggleBtn.closest('.gb-deck')
+    if (card) {
+      for (const ctrl of card.querySelectorAll(`[data-gb-toggle-details="${key}"]`)) {
+        ctrl.setAttribute('aria-expanded', willOpen ? 'true' : 'false')
+        if (ctrl.classList.contains('is-gb-more')) {
+          ctrl.textContent = willOpen ? dict.groupBloatDetailsCollapse : dict.groupBloatDetailsToggle
+        }
+      }
+      const drawer = card.querySelector('details.gb-details-drawer')
+      if (drawer) drawer.open = willOpen
+    }
+    return
+  }
+  const gbMoveBtn = e.target.closest('[data-gb-move-copy]')
+  if (gbMoveBtn && gbMoveBtn.dataset.gbMoveCopy) {
+    const card = gbMoveBtn.closest('.gb-deck')
+    const drawer = card?.querySelector('details.gb-details-drawer')
+    const cardKey = drawer?.dataset.moreKey || 'group-chat-bloat-freeze-deck'
+    void doGroupBloatSmartMoveAndCopy(
+      gbMoveBtn.dataset.gbMoveCopy,
+      gbMoveBtn.dataset.gbSwapText || '',
+      Number(gbMoveBtn.dataset.gbAutoCount) || 1,
+      cardKey,
+      gbMoveBtn,
+    )
+    return
+  }
+  const gbCopySwapBtn = e.target.closest('[data-gb-copy-swap]')
+  if (gbCopySwapBtn && gbCopySwapBtn.dataset.gbCopySwap) {
+    const card = gbCopySwapBtn.closest('.gb-deck')
+    const drawer = card?.querySelector('details.gb-details-drawer')
+    const cardKey = drawer?.dataset.moreKey || 'group-chat-bloat-freeze-deck'
+    void doGroupBloatCopySwap(gbCopySwapBtn.dataset.gbCopySwap, cardKey, gbCopySwapBtn)
+    return
+  }
+  const gbCopyOneBtn = e.target.closest('[data-gb-copy-one]')
+  if (gbCopyOneBtn && gbCopyOneBtn.dataset.gbCopyOne) {
+    const roomName = gbCopyOneBtn.dataset.gbRoomName || ''
+    const okMsg = roomName ? t().groupBloatCopiedOneHint(roomName) : t().groupBloatCopiedSwapHint
+    void copyQuiet(gbCopyOneBtn.dataset.gbCopyOne, okMsg, {
+      triggerBtn: gbCopyOneBtn,
+      copyId: gbCopyOneBtn.dataset.copyId || '',
+    })
+    return
+  }
+  const gbHandoffBtn = e.target.closest('[data-gb-handoff]')
+  if (gbHandoffBtn && gbHandoffBtn.dataset.gbHandoff && snapshot) {
+    const fid = gbHandoffBtn.dataset.gbHandoff
+    const groupFindingsList = (snapshot.findings || []).filter((x) => x && x.groupBloat)
+    const lead = groupFindingsList.find((x) => x.id === fid) || groupFindingsList[0]
+    if (lead) {
+      const swapSummary = buildGroupSwapListText(groupFindingsList.length > 1 ? groupFindingsList : [lead], { includeSchedules: true })
+      const prefix = currentLang === 'en'
+        ? 'Help coordinate replacing these oversized group chats (do not remove single bots):'
+        : '请协助跟进以下膨胀群聊的新群替换（请勿单独移出成员）：'
+      void doConsult(`${prefix}\n${swapSummary}`, lead.id)
+    }
+    return
+  }
   const toggleMoreBtn = e.target.closest('[data-toggle-more]')
   if (toggleMoreBtn && toggleMoreBtn.dataset.toggleMore) {
     const key = toggleMoreBtn.dataset.toggleMore
@@ -3992,8 +6169,10 @@ $('findingsBody')?.addEventListener('click', (e) => {
     if (willOpen) openMoreKeys.add(key)
     else openMoreKeys.delete(key)
     toggleMoreBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false')
-    toggleMoreBtn.textContent = `${t().more} ${willOpen ? '▴' : '▾'}`
-    const card = toggleMoreBtn.closest('.tri-card, .tri-later-item')
+    if (!toggleMoreBtn.classList.contains('is-gb-more')) {
+      toggleMoreBtn.textContent = `${t().more} ${willOpen ? '▴' : '▾'}`
+    }
+    const card = toggleMoreBtn.closest('.gb-room-card, .tri-card, .tri-later-item')
     const details = card?.querySelector('details.tri-more')
     if (details) details.open = willOpen
     return
