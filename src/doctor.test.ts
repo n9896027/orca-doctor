@@ -15,6 +15,7 @@ import {
   defaultRunClipboardCli,
   HANDOFF_MD_PROMPTS,
   isAllowedGroupAutomationMoveAction,
+  isAllowedSmartHealAction,
   isDismissibleFinding,
   MAX_CLIPBOARD_TEXT_BYTES,
   normalizeCodexMcpHealed,
@@ -3685,4 +3686,410 @@ test('heal strip offers a direct permanent mute for Codex-managed MCPs in both l
   assert.equal(after.includes('data-mute-ids="codex-mcp-open-node_repl"'), false)
   assert.ok(after.includes('1 已忽略'))
   assert.ok(after.includes('data-restore-dismissed'))
+})
+
+test('doctor.smartHeal executes allowlisted low-risk steps, marks permission-denied moves as delegated, rejects unsafe actions, and respects fixLock', async () => {
+  const aid1 = '11111111-5981-4d24-87e5-331ed2c950a4'
+  const aid2 = '22222222-5981-4d24-87e5-331ed2c950a4'
+  const rid1 = '733b1f33-6355-4624-a50d-ec3ab5455466'
+  const snap = makeSnapshot({
+    status: 'error',
+    findings: [
+      {
+        id: `auto-stuck-${aid1}-${rid1}`,
+        dimension: 'automation_health',
+        severity: 'warning',
+        title: 'Stuck run #590',
+        evidence: 'dispatched',
+        fixable: true,
+        fixAction: `cancel_stuck_automation_run:${aid1}:${rid1}`,
+        fixLabel: '取消停滞的运行',
+      },
+      {
+        id: 'group-chat-bloat-demo01',
+        dimension: 'home_chat_bloat',
+        severity: 'error',
+        title: 'Group Demo Room',
+        evidence: 'bloat',
+        fixable: true,
+        fixAction: `move_automation_runs_in:${aid2}`,
+        fixLabel: '迁走群内定时',
+        groupBloat: {
+          groupName: 'Demo Room',
+          scope: 'group',
+          flaggedCount: 1,
+          totalMembers: 3,
+          errorCount: 1,
+          warningCount: 0,
+          members: [],
+          automations: [{ id: aid2, shortId: '22222222', name: 'Morning Sync' }],
+        },
+      },
+      {
+        id: 'work-tab-bloat-demo01',
+        dimension: 'home_chat_bloat',
+        severity: 'error',
+        title: 'Work tab huge',
+        evidence: '90 MiB',
+        fixable: true,
+        fixAction: 'open_clean_tab:sid-demo-0001',
+        fixLabel: '新建对话',
+      },
+    ],
+    telemetry: {
+      macHistory: [],
+      memoryBuckets: [],
+      botChats: [],
+      automations: { enabledCount: 2, cronCount: 1, eventCount: 0, onceCount: 0, cronJobs: [], collidingMinutes: [] },
+      optimizer: {
+        score: 82,
+        level: 'moderate',
+        summary: '1 safe action',
+        actionableCount: 1,
+        totalReclaimMb: 12,
+        warnSettingsCount: 0,
+        metrics: {
+          totalTabs: 4, agentTabs: 2, busiestTabWorkspace: null, busiestTabCount: 0,
+          sessionDbMb: 40, sessionWalMb: 2, aiVaultDbMb: 1, mainMb: 120, rendererMb: 420,
+          idleRepoCount: 0, rotatedLogMb: 12, releasableWorkerCount: 0,
+        },
+        autoActions: [{ id: 'logs', action: 'trim_rotated_logs:auto', title: 'Trim logs', detail: '', count: 1, reclaimMb: 12, reversible: true }],
+        settingChecks: [],
+      },
+    },
+  })
+
+  // Allowlist helper checks
+  assert.equal(isAllowedSmartHealAction(`cancel_stuck_automation_run:${aid1}:${rid1}`, snap), true)
+  assert.equal(isAllowedSmartHealAction(`move_automation_runs_in:${aid2}`, snap), true)
+  assert.equal(isAllowedSmartHealAction('optimize_all:safe', snap), true)
+  assert.equal(isAllowedSmartHealAction('open_clean_tab:sid-demo-0001', snap), false)
+  assert.equal(isAllowedSmartHealAction('stop_external_worker:ctx_1:term_1', snap), false)
+  assert.equal(isAllowedSmartHealAction('run_workspace_cleanup:auto', snap), false)
+  assert.equal(isAllowedSmartHealAction('move_automation_runs_in:99999999-5981-4d24-87e5-331ed2c950a4', snap), false)
+
+  const host = makeHost()
+  let slowResolve: (() => void) | null = null
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          runCli: async (args) => {
+            if (args.includes('audit')) return { stdout: JSON.stringify(snap), stderr: '', exitCode: 0 }
+            const act = args[args.indexOf('--action') + 1]
+            if (act.startsWith('cancel_stuck_automation_run:')) {
+              if (slowResolve) {
+                await new Promise<void>((resolve) => { slowResolve = resolve })
+              }
+              return { stdout: JSON.stringify({ ok: true, action: act, message: 'Cancelled run' }), stderr: '', exitCode: 0 }
+            }
+            if (act.startsWith('move_automation_runs_in:')) {
+              return {
+                stdout: JSON.stringify({
+                  ok: false,
+                  action: act,
+                  delegationSuggested: true,
+                  targetBot: 'OpsBot',
+                  errorCode: 'PERMISSION_DENIED',
+                  reason: 'Only group room seat bot can edit',
+                  humanMessage: 'Protected by group permissions; delegate to OpsBot',
+                  message: 'Permission denied',
+                }),
+                stderr: '',
+                exitCode: 1,
+              }
+            }
+            if (act === 'optimize_all:safe') {
+              return { stdout: JSON.stringify({ ok: true, action: act, totalReclaimedMb: 12.4, message: 'Cleaned logs' }), stderr: '', exitCode: 0 }
+            }
+            return { stdout: JSON.stringify({ ok: false, message: 'unexpected' }), stderr: '', exitCode: 1 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  await activeWorker.request('doctor.snapshot')
+
+  // Rejects unsafe action
+  const bad = await activeWorker.request('doctor.smartHeal', { actions: ['open_clean_tab:sid-demo-0001'] })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.failedCount, 1)
+
+  // Executes safe batch: 2 succeeded + 1 delegated (not counted as failure)
+  const res = await activeWorker.request('doctor.smartHeal', {
+    actions: [`cancel_stuck_automation_run:${aid1}:${rid1}`, `move_automation_runs_in:${aid2}`, 'optimize_all:safe'],
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.totalCount, 3)
+  assert.equal(res.succeededCount, 2)
+  assert.equal(res.delegatedCount, 1)
+  assert.equal(res.failedCount, 0)
+  assert.equal(res.steps[1].status, 'delegated')
+  assert.equal(res.steps[1].targetBot, 'OpsBot')
+  assert.equal(res.steps[1].errorCode, 'PERMISSION_DENIED')
+  assert.equal(res.totalReclaimedMb, 12.4)
+})
+
+test('panel Smart Triage HUD deduplicates 15 findings into 3 calm queues with zero jargon on Needs You surface and hides empty queues', () => {
+  const aid1 = '11111111-5981-4d24-87e5-331ed2c950a4'
+  const aid2 = '22222222-5981-4d24-87e5-331ed2c950a4'
+  const aid3 = '33333333-5981-4d24-87e5-331ed2c950a4'
+  const aid4 = '44444444-5981-4d24-87e5-331ed2c950a4'
+  const snap15 = makeSnapshot({
+    status: 'error',
+    summary: { passedDimensions: 2, totalDimensions: 7, errorCount: 2, warningCount: 13, fixableCount: 6 },
+    findings: [
+      { id: 'work-tab-bloat-01', dimension: 'home_chat_bloat', severity: 'error', title: 'Alpha tab huge (120 MiB)', evidence: '', fixable: true, fixAction: 'open_clean_tab:sid-01', fixLabel: '新建对话' },
+      {
+        id: 'group-chat-bloat-room1', dimension: 'home_chat_bloat', severity: 'error', title: '群聊「项目同步群」膨胀', evidence: '', fixable: true, fixAction: `move_automation_runs_in:${aid4}`, fixLabel: '迁走群内定时',
+        freezeCheck: { state: 'unsafe', firstKb: 187, projectedKb: 10680 },
+        groupBloat: {
+          groupName: '项目同步群', scope: 'group', flaggedCount: 1, totalMembers: 4, memberNames: ['AlphaBot', 'BetaBot'],
+          errorCount: 1, warningCount: 0, firstKb: 187, projectedKb: 10680,
+          members: [{ botName: 'AlphaBot', agent: 'grok', sessionId: 'bot-group-member-01', status: 'error', kb: 4200, items: 2100, blobKb: 2940, blobPct: 70, warnKb: 1500, errKb: 3500 }],
+          automations: [{ id: aid4, shortId: '44444444', name: '每日早报' }],
+        },
+      },
+      { id: `auto-fail-${aid1}-3`, dimension: 'automation_health', severity: 'warning', title: 'Job A failed', evidence: '', fixable: true, fixAction: `rerun_automation:${aid1}`, fixLabel: '重跑' },
+      { id: `auto-fail-${aid2}-3`, dimension: 'automation_health', severity: 'warning', title: 'Job B failed', evidence: '', fixable: true, fixAction: `rerun_automation:${aid2}`, fixLabel: '重跑' },
+      { id: `auto-stuck-${aid3}-r1`, dimension: 'automation_health', severity: 'warning', title: 'Watch #590 stuck', evidence: '', fixable: true, fixAction: `cancel_stuck_automation_run:${aid3}:r1`, fixLabel: '取消' },
+      { id: `auto-stuck-${aid3}-r2`, dimension: 'automation_health', severity: 'warning', title: 'Watch #589 stuck', evidence: '', fixable: true, fixAction: `cancel_stuck_automation_run:${aid3}:r2`, fixLabel: '取消' },
+      { id: 'item-stale-in-progress-572', dimension: 'runtime_watchdog', severity: 'warning', title: '任务 #572 挂在 working', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'item-legacy-stale-summary', dimension: 'runtime_watchdog', severity: 'warning', title: '2 个历史任务停留在 working', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'chat-bloat-helper', dimension: 'home_chat_bloat', severity: 'warning', title: 'helper 主聊天体积偏高', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'work-tab-scan-incomplete', dimension: 'home_chat_bloat', severity: 'warning', title: '扫描不完整', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'bot-3layer-mismatch', dimension: 'home_chat_bloat', severity: 'warning', title: '3 层配置错配', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      {
+        id: 'group-chat-bloat-room2', dimension: 'home_chat_bloat', severity: 'warning', title: '群聊「研发讨论群」膨胀', evidence: '', fixable: false, fixAction: null, fixLabel: null,
+        freezeCheck: { state: 'unsafe', firstKb: 89, projectedKb: 6000 },
+        groupBloat: {
+          groupName: '研发讨论群', scope: 'group', flaggedCount: 2, totalMembers: 5, memberNames: ['GammaBot', 'DeltaBot'],
+          errorCount: 0, warningCount: 2, firstKb: 89, projectedKb: 6000,
+          members: [{ botName: 'GammaBot', agent: 'pi', sessionId: 'bot-group-member-02', status: 'warning', kb: 1700, items: 900, blobKb: 1100, blobPct: 65, warnKb: 1500, errKb: 3500 }],
+          automations: [],
+        },
+      },
+      { id: 'mcp-scan-incomplete-abc', dimension: 'mcp_privilege_boundary', severity: 'warning', title: '无法核验 MCP', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'mac-thermal-sustained', dimension: 'mac_vitals_and_orphans', severity: 'warning', title: 'Mac 偏热', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+      { id: 'idle-worktree-exclusive-cache', dimension: 'mac_vitals_and_orphans', severity: 'warning', title: '闲置工作区独占构建缓存约 1300.7 MiB', evidence: '', fixable: false, fixAction: null, fixLabel: null },
+    ],
+  })
+
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap15 as unknown as Record<string, unknown>)
+  runInContext(`snapshot = ${JSON.stringify(snap15)}; renderSmartTriage(snapshot)`, ctx)
+  const html = els.smartTriageBody.innerHTML
+  assert.ok(html.includes('data-st-queue="auto"'))
+  assert.ok(html.includes('data-st-queue="ai"'))
+  assert.ok(html.includes('data-st-queue="human"'))
+  assert.ok(html.includes('一键智能修复（5 项）'))
+  assert.ok(html.includes('取消 2 条停滞的自动化运行'))
+  assert.ok(html.includes('重跑 2 个失败的自动化'))
+  assert.ok(html.includes('迁走 1 个群内定时任务'))
+  assert.ok(html.includes('3 项滞留任务需要核查并收口'))
+  assert.ok(html.includes('交给 AI 管家处理（4 项）'))
+  assert.ok(html.includes('项目同步群'))
+  assert.ok(html.includes('研发讨论群'))
+  assert.ok(html.includes('复制拉人名单'))
+  assert.ok(html.includes('打开 CleanNest'))
+  // Zero engineering jargon on the main Needs You & Smart Triage surface
+  for (const jargon of ['10.68 MB', '187 KB', '1300.7 MiB', '工具 70%', '44444444', 'grok', 'antigravity', '扫描不完整', '无法核验 MCP']) {
+    assert.equal(html.includes(jargon), false, `Smart Triage main surface must not expose jargon: ${jargon}`)
+  }
+
+  // Healthy snapshot hides all 3 action queues and shows calm all-clear state
+  const healthy = makeSnapshot({ status: 'healthy', findings: [] })
+  runInContext(`snapshot = ${JSON.stringify(healthy)}; renderSmartTriage(snapshot)`, ctx)
+  const healthyHtml = els.smartTriageBody.innerHTML
+  assert.ok(healthyHtml.includes('data-st-queue="nominal"'))
+  assert.ok(healthyHtml.includes('一切正常'))
+  assert.equal(healthyHtml.includes('data-st-queue="auto"'), false)
+  assert.equal(healthyHtml.includes('data-st-queue="ai"'), false)
+  assert.equal(healthyHtml.includes('data-st-queue="human"'), false)
+})
+
+test('panel Smart Triage smart-heal receipt routes permission-denied schedule into AI queue and tracks AI handling state until resolved', async () => {
+  const aid = '44444444-5981-4d24-87e5-331ed2c950a4'
+  const rid = '733b1f33-6355-4624-a50d-ec3ab5455466'
+  const initialSnap = makeSnapshot({
+    status: 'error',
+    findings: [
+      { id: `auto-stuck-${aid}-${rid}`, dimension: 'automation_health', severity: 'warning', title: 'Stuck run', evidence: '', fixable: true, fixAction: `cancel_stuck_automation_run:${aid}:${rid}`, fixLabel: '取消' },
+      {
+        id: 'group-chat-bloat-perm', dimension: 'home_chat_bloat', severity: 'error', title: 'Group Perm', evidence: '', fixable: true, fixAction: `move_automation_runs_in:${aid}`, fixLabel: '迁走',
+        groupBloat: {
+          groupName: 'Perm Room', scope: 'group', flaggedCount: 1, totalMembers: 2, memberNames: ['OpsBot', 'Helper'],
+          errorCount: 1, warningCount: 0, members: [], automations: [{ id: aid, shortId: '44444444', name: 'Daily Sync' }],
+        },
+      },
+    ],
+  })
+  const afterHealSnap = makeSnapshot({
+    status: 'error',
+    findings: [initialSnap.findings[1]],
+  })
+  const consultCalls: Array<Record<string, unknown>> = []
+  const { ctx, els } = renderDoctorPanel('zh-CN', initialSnap as unknown as Record<string, unknown>)
+  ;(ctx as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async (method: string, input?: Record<string, unknown>) => {
+      if (method === 'doctor.smartHeal') {
+        return {
+          ok: true,
+          action: 'smart_heal_all:safe',
+          totalCount: 2,
+          succeededCount: 1,
+          delegatedCount: 1,
+          failedCount: 0,
+          steps: [
+            { action: `cancel_stuck_automation_run:${aid}:${rid}`, label: '取消停滞运行', status: 'succeeded', message: '已取消' },
+            {
+              action: `move_automation_runs_in:${aid}`,
+              label: '迁走群内定时',
+              status: 'delegated',
+              delegationSuggested: true,
+              targetBot: 'OpsBot',
+              errorCode: 'PERMISSION_DENIED',
+              reason: 'Only room seat owner can edit',
+              message: '权限受限，建议转交 AI 管家',
+            },
+          ],
+          message: '成功 1 项 · 转交 AI 管家 1 项',
+          snapshot: afterHealSnap,
+        }
+      }
+      if (method === 'doctor.consult') {
+        consultCalls.push(input || {})
+        return {
+          ok: true,
+          targetBot: 'orca-doctor',
+          findingId: input?.findingId,
+          dispatchedAt: Date.now(),
+          chatId: 'chat-ai-butler-01',
+          message: '已派发给 orca-doctor',
+          snapshot: {
+            ...afterHealSnap,
+            consultedFindings: {
+              [String(input?.findingId)]: {
+                key: `finding:${input?.findingId}`,
+                findingId: String(input?.findingId),
+                targetBot: 'orca-doctor',
+                dispatchedAt: Date.now(),
+                chatId: 'chat-ai-butler-01',
+                subject: 'Smart Triage Prescription',
+              },
+            },
+          },
+        }
+      }
+      return afterHealSnap
+    },
+  }
+  runInContext(`snapshot = ${JSON.stringify(initialSnap)}; renderSmartTriage(snapshot)`, ctx)
+  await runInContext('doSmartHeal()', ctx)
+  const afterHealHtml = els.smartTriageBody.innerHTML
+  assert.ok(afterHealHtml.includes('成功 1 项 · 转交 AI 管家 1 项'))
+  assert.ok(afterHealHtml.includes('OpsBot'))
+  assert.ok(afterHealHtml.includes('data-st-queue="ai"'))
+  assert.ok(afterHealHtml.includes('交给 AI 管家处理（1 项）'))
+
+  // Delegate Group B to AI Butler -> shows AI Handling badge + Open Thread button
+  await runInContext('doDelegateAiQueue(false)', ctx)
+  assert.equal(consultCalls.length, 1)
+  assert.ok(String(consultCalls[0].symptom).includes('只读处方单'))
+  const handlingHtml = els.smartTriageBody.innerHTML
+  assert.ok(handlingHtml.includes('AI 处理中 · orca-doctor'))
+  assert.ok(handlingHtml.includes('打开处理会话 ↗'))
+  assert.ok(handlingHtml.includes('chat-ai-butler-01'))
+
+  // Next scan resolves all issues -> AI queue clears automatically
+  const clearSnap = makeSnapshot({ status: 'healthy', findings: [] })
+  runInContext(`renderAll(${JSON.stringify(clearSnap)})`, ctx)
+  assert.ok(els.smartTriageBody.innerHTML.includes('data-st-queue="nominal"'))
+  assert.equal(els.smartTriageBody.innerHTML.includes('AI 处理中'), false)
+})
+
+test('panel 3 bottom drawers stay collapsed by default, toggle cleanly, and group bloat details label flips between 查看细节 and 收起细节', () => {
+  const snap = makeSnapshot({
+    findings: [
+      {
+        id: 'group-chat-bloat-flip', dimension: 'home_chat_bloat', severity: 'warning', title: 'Group Flip', evidence: 'ev',
+        fixable: false, fixAction: null, fixLabel: null,
+        freezeCheck: { state: 'unsafe', firstKb: 90, projectedKb: 5000 },
+        groupBloat: {
+          groupName: 'Flip Room', scope: 'group', flaggedCount: 1, totalMembers: 2, memberNames: ['BotA', 'BotB'],
+          errorCount: 0, warningCount: 1, firstKb: 90, projectedKb: 5000,
+          members: [{ botName: 'BotA', agent: 'pi', sessionId: 'bot-group-member-flip', status: 'warning', kb: 1200, items: 400, blobKb: 500, blobPct: 42, warnKb: 800, errKb: 1800 }],
+          automations: [],
+        },
+      },
+    ],
+  })
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  runInContext(`switchBottomDrawer('vitals')`, ctx)
+  assert.equal(els.drawerPaneVitals.hidden, false)
+  assert.equal(els.drawerPaneDetails.hidden, true)
+  runInContext(`switchBottomDrawer('details')`, ctx)
+  assert.equal(els.drawerPaneVitals.hidden, true)
+  assert.equal(els.drawerPaneDetails.hidden, false)
+  runInContext(`switchBottomDrawer('details')`, ctx)
+  assert.equal(els.drawerPaneDetails.hidden, true)
+
+  // Group bloat details label flips cleanly when openMoreKeys toggles (no duplicate arrow glyphs)
+  runInContext(`snapshot = ${JSON.stringify(snap)}; openMoreKeys.clear(); renderFindings(snapshot)`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes('>查看细节</button>'))
+  runInContext(`openMoreKeys.add('group-chat-bloat-freeze-deck'); renderFindings(snapshot)`, ctx)
+  assert.ok(els.findingsBody.innerHTML.includes('>收起细节</button>'))
+})
+
+test('panel native <dialog> feedback form enforces 600-char limit, strips secrets/paths/PII, attaches only anonymized metadata, and generates issue URL', async () => {
+  const snap = makeSnapshot({
+    pluginVersion: '2.0.1',
+    findings: [
+      { id: 'secret-room', dimension: 'home_chat_bloat', severity: 'warning', title: 'Private Group Name Should Never Leak', evidence: '/Users/alice/private.db', fixable: false, fixAction: null, fixLabel: null },
+    ],
+  })
+  const copied: string[] = []
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  ;(ctx as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async (method: string, input?: { text?: string }) => {
+      if (method === 'doctor.copyText') {
+        copied.push(String(input?.text || ''))
+        return { ok: true }
+      }
+      return snap
+    },
+  }
+  runInContext(`snapshot = ${JSON.stringify(snap)}; recordSafeErrorCode('PERMISSION_DENIED'); openFeedbackDialog()`, ctx)
+  assert.equal(els.feedbackDialog.open, true)
+  assert.ok(els.feedbackMetaPreview.innerHTML.includes('v2.0.1'))
+  assert.ok(els.feedbackMetaPreview.innerHTML.includes('PERMISSION_DENIED'))
+  assert.equal(els.feedbackMetaPreview.innerHTML.includes('Private Group Name'), false)
+
+  // Inject sensitive tokens, user home path, internal session id, and >600 chars
+  const fakeSecret = 'sk-' + 'secretToken1234567890'
+  const noisy = `遇到问题 ${fakeSecret} 在 /Users/alice/Documents/chat.md 和 orca_session_id:abc12345 ${'测试内容'.repeat(200)}`
+  els.feedbackBodyInput.value = noisy
+  els.feedbackContactInput.value = '@tester_handle'
+  const result = await runInContext('submitFeedbackForm()', ctx) as { markdown: string; issueUrl: string; copied: boolean }
+  assert.ok(result && result.markdown)
+  assert.equal(result.copied, true)
+  assert.equal(copied.length, 1)
+  assert.equal(result.markdown.includes(fakeSecret), false)
+  assert.equal(result.markdown.includes('/Users/alice/'), false)
+  assert.equal(result.markdown.includes('orca_session_id:abc12345'), false)
+  assert.equal(result.markdown.includes('Private Group Name'), false)
+  assert.ok(result.markdown.includes('<REDACTED>'))
+  assert.ok(result.markdown.includes('<local-path>'))
+  assert.ok(result.markdown.includes('v2.0.1'))
+  assert.ok(result.markdown.includes('PERMISSION_DENIED'))
+  assert.ok(result.issueUrl.startsWith('https://github.com/n9896027/orca-doctor/issues/new?'))
+  assert.equal(els.feedbackForm.hidden, true)
+  assert.equal(els.feedbackReceipt.hidden, false)
+  assert.ok(els.feedbackReceiptTitle.textContent.includes('感谢'))
+  // Sanitized body stays <= 600 chars
+  const sanitized = runInContext(`sanitizeFeedbackUserText(${JSON.stringify('a'.repeat(800))})`, ctx) as string
+  assert.equal(sanitized.length, 600)
 })

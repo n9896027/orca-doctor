@@ -22,6 +22,8 @@ import type {
   DoctorOptimizeStep,
   DoctorProposeBotResponse,
   DoctorSkin,
+  DoctorSmartHealResponse,
+  DoctorSmartHealStep,
   DoctorSnapshot,
   DoctorTestAlertResponse,
   DoctorTrendState,
@@ -392,6 +394,48 @@ export function isAllowedGroupAutomationMoveAction(
   return true
 }
 
+export const SMART_HEAL_ALLOWED_PREFIXES = [
+  'cancel_stuck_automation_run:',
+  'rerun_automation:',
+  'dedupe_automation_triggers:',
+  'add_once_deadline:',
+  'stagger_pi_schedule:',
+  'disable_faulty_plugin:',
+  'append_soul_no_reply_rule:',
+  'tighten_codex_global_mcp:',
+  'move_automation_runs_in:',
+  'move_group_automations:',
+] as const
+
+const SMART_HEAL_OPTIMIZE_ACTIONS = new Set([
+  'optimize_all:safe',
+  'trim_rotated_logs:auto',
+  'hide_stale_repos:auto',
+  'release_settled_workers:auto',
+  'sweep_orphan_mcps:auto',
+])
+
+/** Verify a batch smart-heal action is strictly allowlisted and backed by the current snapshot. */
+export function isAllowedSmartHealAction(action: string, snap: DoctorSnapshot | null): boolean {
+  if (!action || action !== action.trim() || /[\u0000-\u001f]/.test(action)) return false
+  if (action.startsWith('open_clean_tab:') || action.startsWith('stop_external_worker:') || action === 'run_workspace_cleanup:auto') {
+    return false
+  }
+  if (action === 'auto_slim:apply') return true
+  if (SMART_HEAL_OPTIMIZE_ACTIONS.has(action)) {
+    if (action === 'optimize_all:safe') {
+      return Boolean(snap?.telemetry?.optimizer?.autoActions?.some((a) => a.action !== 'run_workspace_cleanup:auto'))
+    }
+    return Boolean(snap?.telemetry?.optimizer?.autoActions?.some((a) => a.action === action))
+  }
+  if (!SMART_HEAL_ALLOWED_PREFIXES.some((prefix) => action.startsWith(prefix))) return false
+  const findings = snap?.findings ?? []
+  if (action.startsWith('move_automation_runs_in:') || action.startsWith('move_group_automations:')) {
+    return isAllowedGroupAutomationMoveAction(action, findings)
+  }
+  return findings.some((f) => f.fixable && f.fixAction === action)
+}
+
 export const CODEX_MCP_FIX_PREFIX = 'tighten_codex_global_mcp:'
 const CODEX_MCP_FINDING_PREFIX = 'codex-mcp-open-'
 
@@ -700,7 +744,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.9.1'
+  return '2.0.1'
 }
 
 export function resolveOrcaBin(custom?: string): string {
@@ -1019,18 +1063,24 @@ function formatRelativeAgo(ageMs: number, lang: DoctorLang): string {
 
 function extractOrcaCliError(res: { stdout: string; stderr: string; exitCode: number }, lang: DoctorLang): string | null {
   const out = String(res.stdout || '').trim()
-  if (out.startsWith('{')) {
+  const jsonStart = out.indexOf('{')
+  const jsonEnd = out.lastIndexOf('}')
+  if (jsonStart >= 0 && jsonEnd > jsonStart) {
     try {
-      const parsed = JSON.parse(out)
+      const parsed = JSON.parse(out.slice(jsonStart, jsonEnd + 1))
       if (parsed && parsed.ok === true && res.exitCode === 0) {
         return null
       }
-      if (parsed && parsed.ok === false) {
-        return redactError(
+      if (parsed && (parsed.ok === false || res.exitCode !== 0)) {
+        const msg =
           parsed?.error?.message ||
-            parsed?.error?.code ||
-            tr(lang, 'Orca 拒绝了该请求', 'Orca rejected the request'),
-        )
+          parsed?.error?.code ||
+          (typeof parsed?.error === 'string' ? parsed.error : '') ||
+          (typeof parsed?.message === 'string' ? parsed.message : '')
+        if (msg) return redactError(msg)
+        if (parsed.ok === false) {
+          return redactError(tr(lang, 'Orca 拒绝了该请求', 'Orca rejected the request'))
+        }
       }
     } catch {
       // fall through to exitCode check
@@ -1770,7 +1820,16 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
         ['python3', '-B', scriptPath, 'fix', '--action', action, '--lang', lang, '--json'],
         fixTimeoutMs,
       )
-      let parsed: { ok?: boolean; action?: string; message?: string } = {}
+      let parsed: {
+        ok?: boolean
+        action?: string
+        message?: string
+        reason?: string
+        errorCode?: string
+        delegationSuggested?: boolean
+        targetBot?: string
+        humanMessage?: string
+      } = {}
       try {
         parsed = JSON.parse(fixRes.stdout || '{}')
       } catch {
@@ -1820,7 +1879,224 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
       if (ok && action.startsWith(CODEX_MCP_FIX_PREFIX)) {
         await markCodexMcpHealed(action)
       }
-      return { ok, action, message, snapshot: updatedSnap }
+      return {
+        ok,
+        action,
+        message,
+        ...(typeof parsed.reason === 'string' && parsed.reason ? { reason: redactError(parsed.reason) } : {}),
+        ...(typeof parsed.errorCode === 'string' && parsed.errorCode ? { errorCode: redactError(parsed.errorCode).slice(0, 64) } : {}),
+        ...(parsed.delegationSuggested === true ? { delegationSuggested: true } : {}),
+        ...(typeof parsed.targetBot === 'string' && parsed.targetBot ? { targetBot: redactError(parsed.targetBot).slice(0, 80) } : {}),
+        ...(typeof parsed.humanMessage === 'string' && parsed.humanMessage ? { humanMessage: redactError(parsed.humanMessage) } : {}),
+        snapshot: updatedSnap,
+      }
+    } finally {
+      fixLock = false
+    }
+  })
+
+  orca.panels.handle('doctor.smartHeal', async (input): Promise<DoctorSmartHealResponse> => {
+    const lang = await resolveLang()
+    if (fixLock) {
+      return {
+        ok: false,
+        action: 'smart_heal_all:safe',
+        totalCount: 0,
+        succeededCount: 0,
+        delegatedCount: 0,
+        failedCount: 0,
+        steps: [],
+        message: tr(lang, '已有另一项修复或优化正在进行中，请稍候完成', 'Another fix or optimization is already in progress'),
+        snapshot: latest,
+      }
+    }
+    const snap = latest
+    if (!snap) {
+      return {
+        ok: false,
+        action: 'smart_heal_all:safe',
+        totalCount: 0,
+        succeededCount: 0,
+        delegatedCount: 0,
+        failedCount: 0,
+        steps: [],
+        message: tr(lang, '尚未完成体检快照，请先刷新', 'No audit snapshot available yet; rescan first'),
+        snapshot: latest,
+      }
+    }
+
+    const labelByAction = new Map<string, string>()
+    for (const f of snap.findings || []) {
+      if (f.fixable && f.fixAction) labelByAction.set(f.fixAction, f.summary || f.title)
+      for (const a of f.groupBloat?.automations || []) {
+        if (a?.id) {
+          labelByAction.set(
+            `move_automation_runs_in:${a.id}`,
+            tr(lang, `迁走群内定时「${a.name}」`, `Move schedule "${a.name}"`),
+          )
+        }
+      }
+    }
+    for (const opt of snap.telemetry?.optimizer?.autoActions || []) {
+      if (opt?.action) labelByAction.set(opt.action, opt.title)
+    }
+    labelByAction.set('optimize_all:safe', tr(lang, '安全在线优化', 'Safe online optimization'))
+    labelByAction.set('auto_slim:apply', tr(lang, '安全磁盘瘦身', 'Safe disk Auto-Slim'))
+
+    const requested: string[] = []
+    const seen = new Set<string>()
+    const pushIfValid = (act: string): boolean => {
+      const clean = String(act || '').trim()
+      if (!clean || seen.has(clean)) return true
+      if (!isAllowedSmartHealAction(clean, snap)) return false
+      seen.add(clean)
+      requested.push(clean)
+      return true
+    }
+
+    if (Array.isArray(input?.actions) && input.actions.length > 0) {
+      for (const raw of input.actions) {
+        if (!pushIfValid(raw)) {
+          return {
+            ok: false,
+            action: 'smart_heal_all:safe',
+            totalCount: 0,
+            succeededCount: 0,
+            delegatedCount: 0,
+            failedCount: 1,
+            steps: [],
+            message: tr(lang, '包含未授权或已失效的自愈动作，已拒绝执行', 'Rejected unauthorized or stale smart-heal action'),
+            snapshot: latest,
+          }
+        }
+      }
+    } else {
+      for (const f of snap.findings || []) {
+        if (f.fixable && f.fixAction) {
+          pushIfValid(f.fixAction)
+        }
+        if (f.groupBloat?.automations?.length) {
+          for (const a of f.groupBloat.automations) {
+            if (a?.id) pushIfValid(`move_automation_runs_in:${a.id}`)
+          }
+        }
+      }
+      if (input?.includeOptimize !== false && snap.telemetry?.optimizer?.autoActions?.some((a) => a.action !== 'run_workspace_cleanup:auto')) {
+        pushIfValid('optimize_all:safe')
+      }
+      if (input?.includeAutoSlim === true) {
+        pushIfValid('auto_slim:apply')
+      }
+    }
+
+    if (!requested.length) {
+      return {
+        ok: true,
+        action: 'smart_heal_all:safe',
+        totalCount: 0,
+        succeededCount: 0,
+        delegatedCount: 0,
+        failedCount: 0,
+        steps: [],
+        message: tr(lang, '当前没有可自动处理的项目', 'No auto-healable items right now'),
+        snapshot: latest,
+      }
+    }
+
+    fixLock = true
+    const steps: DoctorSmartHealStep[] = []
+    let succeededCount = 0
+    let delegatedCount = 0
+    let failedCount = 0
+    let totalReclaimedMb = 0
+    try {
+      for (const act of requested) {
+        const label = labelByAction.get(act) || act
+        const timeoutMs = act === 'optimize_all:safe' || act === 'auto_slim:apply' || act.startsWith('move_group_automations:') ? 35000 : 20000
+        const cliArgs =
+          act === 'auto_slim:apply'
+            ? ['python3', '-B', scriptPath, 'auto-slim', '--apply', '--time-budget-sec', '25', '--json']
+            : ['python3', '-B', scriptPath, 'fix', '--action', act, '--lang', lang, '--json']
+        const res = await runCli(cliArgs, timeoutMs)
+        let parsed: Record<string, any> = {}
+        try {
+          parsed = JSON.parse(res.stdout || '{}')
+        } catch {
+          parsed = {
+            ok: false,
+            message: redactError(res.stderr || res.stdout || `exit ${res.exitCode}`),
+          }
+        }
+        const ok = Boolean(parsed.ok) && res.exitCode === 0
+        const delegated = !ok && parsed.delegationSuggested === true
+        const reclaimedMb =
+          typeof parsed.totalReclaimedMb === 'number'
+            ? parsed.totalReclaimedMb
+            : typeof parsed.reclaimedMb === 'number'
+              ? parsed.reclaimedMb
+              : 0
+        if (Number.isFinite(reclaimedMb) && reclaimedMb > 0) totalReclaimedMb += reclaimedMb
+        if (ok && act.startsWith(CODEX_MCP_FIX_PREFIX)) {
+          await markCodexMcpHealed(act)
+        }
+        const status: DoctorSmartHealStep['status'] = ok ? 'succeeded' : delegated ? 'delegated' : 'failed'
+        if (status === 'succeeded') succeededCount += 1
+        else if (status === 'delegated') delegatedCount += 1
+        else failedCount += 1
+        steps.push({
+          action: act,
+          label,
+          status,
+          message: String(
+            parsed.humanMessage ||
+              parsed.message ||
+              (ok ? tr(lang, '处理完成', 'Done') : redactError(res.stderr || `exit ${res.exitCode}`)),
+          ),
+          ...(typeof parsed.reason === 'string' && parsed.reason ? { reason: redactError(parsed.reason) } : {}),
+          ...(typeof parsed.errorCode === 'string' && parsed.errorCode ? { errorCode: redactError(parsed.errorCode).slice(0, 64) } : {}),
+          ...(delegated ? { delegationSuggested: true } : {}),
+          ...(typeof parsed.targetBot === 'string' && parsed.targetBot ? { targetBot: redactError(parsed.targetBot).slice(0, 80) } : {}),
+          ...(reclaimedMb > 0 ? { reclaimedMb: Math.round(reclaimedMb * 100) / 100 } : {}),
+        })
+      }
+      let updatedSnap = latest
+      try {
+        updatedSnap = await performScan()
+      } catch {
+        // retain previous snapshot if follow-up scan fails
+      }
+      const partsZh: string[] = []
+      const partsEn: string[] = []
+      if (succeededCount > 0) {
+        partsZh.push(`成功 ${succeededCount} 项`)
+        partsEn.push(`${succeededCount} succeeded`)
+      }
+      if (delegatedCount > 0) {
+        partsZh.push(`转交 AI 管家 ${delegatedCount} 项`)
+        partsEn.push(`${delegatedCount} for AI Butler`)
+      }
+      if (failedCount > 0) {
+        partsZh.push(`失败 ${failedCount} 项`)
+        partsEn.push(`${failedCount} failed`)
+      }
+      const roundedMb = Math.round(totalReclaimedMb * 100) / 100
+      const message = tr(
+        lang,
+        `一键智能修复完成：${partsZh.join(' · ')}${roundedMb >= 0.1 ? `（释放 ${roundedMb.toFixed(1)} MiB）` : ''}`,
+        `Smart heal finished: ${partsEn.join(' · ')}${roundedMb >= 0.1 ? ` (${roundedMb.toFixed(1)} MiB freed)` : ''}`,
+      )
+      return {
+        ok: failedCount === 0,
+        action: 'smart_heal_all:safe',
+        totalCount: steps.length,
+        succeededCount,
+        delegatedCount,
+        failedCount,
+        totalReclaimedMb: roundedMb,
+        steps,
+        message,
+        snapshot: updatedSnap,
+      }
     } finally {
       fixLock = false
     }

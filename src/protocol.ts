@@ -606,6 +606,36 @@ export interface DoctorFixResponse {
   ok: boolean
   action: string
   message: string
+  reason?: string
+  errorCode?: string
+  delegationSuggested?: boolean
+  targetBot?: string
+  humanMessage?: string
+  snapshot: DoctorSnapshot | null
+}
+
+export interface DoctorSmartHealStep {
+  action: string
+  label: string
+  status: 'succeeded' | 'delegated' | 'failed'
+  message: string
+  reason?: string
+  errorCode?: string
+  delegationSuggested?: boolean
+  targetBot?: string
+  reclaimedMb?: number
+}
+
+export interface DoctorSmartHealResponse {
+  ok: boolean
+  action: string
+  totalCount: number
+  succeededCount: number
+  delegatedCount: number
+  failedCount: number
+  totalReclaimedMb?: number
+  steps: DoctorSmartHealStep[]
+  message: string
   snapshot: DoctorSnapshot | null
 }
 
@@ -665,6 +695,10 @@ declare module 'orca' {
     'doctor.setLanguage': { input: { language: DoctorLang }; output: DoctorSnapshot }
     'doctor.setSkin': { input: { skin: DoctorSkin }; output: { skin: DoctorSkin } }
     'doctor.fix': { input: { action: string }; output: DoctorFixResponse }
+    'doctor.smartHeal': {
+      input?: { actions?: string[]; includeOptimize?: boolean; includeAutoSlim?: boolean } | null
+      output: DoctorSmartHealResponse
+    }
     'doctor.autoSlim': { input: { action?: 'enable' | 'disable' | 'apply'; dryRun?: boolean; timeBudgetSec?: number }; output: DoctorAutoSlimResponse }
     'doctor.optimize': { input: { action?: string } | null | undefined; output: DoctorOptimizeResponse }
     'doctor.consult': { input: { symptom: string; findingId?: string; force?: boolean }; output: DoctorConsultResponse }

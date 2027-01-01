@@ -6,9 +6,9 @@
 
 [Install in Orca · 在 Orca 中安装](orca://plugins/n9896027.doctor?catalog=community) · [Plugin Store · 插件商店](https://orca.dev/plugins/n9896027/orca-doctor) · [English](#english) · [简体中文](#简体中文) · [Release notes · 更新记录](#release-highlights)
 
-最新正式版 / Latest release: [v1.9.1](https://github.com/n9896027/orca-doctor/releases/tag/v1.9.1)
+最新正式版 / Latest release: [v2.0.1](https://github.com/n9896027/orca-doctor/releases/tag/v2.0.1)
 
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.9.1-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v2.0.1-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 
 ```bash
@@ -190,14 +190,16 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 <a id="release-highlights"></a>
 <!-- release-highlights:start -->
-### What's New in v1.9.1 (2027-01-01)
+### What's New in v2.0.1 (2027-01-01)
 
 #### Added
-- **Minimal Smart Group Bloat Card & One-Click Action Loop / 极简智能群聊膨胀卡与一键闭环**: Replaced nested multi-card group bloat walls with a single calm, plain-language smart card (~180–220px collapsed): one clear headline and subtitle, one summary row per oversized room (with its next step), and one context-adaptive primary button. Full technical evidence (Mobile first-screen projections, per-member ratios and true tool-output shares, schedule IDs, and per-room copy/dismiss controls) stays neatly folded under **View details** (`查看细节`). / 群聊膨胀告警重构为极简智能卡片（默认收起仅 ~180–220px）：砍掉主视野冗余红框与工程黑话，仅保留一句人话说明、每群 1 行自然摘要与 1 个场景自适应主按钮；完整首屏预估、逐成员体积/上限、真实工具占比、定时短 ID 与单群独立复制/忽略全部收进「查看细节」折叠抽屉。
-- **Allowlisted Batch In-Group Schedule Migration (`move_group_automations`) / 白名单安全批量迁定时**: Extended the read-only cross-scan (ignoring schedules already moved to `--runs-in new`) with an allowlisted batch move action (`move_group_automations:<ids>`, alongside single `move_automation_runs_in:<id>`). Every target ID is verified against current `groupBloat` findings and strictly checked read-only before running `orca automations edit <id> --runs-in new` sequentially, failing closed on any error with zero SQLite writes and zero new plugin permissions. When any room has bound schedules, one click on **Move schedules & copy swap list** (`一键迁定时并复制换群名单`) moves all bound schedules, copies the concise member roster, and transitions the card to the ready-to-swap state (**Copy swap list** + **Hand off to Bot**). / 扩展白名单批量迁定时能力（严格二次核验启用态与群成员座位绑定，零新增权限、绝不写 SQLite、遇错立即 fail-closed 止损）。任意群含未迁定时时，主按钮「一键迁定时并复制换群名单」自动完成全量安全迁移 + 复制极简换群名单 + 刷新切换为「待换群」态（主按钮自动收敛为「复制换群名单」+「交给 Bot 跟进」）。
+- **Agent-Native Smart Triage HUD / 智能分诊自治总控台首屏**: Replaces sprawling alert walls with a calm 3-section console: a compact health header featuring the refined vermilion noble-title brush seal (`帝 / 王 / 公 / 侯 / 伯 / 子`), a deduplicated Smart Triage action hub split into at most three queues (**Auto-Heal**, **Delegate to AI Butler**, and **Needs You** — hiding empty queues and showing a serene all-clear card when healthy), and three on-demand bottom drawers (**System Vitals**, **7-Dim Details**, and **Feedback**, collapsed by default). / 首屏彻底重构为「顶部极简朱印健康头 + Smart Triage 三队列行动中枢 + 底部三标签按需抽屉」：自动同类折叠去重并将瞬态扫描不全降噪，按「谁来干活」收拢为**一键自动处理**、**交给 AI 管家闭环处理**（自动编译结构化只读处方单并追踪 `AI 处理中` 态直至下次扫描核销）与**仅需你手动处理**（主视野零工程黑话，仅留拉人名单复制与 CleanNest 快捷入口），0 项队列自动隐藏，全健康呈现极简绿色静谧态。
+- **Allowlisted Batch Self-Heal Engine (`smart_heal_all` & `doctor.smartHeal`) / 批量白名单安全自愈引擎**: Adds a strictly allowlisted batch self-heal flow covering low-risk reversible fixes (canceling stuck runs, rerunning failed jobs, schedule calibration, verified group schedule migration, safe online optimization, and lossless Auto-Slim) with independent per-step fail-closed isolation and itemized receipts (succeeded / routed to AI Butler / failed reasons). Existing work-tab bloat thresholds remain unchanged (warning at 40 MiB, critical at 80 MiB). / 新增受严格白名单约束的组合自愈流（覆盖取消停滞运行、重跑失败自动化、调度校准、合规群定时迁移、安全在线优化与无损瘦身），每步独立只读复核与 fail-closed 隔离，输出清晰逐项回执条；工作页膨胀阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
+- **Zero-Network Anonymized Native `<dialog>` Feedback / 原地免登录脱敏意见反馈**: Adds a native `<dialog closedby="any">` feedback modal (with Safari backdrop fallback and IME-safe handling) offering 4 categories, a 600-character plain-text limit, optional contact, and sanitized local Markdown + pre-filled GitHub Issue link generation. Attaches only version, language, theme, OS, and safe error code — never screenshots, chat prose, room names, file paths, or credentials, with zero new plugin permissions. / 底部抽屉新增原地原生 `<dialog>` 免登录反馈弹窗（4 选 1 分类 + 600 字纯文本 + 选填联系方式），仅附带脱敏版本/语言/主题/平台/安全错误码，自动清洗路径与凭据并复制脱敏 Markdown 与预填 GitHub Issue 链接，零新增权限、零外发隐私。
 
-#### Changed
-- **Concise Swap Rosters & Consistent Decimal-MB Units / 极简换群名单与统一十进制 MB 单位**: Copyable swap rosters now emit clean, directly actionable member lists (zero schedule chatter for 0-schedule rooms). All group-card detail metrics format sizes and thresholds through one formatter (integer KB below 1000 KB, two-decimal MB above) and compute `blobPct` against actual session bytes without double-counting `output_blob`, keeping the 1500/3500/800/1800 KB triggers at zero drift. / 换群名单精简为一眼照着拉人的极简格式（0 定时群零废话）；详情视图全链路统一单套单位格式化器（不足 1000 KB 显示整数 KB，以上显示两位小数十进制 MB）并以真实总字节核算工具占比，保持 1500/3500/800/1800 KB 触发阈值零漂移。
+#### Fixed
+- **Eliminated Swallowed `exit 1` Errors & Smart Group-Schedule Permission Handoff / 彻底根治 `exit 1` 吞错与群定时权限边界闭环**: Unified JSON stdout error unpacking across all `orca` CLI invocations regardless of exit code, so structured `error.code` and `error.message` payloads are always surfaced instead of opaque `exit 1`. Automatically adds `--results-to chat` when migrating scheduled automations previously targeting `thread`, and returns structured `delegationSuggested: true` + owner `targetBot` when Orca group-room permissions block direct editing, routing the task seamlessly into the AI Butler queue. / 统一改造全链路 `orca` CLI 错误解包器，无论退出码是否为 0 均优先解析 stdout JSON 的真实错误原因与错误码，彻底消灭空洞的 `exit 1`；迁移原为 `resultsTo=thread` 的定时任务时自动补齐兼容参数；遇群聊编辑权限边界拒绝时返回结构化 `delegationSuggested` 与责任 Bot 名，无缝转交「AI 管家闭环代迁」。
+- **Sidebar UX Polish / 侧栏细节精修**: Group detail toggles now flip accurately between **View details ▾** and **Hide details ▴** (`查看细节 ▾` / `收起细节 ▴`), secondary text contrast is improved in both light and dark themes, and both 375px and 520px viewports stay free of horizontal overflow or unintended ellipsis clipping. / 展开详情后切换为「收起细节 ▴」，优化深浅双主题次级文字对比度，并确保 375px 与 520px 视口零横向溢出与零误截断。
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->

@@ -2413,7 +2413,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
                 "automations": [
                     {
                         "id": aid_a,
-                        "name": "Daily Report sk-abcdef1234567890zz",
+                        "name": "Daily Report " + "sk-" + "abcdef1234567890zz",
                         "enabled": True,
                         "bot": {"runsIn": "chat", "chat": {"sessionId": "bot-group-member-tool-0001", "title": "Schedule Room"}},
                     },
@@ -3414,6 +3414,175 @@ class BotLayerLedgerTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(snap["telemetry"]["botChats"]))
         self.assertNotIn(str(Path.home()), rendered)
         self.assertNotIn("/Users/", rendered)
+
+
+class TestV201SmartDoctorBackend(unittest.TestCase):
+    def _make_paths(self, root: Path) -> cli.DoctorPaths:
+        return cli.DoctorPaths(
+            orca_bin="orca",
+            cleannest_bin="/nonexistent",
+            orca_support_dir=root,
+            orca_bots_dir=root / "bots",
+            codex_config_path=root / "missing.toml",
+            cleannest_metrics_db=root / "missing.sqlite3",
+        )
+
+    def test_v201_rc1_json_stdout_error_unpacker_eliminates_exit_1(self) -> None:
+        # Orca CLI prints structured JSON errors to stdout with rc=1 and empty stderr
+        fake_key = "sk-" + "secret1234567890"
+        err_json = json.dumps({
+            "ok": False,
+            "error": {
+                "code": "FORBIDDEN",
+                "message": f"Only the human owner or that room seat own bot can edit a group-room automation {fake_key}",
+            },
+        })
+        ok, res, _rt, msg, code = cli._parse_orca_cli_output(1, err_json, "")
+        self.assertFalse(ok)
+        self.assertIsNone(res)
+        self.assertEqual(code, "FORBIDDEN")
+        self.assertIn("Only the human owner", msg)
+        self.assertNotIn(fake_key, msg)
+        self.assertNotEqual(msg.strip(), "exit 1")
+
+        # Mixed warning preamble + JSON object on stdout with rc=1
+        mixed = "Warning: deprecated flag\n" + json.dumps({
+            "ok": False,
+            "error": {"code": "INVALID_COMBO", "message": "thread results require events when runs-in is new"},
+        })
+        ok2, _, _, msg2, code2 = cli._parse_orca_cli_output(1, mixed, "")
+        self.assertFalse(ok2)
+        self.assertEqual(code2, "INVALID_COMBO")
+        self.assertIn("thread results require events", msg2)
+
+        # Cancel-run and dedupe also unpack stdout JSON when rc=1 and stderr=""
+        aid = "05a2b06d-5981-4d24-87e5-331ed2c950a4"
+        rid = "733b1f33-6355-4624-a50d-ec3ab5455466"
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._make_paths(Path(td))
+            stuck_run = {"id": rid, "automationId": aid, "status": "dispatched", "startedAt": cli._now_ms() - 95 * 60 * 1000}
+            with mock.patch.object(cli, "_run_orca_json", return_value=(True, {"runs": [stuck_run]}, "")), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(1, json.dumps({"ok": False, "error": {"code": "RUN_LOCKED", "message": "Run already finalizing"}}), "")):
+                cancel_res = cli.run_fix(paths, f"cancel_stuck_automation_run:{aid}:{rid}", lang="zh")
+            self.assertFalse(cancel_res["ok"])
+            self.assertEqual(cancel_res.get("errorCode"), "RUN_LOCKED")
+            self.assertIn("Run already finalizing", cancel_res["message"])
+            self.assertNotIn("exit 1", cancel_res["message"])
+
+    def test_v201_group_schedule_permission_delegation_and_results_to_thread_guard(self) -> None:
+        aid = "05a2b06d-5981-4d24-87e5-331ed2c950a4"
+        sid = "bot-group-member-278a7ff2-727a-4519-90ee-fff3e98f5e50"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self._make_paths(root)
+            # Seed minimal read-only profile-state.db mapping botId -> botName
+            prof_dir = root / "profiles" / "local-default"
+            prof_dir.mkdir(parents=True)
+            conn = sqlite3.connect(prof_dir / "profile-state.db")
+            try:
+                conn.execute("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)")
+                conn.execute(
+                    "INSERT INTO profile_state_documents VALUES (?, ?)",
+                    ("bots", json.dumps([{"id": "bot-owner-01", "name": "OpsBot", "folder": "ops-bot"}])),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # 1) resultsTo=thread + rrule schedule -> command adds `--results-to chat`
+            thread_sched_auto = {
+                "id": aid,
+                "name": "Daily Digest",
+                "enabled": True,
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=5",
+                "bot": {"botId": "bot-owner-01", "runsIn": "chat", "resultsTo": "thread", "chat": {"sessionId": sid}},
+            }
+            with mock.patch.object(cli, "_run_orca_json", return_value=(True, {"automation": thread_sched_auto}, "")), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(0, '{"ok": true}', "")) as run_cmd:
+                res_ok = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="zh")
+            self.assertTrue(res_ok["ok"])
+            called_cmd = run_cmd.call_args[0][0]
+            self.assertIn("--runs-in", called_cmd)
+            self.assertIn("--results-to", called_cmd)
+            self.assertEqual(called_cmd[called_cmd.index("--results-to") + 1], "chat")
+
+            # 2) Permission denied on rc=1 stdout JSON -> structured delegationSuggested + targetBot
+            perm_stdout = json.dumps({
+                "ok": False,
+                "error": {
+                    "code": "PERMISSION_DENIED",
+                    "message": "Only the human owner or that room seat own bot can edit this group room automation",
+                },
+            })
+            chat_sched_auto = {
+                "id": aid,
+                "name": "Morning Brief",
+                "enabled": True,
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=5",
+                "bot": {"botId": "bot-owner-01", "runsIn": "chat", "resultsTo": "chat", "chat": {"sessionId": sid}},
+            }
+            with mock.patch.object(cli, "_run_orca_json", return_value=(True, {"automation": chat_sched_auto}, "")), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(1, perm_stdout, "")):
+                res_perm = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="zh")
+            self.assertFalse(res_perm["ok"])
+            self.assertTrue(res_perm.get("delegationSuggested"))
+            self.assertEqual(res_perm.get("targetBot"), "OpsBot")
+            self.assertEqual(res_perm.get("errorCode"), "PERMISSION_DENIED")
+            self.assertIn("Only the human owner", res_perm.get("reason", ""))
+            self.assertIn("AI 管家", res_perm.get("humanMessage", ""))
+            self.assertNotIn("exit 1", res_perm.get("message", ""))
+
+    def test_v201_smart_heal_all_partial_success_delegation_and_allowlist_guard(self) -> None:
+        aid1 = "11111111-5981-4d24-87e5-331ed2c950a4"
+        aid2 = "22222222-5981-4d24-87e5-331ed2c950a4"
+        rid1 = "733b1f33-6355-4624-a50d-ec3ab5455466"
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._make_paths(Path(td))
+            # Reject unsafe actions fail-closed
+            for unsafe in ("open_clean_tab:sid-12345678", "stop_external_worker:ctx_abcd:term_1234", "run_workspace_cleanup:auto"):
+                rejected = cli.run_smart_heal(paths, lang="zh", actions=[unsafe])
+                self.assertFalse(rejected["ok"])
+                self.assertEqual(rejected["failedCount"], 1)
+                self.assertEqual(rejected["steps"][0]["errorCode"], "ALLOWLIST_REJECTED")
+
+            # Invalid scope via run_fix fails closed
+            self.assertFalse(cli.run_fix(paths, "smart_heal_all:everything", lang="en")["ok"])
+
+            # Mixed outcome: 1 succeeded + 1 delegated (permission boundary) + 1 failed
+            def fake_run_fix(_paths: cli.DoctorPaths, act: str, lang: str = "zh") -> dict[str, Any]:
+                if act.startswith("cancel_stuck_automation_run:"):
+                    return {"ok": True, "action": act, "message": "已取消停滞运行"}
+                if act.startswith("move_automation_runs_in:"):
+                    return {
+                        "ok": False,
+                        "action": act,
+                        "delegationSuggested": True,
+                        "targetBot": "OpsBot",
+                        "errorCode": "PERMISSION_DENIED",
+                        "reason": "Only room seat owner can edit",
+                        "humanMessage": "受群权限保护，建议交由 OpsBot 代迁",
+                        "message": "受群权限保护",
+                    }
+                return {"ok": False, "action": act, "errorCode": "RATE_LIMIT", "reason": "Provider quota busy", "message": "重跑失败"}
+
+            with mock.patch.object(cli, "run_fix", side_effect=fake_run_fix):
+                out = cli.run_smart_heal(
+                    paths,
+                    lang="zh",
+                    actions=[
+                        f"cancel_stuck_automation_run:{aid1}:{rid1}",
+                        f"move_automation_runs_in:{aid2}",
+                        f"rerun_automation:{aid1}",
+                    ],
+                )
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["totalCount"], 3)
+            self.assertEqual(out["succeededCount"], 1)
+            self.assertEqual(out["delegatedCount"], 1)
+            self.assertEqual(out["failedCount"], 1)
+            self.assertEqual([s["status"] for s in out["steps"]], ["succeeded", "delegated", "failed"])
+            self.assertEqual(len(out["delegatedItems"]), 1)
+            self.assertEqual(out["delegatedItems"][0]["targetBot"], "OpsBot")
 
 
 if __name__ == "__main__":

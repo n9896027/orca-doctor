@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.1] - 2027-01-01
+
+### Added
+- **Agent-Native Smart Triage HUD / 智能分诊自治总控台首屏**: Replaces sprawling alert walls with a calm 3-section console: a compact health header featuring the refined vermilion noble-title brush seal (`帝 / 王 / 公 / 侯 / 伯 / 子`), a deduplicated Smart Triage action hub split into at most three queues (**Auto-Heal**, **Delegate to AI Butler**, and **Needs You** — hiding empty queues and showing a serene all-clear card when healthy), and three on-demand bottom drawers (**System Vitals**, **7-Dim Details**, and **Feedback**, collapsed by default). / 首屏彻底重构为「顶部极简朱印健康头 + Smart Triage 三队列行动中枢 + 底部三标签按需抽屉」：自动同类折叠去重并将瞬态扫描不全降噪，按「谁来干活」收拢为**一键自动处理**、**交给 AI 管家闭环处理**（自动编译结构化只读处方单并追踪 `AI 处理中` 态直至下次扫描核销）与**仅需你手动处理**（主视野零工程黑话，仅留拉人名单复制与 CleanNest 快捷入口），0 项队列自动隐藏，全健康呈现极简绿色静谧态。
+- **Allowlisted Batch Self-Heal Engine (`smart_heal_all` & `doctor.smartHeal`) / 批量白名单安全自愈引擎**: Adds a strictly allowlisted batch self-heal flow covering low-risk reversible fixes (canceling stuck runs, rerunning failed jobs, schedule calibration, verified group schedule migration, safe online optimization, and lossless Auto-Slim) with independent per-step fail-closed isolation and itemized receipts (succeeded / routed to AI Butler / failed reasons). Existing work-tab bloat thresholds remain unchanged (warning at 40 MiB, critical at 80 MiB). / 新增受严格白名单约束的组合自愈流（覆盖取消停滞运行、重跑失败自动化、调度校准、合规群定时迁移、安全在线优化与无损瘦身），每步独立只读复核与 fail-closed 隔离，输出清晰逐项回执条；工作页膨胀阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
+- **Zero-Network Anonymized Native `<dialog>` Feedback / 原地免登录脱敏意见反馈**: Adds a native `<dialog closedby="any">` feedback modal (with Safari backdrop fallback and IME-safe handling) offering 4 categories, a 600-character plain-text limit, optional contact, and sanitized local Markdown + pre-filled GitHub Issue link generation. Attaches only version, language, theme, OS, and safe error code — never screenshots, chat prose, room names, file paths, or credentials, with zero new plugin permissions. / 底部抽屉新增原地原生 `<dialog>` 免登录反馈弹窗（4 选 1 分类 + 600 字纯文本 + 选填联系方式），仅附带脱敏版本/语言/主题/平台/安全错误码，自动清洗路径与凭据并复制脱敏 Markdown 与预填 GitHub Issue 链接，零新增权限、零外发隐私。
+
+### Fixed
+- **Eliminated Swallowed `exit 1` Errors & Smart Group-Schedule Permission Handoff / 彻底根治 `exit 1` 吞错与群定时权限边界闭环**: Unified JSON stdout error unpacking across all `orca` CLI invocations regardless of exit code, so structured `error.code` and `error.message` payloads are always surfaced instead of opaque `exit 1`. Automatically adds `--results-to chat` when migrating scheduled automations previously targeting `thread`, and returns structured `delegationSuggested: true` + owner `targetBot` when Orca group-room permissions block direct editing, routing the task seamlessly into the AI Butler queue. / 统一改造全链路 `orca` CLI 错误解包器，无论退出码是否为 0 均优先解析 stdout JSON 的真实错误原因与错误码，彻底消灭空洞的 `exit 1`；迁移原为 `resultsTo=thread` 的定时任务时自动补齐兼容参数；遇群聊编辑权限边界拒绝时返回结构化 `delegationSuggested` 与责任 Bot 名，无缝转交「AI 管家闭环代迁」。
+- **Sidebar UX Polish / 侧栏细节精修**: Group detail toggles now flip accurately between **View details ▾** and **Hide details ▴** (`查看细节 ▾` / `收起细节 ▴`), secondary text contrast is improved in both light and dark themes, and both 375px and 520px viewports stay free of horizontal overflow or unintended ellipsis clipping. / 展开详情后切换为「收起细节 ▴」，优化深浅双主题次级文字对比度，并确保 375px 与 520px 视口零横向溢出与零误截断。
+
 ## [1.9.1] - 2027-01-01
 
 ### Added

@@ -52,8 +52,8 @@ jobs:
           status=0
           : > "$RUNNER_TEMP/pytest.xml"
           python3 -m pytest -q -ra --junitxml="$RUNNER_TEMP/pytest.xml" || status=$?
-          python3 scripts/check_test_counts.py junit "$RUNNER_TEMP/pytest.xml" --expected 211 \
-            --identity-sha256 82412b4a128ac68a298b448f1261d8038cdac5c457c2b2883b28bc2a9a6b5c84
+          python3 scripts/check_test_counts.py junit "$RUNNER_TEMP/pytest.xml" --expected 214 \
+            --identity-sha256 996ae97db8f1a2500dc4d8712a0db8edd0d0fb768ec8ec4586248f07855f84c1
           if (( status != 0 )); then exit "$status"; fi
           python3 -m unittest discover -s tests -v
 
@@ -92,8 +92,8 @@ jobs:
           set -euo pipefail
           status=0
           orca plugin test . | tee "$RUNNER_TEMP/plugin.tap" || status=$?
-          python3 scripts/check_test_counts.py tap "$RUNNER_TEMP/plugin.tap" --expected 68 \
-            --identity-sha256 2f77c43aece11598a2baa3a506e106b3c6ef91e405d11d1cefcc853af26c7e78
+          python3 scripts/check_test_counts.py tap "$RUNNER_TEMP/plugin.tap" --expected 73 \
+            --identity-sha256 7de073d2746e54950aa6f1c47a2dc274327c320b9fc6cbd25edcef4ab4ac1d34
           exit "$status"
 
       - name: Validate manifest rules, assets & privacy boundaries

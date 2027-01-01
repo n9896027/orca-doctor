@@ -265,28 +265,121 @@ def _run_cmd(cmd: list[str], timeout: float = 10, env: dict[str, str] | None = N
         return 1, "", str(exc)
 
 
+_PERMISSION_BOUNDARY_RE = re.compile(
+    r"(?:permission|forbidden|unauthorized|not\s+allowed|access\s+denied|"
+    r"only\s+(?:the\s+)?human|human\s+owner|room\s+seat|group\s+room|"
+    r"own\s+bot|cannot\s+edit|not\s+permitted|eacces|eperm|policy[_\s-]?denied)",
+    re.I,
+)
+
+
+def _extract_json_value(raw: str) -> Any:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            return json.loads(text[start : end + 1])
+        except ValueError:
+            pass
+    return None
+
+
+def _parse_orca_cli_output(
+    rc: int,
+    out: str,
+    err: str,
+    *,
+    allow_empty_ok: bool = False,
+) -> tuple[bool, Any, str | None, str, str]:
+    """Parse an `orca ... --json` response regardless of exit code.
+
+    Orca CLI often writes structured `{"ok": false, "error": {"code", "message"}}`
+    to stdout while exiting with code 1 and empty stderr. Always unpack stdout JSON
+    before falling back to stderr or exit code.
+    """
+    parsed = _extract_json_value(out)
+    if isinstance(parsed, dict):
+        meta = parsed.get("_meta")
+        rt_id = str(meta.get("runtimeId")).strip() if isinstance(meta, dict) and meta.get("runtimeId") else None
+        ok_flag = parsed.get("ok")
+        if ok_flag is False or rc != 0:
+            err_obj = parsed.get("error")
+            err_code = ""
+            err_msg = ""
+            if isinstance(err_obj, dict):
+                err_code = redact_text(str(err_obj.get("code") or "")).strip()[:80]
+                err_msg = redact_text(str(err_obj.get("message") or "")).strip()[:260]
+            elif err_obj:
+                err_msg = redact_text(str(err_obj)).strip()[:260]
+            if not err_msg:
+                for fallback_key in ("message", "errorMessage", "detail"):
+                    val = parsed.get(fallback_key)
+                    if isinstance(val, str) and val.strip():
+                        err_msg = redact_text(val).strip()[:260]
+                        break
+            if not err_msg and err_code:
+                err_msg = err_code
+            if not err_msg:
+                err_msg = redact_text((err or "").strip())[:260] or (f"exit {rc}" if rc != 0 else "request rejected")
+            return False, parsed.get("result"), rt_id, err_msg, err_code
+        return True, parsed.get("result", parsed), rt_id, "", ""
+
+    if parsed is not None and rc == 0:
+        return True, parsed, None, "", ""
+
+    if rc != 0:
+        fallback = redact_text((err or out or f"exit {rc}").strip())[:260]
+        return False, None, None, fallback or f"exit {rc}", ""
+
+    if not str(out or "").strip():
+        if allow_empty_ok:
+            return True, {}, None, "", ""
+        fallback = redact_text((err or "empty response").strip())[:260]
+        return False, None, None, fallback or "empty response", ""
+
+    if allow_empty_ok:
+        return True, {"raw": redact_text(out.strip())[:200]}, None, "", ""
+    return False, None, None, "invalid json", "INVALID_JSON"
+
+
+def _is_permission_boundary_error(err_code: str, err_msg: str) -> bool:
+    combined = f"{err_code or ''} {err_msg or ''}".strip()
+    if not combined:
+        return False
+    return bool(_PERMISSION_BOUNDARY_RE.search(combined))
+
+
+def _lookup_bot_name_ro(paths: DoctorPaths, bot_id: str) -> str:
+    clean_id = str(bot_id or "").strip()
+    if not clean_id:
+        return ""
+    profile_db = _resolve_support_file(paths, "profiles", "local-default", "profile-state.db")
+    conn = _open_sqlite_ro(profile_db)
+    if conn is None:
+        return ""
+    try:
+        for bot in _load_profile_bots(conn, strict=False):
+            if str(bot.get("id") or "").strip() == clean_id:
+                name = str(bot.get("name") or bot.get("folder") or "").strip()
+                return redact_text(name)[:80] if name else ""
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+    return ""
+
+
 def _run_orca_envelope(paths: DoctorPaths, args: list[str], timeout: float = 12) -> tuple[bool, Any, str | None, str]:
     rc, out, err = _run_cmd([paths.orca_bin, *args], timeout=timeout)
-    if rc != 0 or not out.strip():
-        return False, None, None, redact_text((err or out or f"exit={rc}").strip())[:300]
-    try:
-        parsed = json.loads(out)
-    except ValueError as exc:
-        return False, None, None, f"invalid json: {exc}"
-    if not isinstance(parsed, dict):
-        return True, parsed, None, ""
-    meta = parsed.get("_meta")
-    rt_id = str(meta.get("runtimeId")).strip() if isinstance(meta, dict) and meta.get("runtimeId") else None
-    ok = bool(parsed.get("ok", True))
-    if not ok:
-        err_obj = parsed.get("error")
-        err_msg = (
-            str(err_obj.get("message") or err_obj.get("code") or "")
-            if isinstance(err_obj, dict)
-            else str(err_obj or "")
-        )
-        return False, parsed.get("result"), rt_id, redact_text(err_msg)[:200]
-    return True, parsed.get("result", parsed), rt_id, ""
+    ok, res, rt_id, err_msg, _ = _parse_orca_cli_output(rc, out, err)
+    return ok, res, rt_id, err_msg
 
 
 def _run_orca_json(paths: DoctorPaths, args: list[str], timeout: float = 12) -> tuple[bool, Any, str]:
@@ -8308,6 +8401,247 @@ def _simple_triggers(items: Any) -> bool:
     )
 
 
+SMART_HEAL_ALLOWED_KINDS = frozenset(
+    {
+        "cancel_stuck_automation_run",
+        "rerun_automation",
+        "dedupe_automation_triggers",
+        "add_once_deadline",
+        "stagger_pi_schedule",
+        "move_automation_runs_in",
+        "move_group_automations",
+        "disable_faulty_plugin",
+        "append_soul_no_reply_rule",
+        "tighten_codex_global_mcp",
+    }
+)
+
+
+def _is_smart_heal_allowed_action(action: str) -> bool:
+    if not isinstance(action, str) or ":" not in action:
+        return False
+    if any(ord(c) < 32 for c in action):
+        return False
+    kind, target = action.split(":", 1)
+    if action != f"{kind.strip()}:{target.strip()}" or not target.strip():
+        return False
+    if action == "optimize_all:safe":
+        return True
+    if action in {
+        "trim_rotated_logs:auto",
+        "hide_stale_repos:auto",
+        "release_settled_workers:auto",
+        "sweep_orphan_mcps:auto",
+        "auto_slim:apply",
+    }:
+        return True
+    return kind in SMART_HEAL_ALLOWED_KINDS
+
+
+def _collect_smart_heal_plan(paths: DoctorPaths, lang: str = "zh") -> list[tuple[str, str]]:
+    """Read-only collection of allowlisted low-risk reversible self-heal steps."""
+    planned: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add_action(act: str, label: str) -> None:
+        if not act or act in seen or not _is_smart_heal_allowed_action(act):
+            return
+        seen.add(act)
+        planned.append((act, label))
+
+    try:
+        _, find_auto, auto_tele = _check_automation_health(paths, lang)
+        enabled_autos = auto_tele.pop("_enabledAutomations", [])
+    except Exception:
+        find_auto = []
+        enabled_autos = []
+
+    for f in find_auto:
+        act = str(f.get("fixAction") or "").strip()
+        if f.get("fixable") and act:
+            add_action(act, str(f.get("summary") or f.get("title") or act))
+
+    try:
+        _, find_home, _ = _check_home_chat_bloat(paths, lang, enabled_automations=enabled_autos)
+    except Exception:
+        find_home = []
+
+    for f in find_home:
+        gb = f.get("groupBloat") if isinstance(f.get("groupBloat"), dict) else None
+        if gb and isinstance(gb.get("automations"), list):
+            for auto in gb["automations"]:
+                aid = str(auto.get("id") or "").strip()
+                if aid and RE_AUTOMATION_UUID.fullmatch(aid):
+                    name = str(auto.get("name") or aid[:8]).strip()
+                    add_action(
+                        f"move_automation_runs_in:{aid}",
+                        tr(lang, f"迁走群内定时「{name}」", f'Move in-group schedule "{name}"'),
+                    )
+
+    for checker in (_check_plugin_health, _check_soul_and_group_hygiene, _check_mcp_privilege_boundary):
+        try:
+            _, checker_findings = checker(paths, lang)
+        except Exception:
+            checker_findings = []
+        for f in checker_findings:
+            act = str(f.get("fixAction") or "").strip()
+            if f.get("fixable") and act:
+                add_action(act, str(f.get("summary") or f.get("title") or act))
+
+    try:
+        has_opt = bool(
+            _collect_reclaimable_files(paths)
+            or _collect_releasable_workers(paths)
+            or _collect_reapable_orphan_pids(paths)
+        )
+    except Exception:
+        has_opt = False
+    if has_opt:
+        add_action("optimize_all:safe", tr(lang, "在线安全优化", "Safe online optimization"))
+
+    return planned
+
+
+def run_smart_heal(
+    paths: DoctorPaths,
+    lang: str = "zh",
+    actions: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run allowlisted low-risk reversible self-heal steps with per-step isolation and truthful reporting."""
+    plan: list[tuple[str, str]] = []
+    if actions is not None:
+        seen: set[str] = set()
+        for raw in actions:
+            act = str(raw or "").strip()
+            if not act or act in seen:
+                continue
+            if not _is_smart_heal_allowed_action(act):
+                return {
+                    "ok": False,
+                    "action": "smart_heal_all:safe",
+                    "totalCount": 0,
+                    "succeededCount": 0,
+                    "delegatedCount": 0,
+                    "failedCount": 1,
+                    "totalReclaimedMb": 0.0,
+                    "steps": [
+                        {
+                            "action": act,
+                            "label": act,
+                            "status": "failed",
+                            "message": tr(lang, f"动作不在安全自愈白名单中：{act}", f"Action is outside smart-heal allowlist: {act}"),
+                            "reason": "ALLOWLIST_REJECTED",
+                            "errorCode": "ALLOWLIST_REJECTED",
+                        }
+                    ],
+                    "delegatedItems": [],
+                    "message": tr(lang, f"拒绝执行非白名单动作：{act}", f"Rejected non-allowlisted action: {act}"),
+                }
+            seen.add(act)
+            plan.append((act, act))
+    else:
+        plan = _collect_smart_heal_plan(paths, lang=lang)
+
+    if not plan:
+        return {
+            "ok": True,
+            "action": "smart_heal_all:safe",
+            "totalCount": 0,
+            "succeededCount": 0,
+            "delegatedCount": 0,
+            "failedCount": 0,
+            "totalReclaimedMb": 0.0,
+            "steps": [],
+            "delegatedItems": [],
+            "message": tr(lang, "当前没有需要自动处理的项目", "No auto-healable items right now"),
+        }
+
+    steps: list[dict[str, Any]] = []
+    delegated_items: list[dict[str, Any]] = []
+    succeeded = 0
+    delegated = 0
+    failed = 0
+    total_mb = 0.0
+
+    for act, label in plan:
+        try:
+            res = run_fix(paths, act, lang=lang)
+        except Exception as exc:
+            res = {
+                "ok": False,
+                "action": act,
+                "reason": redact_text(str(exc)),
+                "message": redact_text(str(exc)),
+            }
+        step_ok = bool(res.get("ok"))
+        step_delegated = (not step_ok) and bool(res.get("delegationSuggested"))
+        step_mb = round(_safe_float(res.get("totalReclaimedMb") or res.get("reclaimedMb")), 2)
+        total_mb += step_mb
+        status = "succeeded" if step_ok else ("delegated" if step_delegated else "failed")
+        step_msg = str(res.get("humanMessage") or res.get("message") or "")
+        entry: dict[str, Any] = {
+            "action": act,
+            "label": label,
+            "status": status,
+            "message": step_msg,
+            "reclaimedMb": step_mb,
+        }
+        if res.get("reason"):
+            entry["reason"] = str(res["reason"])
+        if res.get("errorCode"):
+            entry["errorCode"] = str(res["errorCode"])
+        if step_delegated:
+            entry["delegationSuggested"] = True
+            if res.get("targetBot"):
+                entry["targetBot"] = str(res["targetBot"])
+            delegated += 1
+            delegated_items.append(
+                {
+                    "action": act,
+                    "label": label,
+                    "reason": str(res.get("reason") or ""),
+                    "errorCode": str(res.get("errorCode") or ""),
+                    "targetBot": str(res.get("targetBot") or ""),
+                    "message": step_msg,
+                }
+            )
+        elif step_ok:
+            succeeded += 1
+        else:
+            failed += 1
+        steps.append(entry)
+
+    total_mb = round(total_mb, 2)
+    parts_zh: list[str] = []
+    parts_en: list[str] = []
+    if succeeded:
+        parts_zh.append(f"成功 {succeeded} 项")
+        parts_en.append(f"{succeeded} succeeded")
+    if delegated:
+        parts_zh.append(f"建议转交 AI 管家 {delegated} 项")
+        parts_en.append(f"{delegated} suggested for AI Butler")
+    if failed:
+        parts_zh.append(f"失败 {failed} 项")
+        parts_en.append(f"{failed} failed")
+    summary_msg = tr(
+        lang,
+        f"一键智能修复完成：{' · '.join(parts_zh)}" + (f"（释放 {total_mb:.1f} MiB）" if total_mb >= 0.1 else ""),
+        f"Smart heal finished: {' · '.join(parts_en)}" + (f" ({total_mb:.1f} MiB freed)" if total_mb >= 0.1 else ""),
+    )
+    return {
+        "ok": failed == 0,
+        "action": "smart_heal_all:safe",
+        "totalCount": len(steps),
+        "succeededCount": succeeded,
+        "delegatedCount": delegated,
+        "failedCount": failed,
+        "totalReclaimedMb": total_mb,
+        "steps": steps,
+        "delegatedItems": delegated_items,
+        "message": summary_msg,
+    }
+
+
 def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]:
     """Execute strict allowlisted self-healing fixes only."""
     if ":" not in action:
@@ -8354,31 +8688,41 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         bound_sid = str(chat_cfg.get("sessionId") or "").strip()
         if not bound_sid.startswith("bot-group-member-"):
             return None, unverified()
+        bot_id = str(bot_cfg.get("botId") or "").strip()
+        raw_bot_name = str(bot_cfg.get("botName") or "").strip()
+        bot_name = redact_text(raw_bot_name)[:80] if raw_bot_name else (_lookup_bot_name_ro(paths, bot_id) if bot_id else "")
+        results_to = str(bot_cfg.get("resultsTo") or "").strip().lower()
+        has_schedule = bool(auto.get("rrule") or auto.get("schedule"))
         return {
             "id": aid,
             "name": redact_text(str(auto.get("name") or aid[:8])),
             "bound_sid": bound_sid,
             "already_new": str(bot_cfg.get("runsIn") or "").strip().lower() == "new",
+            "results_to": results_to,
+            "has_schedule": has_schedule,
+            "bot_id": bot_id,
+            "bot_name": bot_name,
         }, None
 
-    def _edit_automation_runs_in_new(aid: str) -> tuple[bool, str]:
-        cmd = [paths.orca_bin, "automations", "edit", aid, "--runs-in", "new", "--json"]
+    def _build_move_cmd(aid: str, info: dict[str, Any] | None = None) -> list[str]:
+        cmd = [paths.orca_bin, "automations", "edit", aid, "--runs-in", "new"]
+        # Orca rejects `--runs-in new` combined with `--results-to thread` on scheduled automations.
+        if info and info.get("results_to") == "thread" and info.get("has_schedule"):
+            cmd.extend(["--results-to", "chat"])
+        cmd.append("--json")
+        return cmd
+
+    def _edit_automation_runs_in_new(aid: str, info: dict[str, Any] | None = None) -> tuple[bool, str, str]:
+        cmd = _build_move_cmd(aid, info)
         rc, ed_out, ed_err = _run_cmd(cmd, timeout=12)
-        envelope_err = ""
-        if rc == 0 and ed_out.strip():
-            try:
-                parsed = json.loads(ed_out)
-                if isinstance(parsed, dict) and parsed.get("ok") is False:
-                    err_obj = parsed.get("error")
-                    if isinstance(err_obj, dict):
-                        envelope_err = str(err_obj.get("message") or err_obj.get("code") or "request rejected")
-                    else:
-                        envelope_err = str(err_obj or "request rejected")
-            except ValueError:
-                pass
-        if rc != 0 or envelope_err:
-            return False, redact_text(envelope_err or ed_err or f"exit {rc}")
-        return True, ""
+        ok_ed, _, _, reason, err_code = _parse_orca_cli_output(rc, ed_out, ed_err, allow_empty_ok=True)
+        if not ok_ed:
+            return False, reason, err_code
+        return True, "", ""
+
+    def _move_cmd_hint(aid: str, info: dict[str, Any] | None = None) -> str:
+        extra = " --results-to chat" if (info and info.get("results_to") == "thread" and info.get("has_schedule")) else ""
+        return f"orca automations edit {aid} --runs-in new{extra}"
 
     if kind == "move_automation_runs_in":
         info, err_res = _verify_group_automation(target)
@@ -8393,18 +8737,48 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
                 "movedIds": [],
                 "message": tr(lang, "该自动化的运行位置已在新会话，无需迁移", "This automation already runs in a new session"),
             }
-        ok_ed, reason = _edit_automation_runs_in_new(target)
+        ok_ed, reason, err_code = _edit_automation_runs_in_new(target, info)
         if not ok_ed:
+            perm_blocked = _is_permission_boundary_error(err_code, reason)
+            target_bot = str(info.get("bot_name") or "").strip()
+            cmd_hint = _move_cmd_hint(target, info)
+            bot_zh = f"（责任 Bot：{target_bot}）" if target_bot else ""
+            bot_en = f" (owner bot: {target_bot})" if target_bot else ""
+            human_msg = (
+                tr(
+                    lang,
+                    f"「{info['name']}」受群聊权限策略保护，仅限主人或所属 Bot 本尊编辑，建议直接交给 AI 管家{bot_zh}代迁。",
+                    f'"{info["name"]}" is protected by group-room edit permissions (owner or seat bot only); delegate it to the AI Butler{bot_en}.',
+                )
+                if perm_blocked
+                else tr(
+                    lang,
+                    f"「{info['name']}」暂未迁成：{reason}",
+                    f'Could not move "{info["name"]}": {reason}',
+                )
+            )
             return {
                 "ok": False,
                 "action": action,
                 "movedCount": 0,
                 "failedId": target,
+                "errorCode": err_code,
+                "reason": reason,
+                "delegationSuggested": perm_blocked,
+                "targetBot": target_bot,
+                "humanMessage": human_msg,
                 "message": tr(
                     lang,
-                    f"迁移运行位置失败：{reason}（可重试，或手动执行 orca automations edit {target} --runs-in new）",
-                    f"Failed to move run location: {reason} (retry, or run "
-                    f"orca automations edit {target} --runs-in new manually)",
+                    (
+                        f"{human_msg} 原因：{reason}（或手动执行 {cmd_hint}）"
+                        if perm_blocked
+                        else f"迁移运行位置失败：{reason}（可重试，或手动执行 {cmd_hint}）"
+                    ),
+                    (
+                        f"{human_msg} Reason: {reason} (or run {cmd_hint} manually)"
+                        if perm_blocked
+                        else f"Failed to move run location: {reason} (retry, or run {cmd_hint} manually)"
+                    ),
                 ),
             }
         return {
@@ -8448,10 +8822,28 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
             if info["already_new"]:
                 already_new_ids.append(aid)
                 continue
-            ok_ed, reason = _edit_automation_runs_in_new(aid)
+            ok_ed, reason, err_code = _edit_automation_runs_in_new(aid, info)
             if not ok_ed:
+                perm_blocked = _is_permission_boundary_error(err_code, reason)
+                target_bot = str(info.get("bot_name") or "").strip()
+                cmd_hint = _move_cmd_hint(aid, info)
                 done_zh = f"已安全迁移 {len(moved_ids)} 个，" if moved_ids else ""
                 done_en = f"Moved {len(moved_ids)} schedule(s), then " if moved_ids else ""
+                bot_zh = f"（责任 Bot：{target_bot}）" if target_bot else ""
+                bot_en = f" (owner bot: {target_bot})" if target_bot else ""
+                human_msg = (
+                    tr(
+                        lang,
+                        f"{done_zh}「{info['name']}」受群聊权限策略保护，建议直接交给 AI 管家{bot_zh}代迁。",
+                        f'{done_en}"{info["name"]}" is protected by group-room permissions; delegate it to the AI Butler{bot_en}.',
+                    )
+                    if perm_blocked
+                    else tr(
+                        lang,
+                        f"{done_zh}迁移「{info['name']}」失败：{reason}",
+                        f'{done_en}failed to move "{info["name"]}": {reason}',
+                    )
+                )
                 return {
                     "ok": False,
                     "action": action,
@@ -8459,11 +8851,16 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
                     "movedIds": moved_ids,
                     "alreadyNewCount": len(already_new_ids),
                     "failedId": aid,
+                    "errorCode": err_code,
+                    "reason": reason,
+                    "delegationSuggested": perm_blocked,
+                    "targetBot": target_bot,
+                    "humanMessage": human_msg,
                     "message": tr(
                         lang,
-                        f"{done_zh}迁移「{info['name']}」失败：{reason}（已中止剩余项；可重试或手动执行 orca automations edit {aid} --runs-in new）",
+                        f"{done_zh}迁移「{info['name']}」失败：{reason}（已中止剩余项；可重试或手动执行 {cmd_hint}）",
                         f'{done_en}failed to move "{info["name"]}": {reason} (stopped remaining items; retry or run '
-                        f"orca automations edit {aid} --runs-in new)",
+                        f"{cmd_hint})",
                     ),
                 }
             moved_ids.append(aid)
@@ -8533,12 +8930,15 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         for item in kept:
             cmd.extend(["--on", _format_on_spec(item)])
         cmd.append("--json")
-        rc, _, ed_err = _run_cmd(cmd, timeout=12)
-        if rc != 0:
+        rc, ed_out, ed_err = _run_cmd(cmd, timeout=12)
+        ok_ed, _, _, ed_reason, ed_code = _parse_orca_cli_output(rc, ed_out, ed_err, allow_empty_ok=True)
+        if not ok_ed:
             return {
                 "ok": False,
                 "action": action,
-                "message": tr(lang, f"去重执行失败: {redact_text(ed_err)}", f"Deduplication failed: {redact_text(ed_err)}"),
+                "errorCode": ed_code,
+                "reason": ed_reason,
+                "message": tr(lang, f"去重执行失败: {ed_reason}", f"Deduplication failed: {ed_reason}"),
             }
         return {
             "ok": True,
@@ -8570,13 +8970,16 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         deadline_dt = datetime.datetime.now(tz=local_tz()) + datetime.timedelta(days=7)
         deadline = deadline_dt.isoformat(timespec="seconds")
         cmd.extend(["--once", "--by", deadline, "--json"])
-        rc, _, ed_err = _run_cmd(cmd, timeout=12)
-        if rc != 0:
+        rc, ed_out, ed_err = _run_cmd(cmd, timeout=12)
+        ok_ed, _, _, ed_reason, ed_code = _parse_orca_cli_output(rc, ed_out, ed_err, allow_empty_ok=True)
+        if not ok_ed:
             return {
                 "ok": False,
                 "action": action,
+                "errorCode": ed_code,
+                "reason": ed_reason,
                 "message": tr(
-                    lang, f"补齐截止期限失败: {redact_text(ed_err)}", f"Failed to set deadline: {redact_text(ed_err)}"
+                    lang, f"补齐截止期限失败: {ed_reason}", f"Failed to set deadline: {ed_reason}"
                 ),
             }
         return {
@@ -8645,12 +9048,15 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
                 "message": tr(lang, "无空闲 5 分钟错峰槽位", "No free 5-minute stagger slot available"),
             }
         new_cron = " ".join([new_min_field, *parts[1:]])
-        rc, _, ed_err = _run_cmd([paths.orca_bin, "automations", "edit", target, "--trigger", new_cron, "--json"], timeout=12)
-        if rc != 0:
+        rc, ed_out, ed_err = _run_cmd([paths.orca_bin, "automations", "edit", target, "--trigger", new_cron, "--json"], timeout=12)
+        ok_ed, _, _, ed_reason, ed_code = _parse_orca_cli_output(rc, ed_out, ed_err, allow_empty_ok=True)
+        if not ok_ed:
             return {
                 "ok": False,
                 "action": action,
-                "message": tr(lang, f"错峰更新失败: {redact_text(ed_err)}", f"Stagger update failed: {redact_text(ed_err)}"),
+                "errorCode": ed_code,
+                "reason": ed_reason,
+                "message": tr(lang, f"错峰更新失败: {ed_reason}", f"Stagger update failed: {ed_reason}"),
             }
         return {
             "ok": True,
@@ -8670,12 +9076,15 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         _, faults = _check_plugin_health(paths, lang)
         if not any(f.get("fixable") and f.get("fixAction") == action for f in faults):
             return unverified()
-        rc, _, err = _run_cmd([paths.orca_bin, "plugin", "disable", target], timeout=10)
+        rc, dis_out, err = _run_cmd([paths.orca_bin, "plugin", "disable", target], timeout=10)
         if rc != 0:
+            _, _, _, dis_reason, dis_code = _parse_orca_cli_output(rc, dis_out, err)
             return {
                 "ok": False,
                 "action": action,
-                "message": tr(lang, f"停用插件失败: {redact_text(err)}", f"Failed to disable plugin: {redact_text(err)}"),
+                "errorCode": dis_code,
+                "reason": dis_reason,
+                "message": tr(lang, f"停用插件失败: {dis_reason}", f"Failed to disable plugin: {dis_reason}"),
             }
         return {
             "ok": True,
@@ -8940,12 +9349,15 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
                 or sum(r.get("id") == rid for r in runs) != 1
                 or not any(r.get("id") == rid for r in find_stuck_automation_runs(runs, _now_ms()))):
             return unverified()
-        rc, _, err = _run_cmd([paths.orca_bin, "automations", "cancel-run", aid, "--run", rid, "--json"], timeout=10)
-        if rc != 0:
+        rc, cancel_out, err = _run_cmd([paths.orca_bin, "automations", "cancel-run", aid, "--run", rid, "--json"], timeout=10)
+        ok_cancel, _, _, cancel_reason, cancel_code = _parse_orca_cli_output(rc, cancel_out, err, allow_empty_ok=True)
+        if not ok_cancel:
             return {
                 "ok": False,
                 "action": action,
-                "message": tr(lang, f"取消停滞的运行失败: {redact_text(err)}", f"Cancel stuck run failed: {redact_text(err)}"),
+                "errorCode": cancel_code,
+                "reason": cancel_reason,
+                "message": tr(lang, f"取消停滞的运行失败: {cancel_reason}", f"Cancel stuck run failed: {cancel_reason}"),
             }
         return {
             "ok": True,
@@ -9276,6 +9688,15 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
                 f"Terminated {len(killed_pids)} verified orphan helper process(es) (~{killed_mb:.1f} MiB RSS)",
             ),
         }
+
+    if kind == "smart_heal_all":
+        if target != "safe":
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"非法智能自愈范围: {target}", f"Invalid smart-heal scope: {target}"),
+            }
+        return run_smart_heal(paths, lang=lang)
 
     if kind == "optimize_all":
         if target != "safe":
