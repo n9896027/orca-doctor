@@ -198,7 +198,7 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 - **Executable Exits: Move Fix & Group Swap List / 可执行出口：迁定时自愈与换群清单**: When exactly one in-group schedule is bound, the card offers an allowlisted `move_automation_runs_in` self-heal that runs `orca automations edit <id> --runs-in new` (no new plugin permissions, never writes Orca SQLite). Every room card also carries a **Copy group swap list** button with the full member roster, schedules to unbind first, and the 3-step safe replacement guide. / 群内恰绑 1 条定时时提供白名单自愈动作（`orca automations edit <id> --runs-in new`，零新增权限、绝不写 SQLite）；每张群子卡附「复制换群清单」按钮，一键复制完整成员名单、需先解绑的定时与 3 步安全替换指引。
 
 #### Changed
-- **Consistent MiB Units on Group Cards / 群聊卡片单位统一**: Member sizes, tool blobs and warn/err thresholds on group-chat bloat cards now all render through one formatter (compact KB or one-decimal MiB), removing mixed KB/MiB presentations across zh/en copy and tests. / 群聊膨胀卡片的成员体积、工具输出与预警/严重阈值统一走同一格式化器（紧凑 KB 或一位小数 MiB 双档），消除中英文案与单测中 KB/MiB 混排的违和感。
+- **Consistent MB Units on Group Cards / 群聊卡片单位统一**: Member sizes, tool blobs and warn/err thresholds on group-chat bloat cards now all render through one formatter (integer KB below 1000 KB, decimal MB with two decimals above), keeping the 1500/3500/800/1800 KB trigger thresholds at zero drift and removing mixed KB/MiB presentations across zh/en copy and tests. / 群聊膨胀卡片的成员体积、工具输出与预警/严重阈值统一走同一格式化器（不足 1000 KB 显示整数 KB，以上显示两位小数十进制 MB），触发阈值零漂移，消除中英文案与单测中 KB/MiB 混排的违和感。
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->

@@ -721,6 +721,13 @@ function fmtKb(kb) {
   return n >= 1024 ? `${(n / 1024).toFixed(1)} MiB` : `${Math.round(n)} KB`
 }
 
+// Mirrors the backend _fmt_group_size_kb: integer KB below 1000 KB, decimal MB with two
+// decimals above, so group cards never mix `3500 KB` with `3.4 MiB`.
+function fmtGroupKb(kb) {
+  const n = Number(kb) || 0
+  return n >= 1000 ? `${(n / 1000).toFixed(2)} MB` : `${Math.round(n)} KB`
+}
+
 function fmtBytes(bytes) {
   const n = Math.max(0, Number(bytes) || 0)
   if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MiB`
@@ -1648,12 +1655,12 @@ function renderGroupBloat(f) {
   if (!gb || !Array.isArray(gb.members) || !gb.members.length) return ''
   const screen =
     Number(gb.firstKb) > 0 && Number(gb.projectedKb) > 0
-      ? element('p', { class: 'tri-hint is-screen' }, dict.groupBloatScreen(fmtKb(gb.firstKb), fmtKb(gb.projectedKb)))
+      ? element('p', { class: 'tri-hint is-screen' }, dict.groupBloatScreen(fmtGroupKb(gb.firstKb), fmtGroupKb(gb.projectedKb)))
       : ''
   const members = element('ul', { class: 'tri-rows group-bloat-members' },
     gb.members.map((mem) => {
       const isErr = mem.status === 'error'
-      const bits = [fmtKb(mem.kb), dict.groupBloatItems(Number(mem.items) || 0)]
+      const bits = [fmtGroupKb(mem.kb), dict.groupBloatItems(Number(mem.items) || 0)]
       if (Number(mem.blobPct) >= 30) bits.push(dict.groupBloatToolPct(Number(mem.blobPct)))
       return element('li', { class: 'tri-row' },
         element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
@@ -1678,7 +1685,7 @@ function renderGroupBloatActionRow(g) {
   const copyBtns = renderCopyButtons(g, true)
   if (!fixBtn && !copyBtns.length) return ''
   return element('div', { class: 'tri-action-row' },
-    element('div', { class: 'tri-quick-actions' }, fixBtn, ...copyBtns),
+    element('div', { class: 'tri-quick-actions group-bloat-actions' }, fixBtn, ...copyBtns),
   )
 }
 
@@ -1834,13 +1841,14 @@ function renderYouCard(g, snap) {
       : ''
   const frontHandoff = hasFrontHandoffButtons(g)
   const isGroupBloat = Boolean(g.lead.groupBloat)
+  const banHint = isGroupBloat && g.lead.freezeCheck?.state === 'unsafe'
   return element('article', { class: 'tri-card is-you', 'data-dim': g.lead.dimension || '' },
     element('div', { class: 'tri-card-top' },
       element('h3', { class: 'tri-title' }, groupTitleOf(g)),
       renderDismissButton(g),
     ),
-    quotaPill,
-    g.lead.hint ? element('p', { class: `tri-hint${isGroupBloat ? ' is-ban' : ''}` }, g.lead.hint) : '',
+    isGroupBloat ? '' : quotaPill,
+    g.lead.hint ? element('p', { class: `tri-hint${banHint ? ' is-ban' : ''}` }, g.lead.hint) : '',
     frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
     isGroupBloat ? renderGroupBloatActionRow(g) : '',
     renderFixFailHint(g.lead),

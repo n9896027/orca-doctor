@@ -942,12 +942,29 @@ def _fmt_size_kb(kb: float) -> str:
     return f"{val:.0f} KB"
 
 
-def _blob_pct(payload_bytes: int, blob_bytes: int) -> int:
-    """Share (0-100) of tool output_blob inside a member session's total stored bytes."""
-    total = int(payload_bytes) + int(blob_bytes)
+def _blob_pct(total_bytes: int, blob_bytes: int) -> int:
+    """Share (0-100) of tool output_blob inside a member session's total stored bytes.
+
+    `total_bytes` is the session's full stored size: payload_json already carries the tool
+    text that output_blob snapshots, so callers pass (m["bytes"], m["blob_bytes"]) directly
+    and the denominator never double-counts the blob.
+    """
+    total = int(total_bytes)
     if total <= 0:
         return 0
     return max(0, min(100, round(int(blob_bytes) * 100 / total)))
+
+
+def _fmt_group_size_kb(kb: float) -> str:
+    """Group-card formatter: integer KB below 1000 KB, otherwise decimal MB with two decimals.
+
+    Keeps the 1500/3500/800/1800 KB trigger thresholds at zero drift while never rendering
+    the mixed `3500 KB` vs `3.4 MiB` presentation.
+    """
+    val = _safe_float(kb)
+    if val >= 1000.0:
+        return f"{val / 1000.0:.2f} MB"
+    return f"{val:.0f} KB"
 
 
 def _read_orca_app_version() -> str:
@@ -2064,21 +2081,21 @@ def _check_active_group_member_bloat(
                     blob_note_zh = f"，工具占 {blob_pct}%"
                     blob_note_en = f", tools {blob_pct}%"
                 elif m["blob_kb"] > 0:
-                    blob_note_zh = f"，工具 {_fmt_size_kb(m['blob_kb'])}"
-                    blob_note_en = f", tools {_fmt_size_kb(m['blob_kb'])}"
+                    blob_note_zh = f"，工具 {_fmt_group_size_kb(m['blob_kb'])}"
+                    blob_note_en = f", tools {_fmt_group_size_kb(m['blob_kb'])}"
                 else:
                     blob_note_zh = ""
                     blob_note_en = ""
                 tag_zh = "严重" if m["status"] == "error" else "偏高"
                 tag_en = "critical" if m["status"] == "error" else "high"
                 member_lines_zh.append(
-                    f"{safe_bname}（{m['agent']}）{tag_zh} {_fmt_size_kb(m['kb'])} / {m['items']} 条"
-                    f"{blob_note_zh}（阈值 {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])}）"
+                    f"{safe_bname}（{m['agent']}）{tag_zh} {_fmt_group_size_kb(m['kb'])} / {m['items']} 条"
+                    f"{blob_note_zh}（阈值 {_fmt_group_size_kb(m['warn_kb'])}/{_fmt_group_size_kb(m['err_kb'])}）"
                     f" · session={sid_short}"
                 )
                 member_lines_en.append(
-                    f"{safe_bname} ({m['agent']}) {tag_en} {_fmt_size_kb(m['kb'])} / {m['items']} items"
-                    f"{blob_note_en} (limit {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])})"
+                    f"{safe_bname} ({m['agent']}) {tag_en} {_fmt_group_size_kb(m['kb'])} / {m['items']} items"
+                    f"{blob_note_en} (limit {_fmt_group_size_kb(m['warn_kb'])}/{_fmt_group_size_kb(m['err_kb'])})"
                     f" · session={sid_short}"
                 )
                 member_rows.append(
@@ -2115,6 +2132,17 @@ def _check_active_group_member_bloat(
             base_en = "; ".join(member_lines_en)
             flagged_names_zh = "、".join(sorted({redact_text(m["bot_name"]) for m in flagged}))
             flagged_names_en = ", ".join(sorted({redact_text(m["bot_name"]) for m in flagged}))
+            move_cmd_lines = [f"orca automations edit {a['id']} --runs-in new" for a in autos]
+            if len(autos) == 1:
+                move_step_zh = f"迁走群内定时：{move_cmd_lines[0]}"
+                move_step_en = f"Move in-group schedule: {move_cmd_lines[0]}"
+            elif autos:
+                move_step_zh = "迁走群内定时：" + "；".join(
+                    f"{a['shortId']}：orca automations edit {a['id']} --runs-in new" for a in autos
+                )
+                move_step_en = "Move in-group schedules: " + "; ".join(
+                    f'{a["shortId"]}: orca automations edit {a["id"]} --runs-in new' for a in autos
+                )
             reset_zh = (
                 "移出群聊再重新加回（若为群默认回复人则重新选回），"
                 "即可在完整保留群历史消息的前提下刷新为 0 KB 新会话；高负载任务请改走独立 worker 或 --chat new。"
@@ -2129,44 +2157,38 @@ def _check_active_group_member_bloat(
                 cur_kb = plan["firstKb"]
                 proj_kb = plan["projectedKb"]
                 if plan.get("existingOverflow"):
-                    why_zh = f"群里已有冻结快照撑满手机首屏（{_fmt_size_kb(cur_kb)}），再移出会继续叠加"
+                    why_zh = f"群里已有冻结快照撑满手机首屏（{_fmt_group_size_kb(cur_kb)}），再移出会继续叠加"
                     why_en = (
-                        f"frozen snapshots already fill the Mobile first screen ({_fmt_size_kb(cur_kb)}); "
+                        f"frozen snapshots already fill the Mobile first screen ({_fmt_group_size_kb(cur_kb)}); "
                         f"removing more adds to them"
                     )
                 else:
                     why_zh = (
-                        f"移出会冻结成员的工具记录进群消息，预估手机首屏从 {_fmt_size_kb(cur_kb)} 涨到约 {_fmt_size_kb(proj_kb)}"
+                        f"移出会冻结成员的工具记录进群消息，预估手机首屏从 {_fmt_group_size_kb(cur_kb)} 涨到约 {_fmt_group_size_kb(proj_kb)}"
                     )
                     why_en = (
                         f"removal freezes members' tool records into group messages: Mobile first screen "
-                        f"{_fmt_size_kb(cur_kb)} → about {_fmt_size_kb(proj_kb)}"
+                        f"{_fmt_group_size_kb(cur_kb)} → about {_fmt_group_size_kb(proj_kb)}"
                     )
                 ban_zh = (
-                    f"别移出单个 Bot：{why_zh}（手机端上限约 {_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}）。"
+                    f"别移出单个 Bot：{why_zh}（手机端上限约 {_fmt_group_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}）。"
                     f"正确做法：先迁走群内定时 → 建新群拉同批 Bot → 整组删旧群。"
                 )
                 ban_en = (
                     f"Do not remove a single bot: {why_en} (Mobile limit about "
-                    f"{_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}). Correct path: move in-group schedules "
+                    f"{_fmt_group_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}). Correct path: move in-group schedules "
                     f"first, create a new group with the same bots, then delete the old group as a whole."
                 )
                 hint = tr(lang, ban_zh, ban_en)
                 steps = [
                     tr(
                         lang,
-                        f"{scope_zh}：别移出超标成员（{seats_zh}；预估首屏会涨到 {_fmt_size_kb(proj_kb)}）",
-                        f'{scope_en}: do not remove the bloated members ({seats_en}; screen would grow to {_fmt_size_kb(proj_kb)})',
+                        f"{scope_zh}：别移出超标成员（{seats_zh}；预估首屏会涨到 {_fmt_group_size_kb(proj_kb)}）",
+                        f'{scope_en}: do not remove the bloated members ({seats_en}; screen would grow to {_fmt_group_size_kb(proj_kb)})',
                     ),
                 ]
                 if autos:
-                    steps.append(
-                        tr(
-                            lang,
-                            "迁走群内定时：orca automations edit <id> --runs-in new（清单见「复制换群清单」）",
-                            "Move in-group schedules: orca automations edit <id> --runs-in new (see the copy list)",
-                        )
-                    )
+                    steps.append(tr(lang, move_step_zh, move_step_en))
                 steps.extend(
                     [
                         tr(
@@ -2176,8 +2198,12 @@ def _check_active_group_member_bloat(
                         ),
                         tr(
                             lang,
-                            "新群验证收发与定时正常后，整组删除旧群（冻结快照随旧群消失）",
-                            "Verify the new group (replies & schedules), then delete the old group as a whole",
+                            "新群验证收发正常、群内定时已迁到新位置后，整组删除旧群（冻结快照随旧群消失）"
+                            if autos
+                            else "新群验证收发正常后，整组删除旧群（冻结快照随旧群消失）",
+                            "Verify the new group (replies & migrated schedules), then delete the old group as a whole"
+                            if autos
+                            else "Verify replies in the new group, then delete the old group as a whole",
                         ),
                     ]
                 )
@@ -2193,33 +2219,27 @@ def _check_active_group_member_bloat(
                 proj_kb = plan["projectedKb"]
                 hint = tr(
                     lang,
-                    f"可安全移出超标成员再加回（预估首屏 {_fmt_size_kb(proj_kb)}，低于安全线）；高负载任务改走独立 worker 或 --chat new。",
+                    f"可安全移出超标成员再加回（预估首屏 {_fmt_group_size_kb(proj_kb)}，低于安全线）；高负载任务改走独立 worker 或 --chat new。",
                     f"Removing and re-adding the bloated members is safe here (projected first screen about "
-                    f"{_fmt_size_kb(proj_kb)}); route heavy tasks to an isolated worker or --chat new.",
+                    f"{_fmt_group_size_kb(proj_kb)}); route heavy tasks to an isolated worker or --chat new.",
                 )
                 steps = [
                     tr(
                         lang,
-                        f"{scope_zh}：移出「{flagged_names_zh}」再加回（预估首屏 {_fmt_size_kb(proj_kb)}，安全）",
-                        f'{scope_en}: remove "{flagged_names_en}" and add them back (~{_fmt_size_kb(proj_kb)} screen, safe)',
+                        f"{scope_zh}：移出「{flagged_names_zh}」再加回（预估首屏 {_fmt_group_size_kb(proj_kb)}，安全）",
+                        f'{scope_en}: remove "{flagged_names_en}" and add them back (~{_fmt_group_size_kb(proj_kb)} screen, safe)',
                     ),
                 ]
                 if autos:
-                    steps.append(
-                        tr(
-                            lang,
-                            "迁走群内定时：orca automations edit <id> --runs-in new（清单见「复制换群清单」）",
-                            "Move in-group schedules: orca automations edit <id> --runs-in new (see the copy list)",
-                        )
-                    )
+                    steps.append(tr(lang, move_step_zh, move_step_en))
                 steps.append(
                     tr(lang, "常用手机端建议改建新群并整组替换", "For Mobile, prefer replacing the whole group with a new one")
                 )
                 evidence = tr(
                     lang,
-                    f"{scope_zh}：{base_zh}。{reset_zh}已预估移出后手机首屏约 {_fmt_size_kb(proj_kb)}，低于安全线。{auto_note_zh}",
+                    f"{scope_zh}：{base_zh}。{reset_zh}已预估移出后手机首屏约 {_fmt_group_size_kb(proj_kb)}，低于安全线。{auto_note_zh}",
                     f'{scope_en}: {base_en}. {reset_en} Projected Mobile first screen after removal: about '
-                    f'{_fmt_size_kb(proj_kb)} (safe). {auto_note_en}',
+                    f'{_fmt_group_size_kb(proj_kb)} (safe). {auto_note_en}',
                 )
                 group_key_base = "group-chat-bloat"
                 group_title = tr(lang, "Bot 群聊会话过大", "Bot group sessions too large")
@@ -2237,13 +2257,7 @@ def _check_active_group_member_bloat(
                     ),
                 ]
                 if autos:
-                    steps.append(
-                        tr(
-                            lang,
-                            "迁走群内定时：orca automations edit <id> --runs-in new（清单见「复制换群清单」）",
-                            "Move in-group schedules: orca automations edit <id> --runs-in new (see the copy list)",
-                        )
-                    )
+                    steps.append(tr(lang, move_step_zh, move_step_en))
                 evidence = tr(lang, f"{scope_zh}：{base_zh}。{reset_zh}{auto_note_zh}",
                               f'{scope_en}: {base_en}. {reset_en} {auto_note_en}')
                 group_key_base = "group-chat-bloat"
@@ -2258,21 +2272,40 @@ def _check_active_group_member_bloat(
             if autos:
                 swap_lines_zh.append("需先解绑群内定时：" + "、".join(f"{a['name']}（{a['shortId']}）" for a in autos))
                 swap_lines_en.append("Unbind first: " + ", ".join(f'{a["name"]} ({a["shortId"]})' for a in autos))
+                for a in autos:
+                    swap_lines_zh.append(f"   · {a['name']}（{a['shortId']}）→ orca automations edit {a['id']} --runs-in new")
+                    swap_lines_en.append(f'   · {a["name"]} ({a["shortId"]}) → orca automations edit {a["id"]} --runs-in new')
             swap_lines_zh.extend(
                 [
                     "1. 新建群组并拉入以上全部成员 Bot",
-                    "2. 在新群验证收发正常、群内定时已迁到新位置",
+                    "2. 在新群验证收发正常、群内定时已迁到新位置" if autos else "2. 在新群验证收发正常",
                     "3. 确认无误后整组删除旧群（冻结快照随旧群消失）",
                 ]
             )
             swap_lines_en.extend(
                 [
                     "1. Create a new group and add every member bot above",
-                    "2. Verify replies in the new group and that schedules now run elsewhere",
+                    "2. Verify replies in the new group and that schedules now run elsewhere" if autos
+                    else "2. Verify replies in the new group",
                     "3. Delete the old group as a whole once verified (frozen snapshots go with it)",
                 ]
             )
             swap_text = "\n".join(swap_lines_zh if lang != "en" else swap_lines_en)
+            copy_commands: list[dict[str, Any]] = [
+                {
+                    "id": f"{fid}:swap-list",
+                    "label": tr(lang, "复制换群清单", "Copy group swap list"),
+                    "text": swap_text,
+                }
+            ]
+            if len(autos) >= 2:
+                copy_commands.append(
+                    {
+                        "id": f"{fid}:move-schedules",
+                        "label": tr(lang, "复制全部迁移定时命令", "Copy all schedule move commands"),
+                        "text": "\n".join(move_cmd_lines),
+                    }
+                )
 
             fix_action: str | None = None
             fix_label: str | None = None
@@ -2325,13 +2358,7 @@ def _check_active_group_member_bloat(
                         "members": member_rows,
                         "automations": autos,
                     },
-                    "copyCommands": [
-                        {
-                            "id": f"{fid}:swap-list",
-                            "label": tr(lang, "复制换群清单", "Copy group swap list"),
-                            "text": swap_text,
-                        }
-                    ],
+                    "copyCommands": copy_commands,
                 }
             )
 
@@ -2339,8 +2366,8 @@ def _check_active_group_member_bloat(
         details.append(
             tr(
                 lang,
-                f"现役群成员会话: 已巡检 {active_count} 个（最大 {_fmt_size_kb(max_kb)}，群告警 {len(findings)} 项）",
-                f"Active group member sessions: audited {active_count} (max {_fmt_size_kb(max_kb)}, {len(findings)} group alert(s))",
+                f"现役群成员会话: 已巡检 {active_count} 个（最大 {_fmt_group_size_kb(max_kb)}，群告警 {len(findings)} 项）",
+                f"Active group member sessions: audited {active_count} (max {_fmt_group_size_kb(max_kb)}, {len(findings)} group alert(s))",
             )
         )
         detail_rows = [m for m in measured if m["status"] != "ok"]
@@ -2354,15 +2381,15 @@ def _check_active_group_member_bloat(
             scope_en = f'Group "{safe_gname}" thread "{safe_tname}"' if safe_tname else f'Group "{safe_gname}"'
             blob_pct = _blob_pct(m["bytes"], m["blob_bytes"])
             blob_suffix = f", tools {blob_pct}%" if blob_pct >= 30 else (
-                f", blob {_fmt_size_kb(m['blob_kb'])}" if m["blob_kb"] > 0 else ""
+                f", blob {_fmt_group_size_kb(m['blob_kb'])}" if m["blob_kb"] > 0 else ""
             )
             details.append(
                 tr(
                     lang,
-                    f"  ↳ {scope_zh}{safe_bname} ({m['agent']}): {m['items']} 条 / {_fmt_size_kb(m['kb'])}{blob_suffix}"
-                    f" (上限 {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])})",
-                    f"  ↳ {scope_en} {safe_bname} ({m['agent']}): {m['items']} items / {_fmt_size_kb(m['kb'])}{blob_suffix}"
-                    f" (limit {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])})",
+                    f"  ↳ {scope_zh}{safe_bname} ({m['agent']}): {m['items']} 条 / {_fmt_group_size_kb(m['kb'])}{blob_suffix}"
+                    f" (上限 {_fmt_group_size_kb(m['warn_kb'])}/{_fmt_group_size_kb(m['err_kb'])})",
+                    f"  ↳ {scope_en} {safe_bname} ({m['agent']}): {m['items']} items / {_fmt_group_size_kb(m['kb'])}{blob_suffix}"
+                    f" (limit {_fmt_group_size_kb(m['warn_kb'])}/{_fmt_group_size_kb(m['err_kb'])})",
                 )
             )
     except sqlite3.Error:

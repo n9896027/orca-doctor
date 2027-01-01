@@ -1656,6 +1656,10 @@ html.light .btn-heal {
   min-width: 0;
 }
 
+.group-bloat-actions {
+  flex-wrap: wrap;
+}
+
 .group-bloat-members .tri-row {
   align-items: flex-start;
 }
