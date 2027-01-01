@@ -10,6 +10,64 @@ const SAFE_ERROR_CODE_RE = /^[A-Z0-9_:-]{2,48}$/
 
 let currentTheme = document.documentElement.classList.contains('light') ? 'light' : 'dark'
 
+function uiIcon(name) {
+  const attrs = {
+    class: 'ui-ico',
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.6',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  }
+  switch (name) {
+    case 'obsidian':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M12.6 9.8A5.2 5.2 0 1 1 6.2 3.4a4.1 4.1 0 0 0 6.4 6.4Z' }),
+      )
+    case 'carbon':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M8 2.2 13.4 8 8 13.8 2.6 8 8 2.2Z' }),
+        svgElement('path', { d: 'M8 5.2 10.6 8 8 10.8 5.4 8 8 5.2Z' }),
+      )
+    case 'light':
+      return svgElement('svg', attrs,
+        svgElement('circle', { cx: '8', cy: '8', r: '2.7' }),
+        svgElement('path', { d: 'M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.75 3.75l1 1M11.25 11.25l1 1M12.25 3.75l-1 1M4.75 11.25l-1 1' }),
+      )
+    case 'refresh':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M13.5 8a5.5 5.5 0 1 1-1.45-3.72' }),
+        svgElement('path', { d: 'M13.5 2.75v2.75h-2.75' }),
+      )
+    case 'heal':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M8.8 2.2 4.3 8.5h3.5L7.2 13.8l4.5-6.3H8.2l.6-5.3Z' }),
+      )
+    case 'ai':
+      return svgElement('svg', attrs,
+        svgElement('rect', { x: '3', y: '4.2', width: '10', height: '7.6', rx: '2' }),
+        svgElement('path', { d: 'M8 2.2v2M6.2 8h.01M9.8 8h.01' }),
+      )
+    case 'human':
+      return svgElement('svg', attrs,
+        svgElement('circle', { cx: '8', cy: '5.3', r: '2.3' }),
+        svgElement('path', { d: 'M3.6 13.3a4.4 4.4 0 0 1 8.8 0' }),
+      )
+    case 'check':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M3.4 8.3 6.5 11.4 12.8 4.8' }),
+      )
+    case 'forward':
+      return svgElement('svg', attrs,
+        svgElement('path', { d: 'M4.5 11.5 11.5 4.5M6.8 4.5h4.7v4.7' }),
+      )
+    default:
+      return svgElement('svg', attrs, svgElement('circle', { cx: '8', cy: '8', r: '2.5' }))
+  }
+}
+
 function syncThemeButton() {
   const skinBtn = $('skinBtn')
   if (!skinBtn) return
@@ -21,15 +79,15 @@ function syncThemeButton() {
   }
   if (!dict) return
   if (currentTheme === 'light') {
-    skinBtn.textContent = dict.skinLight
+    replaceContent(skinBtn, uiIcon('light'), dict.skinLight)
     skinBtn.title = dict.skinTipLight
     skinBtn.dataset.themeState = 'light'
   } else if (currentSkin === 'carbon') {
-    skinBtn.textContent = dict.skinCarbon
+    replaceContent(skinBtn, uiIcon('carbon'), dict.skinCarbon)
     skinBtn.title = dict.skinTipCarbon
     skinBtn.dataset.themeState = 'carbon'
   } else {
-    skinBtn.textContent = dict.skinObsidian
+    replaceContent(skinBtn, uiIcon('obsidian'), dict.skinObsidian)
     skinBtn.title = dict.skinTipObsidian
     skinBtn.dataset.themeState = 'obsidian'
   }
@@ -102,8 +160,6 @@ let lastAutoSlimPreview = null
 let lastAutoSlimRefreshAt = 0
 let gbSmartBusy = false
 let gbSmartFeedback = null
-let activeBottomDrawer = ''
-let rankDetailsExpanded = false
 let smartHealing = false
 let smartHealProgress = ''
 let smartHealReceipt = null
@@ -121,9 +177,9 @@ function applySkin(skin) {
 const I18N = {
   zh: {
     statusLabels: { healthy: '正常', warning: '待处理', error: '故障', neutral: '扫描中' },
-    skinObsidian: '☾ 黑曜',
-    skinCarbon: '◆ 碳金',
-    skinLight: '☀ 浅色',
+    skinObsidian: '黑曜',
+    skinCarbon: '碳金',
+    skinLight: '浅色',
     skinTip: '切换主题（深色黑曜 ⇄ 深色碳金 ⇄ 浅色）',
     skinTipObsidian: '当前深色黑曜 · 点击切换至深色碳金',
     skinTipCarbon: '当前深色碳金 · 点击切换至浅色模式',
@@ -265,8 +321,8 @@ const I18N = {
     stAiTitle: '交给 AI 管家闭环处理',
     stAiDesc: '需多步交接或跨 Bot 权限，自动整理诊断要点派发',
     stAiCount: (n) => `${n} 项`,
-    stAiBtn: (n) => `交给 AI 管家处理（${n} 项）`,
-    stAiBusy: '正在整理并派发给 AI 管家…',
+    stAiBtn: (n) => `交给 AI 管家（${n} 项）`,
+    stAiBusy: '正在派发给 AI 管家…',
     stAiInProgress: (bot) => (bot ? `AI 处理中 · ${bot}` : 'AI 处理中'),
     stAiOpenChat: '打开处理会话 ↗',
     stAiRedispatch: '重新派发',
@@ -291,9 +347,11 @@ const I18N = {
     stHumanOpenCleanNest: '打开 CleanNest',
     stHumanWorktreeLine: '清理已合并的闲置工作区',
     stHumanViewWorktree: '查看回收命令',
+    findingsDetailsTitle: '全部异常详情与证据',
     drawerVitals: '系统体征',
     drawerDetails: '7 维详情',
     drawerDetailsMeta: (n) => `${n} 条`,
+    feedbackEntry: '意见反馈',
     detailsReconcile: (total, routed, obs, splitMoves, maint, deduped, totalActions) => {
       const base = obs > 0
         ? `共 ${total} 条原始发现（${routed} 条进首屏 · ${obs} 条低噪留档）`
@@ -502,7 +560,7 @@ const I18N = {
     dimsMeta: (p, t) => `${p}/${t}`,
     dimNoDetails: '无额外明细',
     orcaOffline: '离线',
-    daemonsOnline: (n) => `运行正常 · ${n} 项守护在线`,
+    daemonsOnline: (n) => (n > 0 ? `Orca 就绪 · ${n} 项后台守护在线` : 'Orca 就绪'),
     orphansLabel: (v) => `发现 ${v ?? '--'} 个残留进程`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `磁盘余 ${v}G` : '磁盘 --'),
     pollLive: (s) => `${s}s 实时`,
@@ -527,9 +585,9 @@ const I18N = {
   },
   en: {
     statusLabels: { healthy: 'Nominal', warning: 'Attention', error: 'Critical', neutral: 'Scanning' },
-    skinObsidian: '☾ Obsidian',
-    skinCarbon: '◆ Carbon',
-    skinLight: '☀ Light',
+    skinObsidian: 'Obsidian',
+    skinCarbon: 'Carbon',
+    skinLight: 'Light',
     skinTip: 'Toggle theme (Obsidian Dark ⇄ Carbon Gold ⇄ Light)',
     skinTipObsidian: 'Obsidian Dark · Click to switch to Carbon Gold',
     skinTipCarbon: 'Carbon Gold · Click to switch to Light mode',
@@ -671,8 +729,8 @@ const I18N = {
     stAiTitle: 'Delegate to AI Butler',
     stAiDesc: 'Multi-step handoffs or cross-bot permissions compiled into a diagnostic brief',
     stAiCount: (n) => `${n}`,
-    stAiBtn: (n) => `Hand Off to AI Butler (${n})`,
-    stAiBusy: 'Preparing brief for AI Butler…',
+    stAiBtn: (n) => `AI Butler (${n})`,
+    stAiBusy: 'Sending to AI Butler…',
     stAiInProgress: (bot) => (bot ? `AI Handling · ${bot}` : 'AI Handling'),
     stAiOpenChat: 'Open Thread ↗',
     stAiRedispatch: 'Re-send',
@@ -697,9 +755,11 @@ const I18N = {
     stHumanOpenCleanNest: 'Open CleanNest',
     stHumanWorktreeLine: 'Reclaim merged idle worktrees',
     stHumanViewWorktree: 'View commands',
+    findingsDetailsTitle: 'All Findings & Evidence',
     drawerVitals: 'System Vitals',
     drawerDetails: '7-Dim Details',
     drawerDetailsMeta: (n) => `${n}`,
+    feedbackEntry: 'Feedback',
     detailsReconcile: (total, routed, obs, splitMoves, maint, deduped, totalActions) => {
       const base = obs > 0
         ? `${total} raw findings (${routed} routed · ${obs} quiet archived)`
@@ -917,7 +977,7 @@ const I18N = {
     dimsMeta: (p, t) => `${p}/${t}`,
     dimNoDetails: 'No extra details',
     orcaOffline: 'offline',
-    daemonsOnline: (n) => `Runtime healthy · ${n} daemons`,
+    daemonsOnline: (n) => (n > 0 ? `Orca ready · ${n} daemons online` : 'Orca ready'),
     orphansLabel: (v) => `${v ?? '--'} stray helper(s)`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `Disk ${v}G` : 'Disk --'),
     pollLive: (s) => `${s}s live`,
@@ -1115,7 +1175,7 @@ function applyStaticLabels() {
   syncThemeButton()
   const rescanBtn = $('rescanBtn')
   if (rescanBtn) {
-    rescanBtn.textContent = scanning ? dict.rescanBusy : '↻'
+    replaceContent(rescanBtn, scanning ? dict.rescanBusy : uiIcon('refresh'))
     if (!snapshot) rescanBtn.title = dict.rescanTitle
   }
   if ($('heroLeverageKicker')) $('heroLeverageKicker').textContent = dict.heroLeverageKicker
@@ -1129,18 +1189,13 @@ function applyStaticLabels() {
   if ($('testAlertBtn')) $('testAlertBtn').textContent = testingAlert ? dict.testAlertBusy : dict.testAlertBtn
   if ($('copyCliBtn')) $('copyCliBtn').textContent = dict.copyCliBtn
   if ($('dimsTitle')) $('dimsTitle').textContent = dict.dimsTitle
+  if ($('findingsDetailsTitle')) $('findingsDetailsTitle').textContent = dict.findingsDetailsTitle
   if ($('worktreeHygieneTitle') && !snapshot) $('worktreeHygieneTitle').textContent = dict.wtHygieneTitle
   if ($('loadingFindingsNote')) $('loadingFindingsNote').textContent = dict.loadingFindings
-  if ($('drawerTabVitalsLbl')) $('drawerTabVitalsLbl').textContent = dict.drawerVitals
-  if ($('drawerTabDetailsLbl')) $('drawerTabDetailsLbl').textContent = dict.drawerDetails
-  if ($('drawerTabFeedbackLbl')) $('drawerTabFeedbackLbl').textContent = dict.drawerFeedback
-  if ($('drawerTabFeedbackMeta')) $('drawerTabFeedbackMeta').textContent = dict.drawerFeedbackMeta
-  if ($('rankExpandLabel')) $('rankExpandLabel').textContent = rankDetailsExpanded ? dict.healthRankCollapse : dict.healthRankExpand
+  if ($('loadingSmartTriageNote')) $('loadingSmartTriageNote').textContent = dict.loadingFindings
   if (typeof renderFeedbackDialogLabels === 'function') renderFeedbackDialogLabels()
   if (!snapshot) {
     if ($('statusBadge')) $('statusBadge').textContent = dict.statusLabels.neutral
-    if ($('healthHeadline')) $('healthHeadline').textContent = dict.healthTitleNeutral
-    if ($('healthTriageSummary')) $('healthTriageSummary').textContent = dict.loadingFindings
     if ($('machineTokenMain')) $('machineTokenMain').textContent = dict.machineTokenLoading
     if ($('machineTokenTier')) $('machineTokenTier').textContent = ''
     if ($('tabBtnWs')) $('tabBtnWs').textContent = dict.deckTabWs(0)
@@ -3937,36 +3992,51 @@ function renderGuardsFooter(snap) {
   const orphans = mac.orphanMcpCount
   const hasOrphans = typeof orphans === 'number' && orphans > 0
 
+  const feedbackBtn = element('button', {
+    type: 'button',
+    class: 'footer-feedback-btn',
+    id: 'openFeedbackBtn',
+    'data-open-feedback': '1',
+    'aria-haspopup': 'dialog',
+    'aria-controls': 'feedbackDialog',
+  }, dict.feedbackEntry)
+
   if (rtOk && badDaemons.length === 0 && !hasOrphans) {
     const tipParts = [
       `Orca ${rt.pid ? `PID ${rt.pid}` : 'OK'}`,
       ...daemons.map((d) => `${shortDaemonName(d.label)}: ok`),
     ]
     replaceContent(el,
-      element('span', { title: tipParts.join(' · ') },
-        element('i', { class: 'guard-dot', style: 'display:inline-block;margin-right:5px' }),
-        dict.daemonsOnline(daemons.length),
+      element('span', { class: 'guards-foot-left' },
+        element('span', { class: 'guards-foot-status', title: tipParts.join(' · ') },
+          element('i', { class: 'guard-dot', 'aria-hidden': 'true' }),
+          dict.daemonsOnline(daemons.length),
+        ),
       ),
+      feedbackBtn,
     )
     return
   }
 
   const pills = [
     element('span', { class: 'guard-pill' },
-      element('i', { class: `guard-dot ${rtOk ? '' : 'is-err'}` }),
+      element('i', { class: `guard-dot ${rtOk ? '' : 'is-err'}`, 'aria-hidden': 'true' }),
       'Orca ',
       rt.pid ? `PID ${rt.pid}` : dict.orcaOffline,
     ),
     ...badDaemons.map((d) => element('span', { class: 'guard-pill' },
-      element('i', { class: 'guard-dot is-warn' }),
+      element('i', { class: 'guard-dot is-warn', 'aria-hidden': 'true' }),
       shortDaemonName(d.label),
     )),
     ...(hasOrphans ? [element('span', { class: 'guard-pill' },
-      element('i', { class: 'guard-dot is-warn' }),
+      element('i', { class: 'guard-dot is-warn', 'aria-hidden': 'true' }),
       dict.orphansLabel(orphans),
     )] : []),
   ]
-  replaceContent(el, pills)
+  replaceContent(el,
+    element('span', { class: 'guards-foot-left' }, pills),
+    feedbackBtn,
+  )
 }
 
 function shortHashHex(str) {
@@ -4338,47 +4408,8 @@ function buildAiPrescription(snap, tri, lang) {
   return lines.join('\n')
 }
 
-function renderHealthHead(snap, tri) {
+function renderReconcileMeta(snap, tri) {
   const dict = t()
-  const titleEl = $('healthHeadline')
-  const dimEl = $('healthDimSummary')
-  const subEl = $('healthTriageSummary')
-  const cardEl = $('optimizerSection')
-  const expandBtn = $('rankExpandBtn')
-  const panelEl = $('rankDetailsPanel')
-
-  const effectiveState = tri.isAllClear
-    ? 'healthy'
-    : snap.status === 'error'
-      ? 'error'
-      : 'warning'
-
-  if (cardEl) cardEl.dataset.health = effectiveState
-  if (titleEl) {
-    titleEl.textContent =
-      effectiveState === 'healthy'
-        ? dict.healthTitleHealthy
-        : effectiveState === 'error'
-          ? dict.healthTitleError
-          : dict.healthTitleWarning
-  }
-  if (dimEl) {
-    dimEl.textContent = `${snap.summary?.passedDimensions ?? 0}/${snap.summary?.totalDimensions ?? 7}`
-  }
-  if (subEl) {
-    if (tri.isAllClear) {
-      subEl.textContent =
-        tri.suppressedNoiseCount > 0
-          ? `${dict.healthAllClearSub} · ${dict.healthSummaryObserved(tri.suppressedNoiseCount)}`
-          : dict.healthAllClearSub
-    } else {
-      const segs = []
-      if (tri.autoCount > 0) segs.push(dict.healthSummaryAuto(tri.autoCount))
-      if (tri.aiCount > 0) segs.push(dict.healthSummaryAi(tri.aiCount))
-      if (tri.humanCount > 0) segs.push(dict.healthSummaryHuman(tri.humanCount))
-      subEl.textContent = segs.join(' · ')
-    }
-  }
   const reconcileEl = $('detailsReconcileBar')
   if (reconcileEl) {
     if (tri.rawFindingsTotal > 0) {
@@ -4397,14 +4428,11 @@ function renderHealthHead(snap, tri) {
       reconcileEl.textContent = ''
     }
   }
-  if (expandBtn) {
-    expandBtn.setAttribute('aria-expanded', rankDetailsExpanded ? 'true' : 'false')
-    expandBtn.classList.toggle('is-open', rankDetailsExpanded)
+  const metaEl = $('findingsDetailsMeta')
+  if (metaEl) {
+    const total = Array.isArray(snap?.findings) ? snap.findings.length : 0
+    metaEl.textContent = dict.drawerDetailsMeta ? dict.drawerDetailsMeta(total) : String(total)
   }
-  if ($('rankExpandLabel')) {
-    $('rankExpandLabel').textContent = rankDetailsExpanded ? dict.healthRankCollapse : dict.healthRankExpand
-  }
-  if (panelEl) panelEl.hidden = !rankDetailsExpanded
 }
 
 function renderSmartHealReceipt() {
@@ -4421,7 +4449,11 @@ function renderSmartHealReceipt() {
     steps.length
       ? element('ul', { class: 'st-receipt-list' },
         steps.map((s) => {
-          const glyph = s.status === 'succeeded' ? '✓' : s.status === 'delegated' ? '🤖' : '✕'
+          const glyphNode = s.status === 'succeeded'
+            ? '✓'
+            : s.status === 'delegated'
+              ? uiIcon('forward')
+              : '✕'
           const subText =
             s.status === 'delegated'
               ? dict.stReceiptDelegatedTag(s.targetBot)
@@ -4429,7 +4461,7 @@ function renderSmartHealReceipt() {
                 ? (s.reason || s.message)
                 : ''
           return element('li', { class: `st-receipt-row is-${s.status}` },
-            element('span', { class: 'st-receipt-glyph', 'aria-hidden': 'true' }, glyph),
+            element('span', { class: 'st-receipt-glyph', 'aria-hidden': 'true' }, glyphNode),
             element('div', { class: 'st-receipt-copy' },
               element('span', { class: 'st-receipt-label' }, s.label || s.action),
               subText ? element('span', { class: 'st-receipt-note' }, subText) : '',
@@ -4446,42 +4478,108 @@ function renderSmartTriage(snap) {
   const host = $('smartTriageBody')
   if (!host) return
   const tri = buildSmartTriage(snap, lastAutoSlimPreview)
-  renderHealthHead(snap, tri)
+  renderReconcileMeta(snap, tri)
 
   const receiptNode = renderSmartHealReceipt()
 
   if (tri.isAllClear) {
     replaceContent(host,
       receiptNode,
-      element('article', { class: 'st-card st-nominal', 'data-st-queue': 'nominal' },
-        element('div', { class: 'st-nominal-head' },
-          element('span', { class: 'st-nominal-check', 'aria-hidden': 'true' }, '✓'),
-          element('h2', { class: 'st-card-title' }, dict.stNominalTitle),
+      element('div', { class: 'st-nominal-bar', 'data-st-queue': 'nominal' },
+        element('span', { class: 'st-nominal-left' },
+          element('span', { class: 'st-nominal-ico', 'aria-hidden': 'true' }, uiIcon('check')),
+          element('span', { class: 'st-nominal-title' }, dict.stNominalTitle),
+          element('span', { class: 'st-nominal-sub' }, `· ${dict.stNominalSub}`),
         ),
-        element('p', { class: 'st-card-desc' }, dict.stNominalSub),
         tri.suppressedNoiseCount > 0
-          ? element('p', { class: 'st-nominal-noise' }, dict.stNominalNoise(tri.suppressedNoiseCount))
+          ? element('span', { class: 'st-nominal-sub' }, dict.stNominalNoise(tri.suppressedNoiseCount))
           : '',
       ),
     )
     return
   }
 
-  const cards = []
+  const cardSeverity = snap.status === 'error' ? 'error' : 'warning'
+  const headTitle = cardSeverity === 'error' ? dict.healthTitleError : dict.healthTitleWarning
+  const passed = snap.summary?.passedDimensions ?? 0
+  const totalDims = snap.summary?.totalDimensions ?? 7
+  const summaryParts = [dict.ledNominal(passed, totalDims)]
+  if (tri.autoCount > 0) summaryParts.push(dict.healthSummaryAuto(tri.autoCount))
+  if (tri.aiCount > 0) summaryParts.push(dict.healthSummaryAi(tri.aiCount))
+  if (tri.humanCount > 0) summaryParts.push(dict.healthSummaryHuman(tri.humanCount))
+
+  const actionNodes = []
+  if (tri.autoCount > 0) {
+    const busy = smartHealing || fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
+    actionNodes.push(
+      element('button', {
+        type: 'button',
+        class: 'btn st-primary-btn',
+        'data-st-smart-heal': '1',
+        disabled: busy,
+      },
+        uiIcon('heal'),
+        busy ? dict.stAutoBusy(smartHealProgress) : dict.stAutoBtn(tri.autoCount),
+      ),
+    )
+  }
+
+  let aiConsulted = null
+  let aiFailMsg = ''
+  if (tri.aiCount > 0) {
+    const fid = tri.aiBatchFindingId
+    const isDispatching = consultingFindings.has(fid)
+    aiConsulted = getConsultedRecord(snap, fid)
+    aiFailMsg = failedConsultMessages.get(fid) || ''
+    const botName = aiConsulted?.targetBot || ''
+    const isOpening = Boolean(aiConsulted?.chatId) && openingConsultChatId === aiConsulted.chatId
+
+    if (aiConsulted) {
+      actionNodes.push(
+        element('div', { class: 'st-ai-status-strip' },
+          element('span', { class: 'st-ai-badge' }, uiIcon('ai'), dict.stAiInProgress(botName)),
+          aiConsulted.chatId
+            ? element('button', {
+              type: 'button',
+              class: 'btn st-ai-open-btn',
+              'data-open-consult-bot': botName,
+              'data-open-consult-chat': aiConsulted.chatId,
+              disabled: isOpening,
+            }, isOpening ? dict.openingConsultChatBtn : dict.stAiOpenChat)
+            : '',
+          element('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-compact',
+            'data-st-delegate-ai': 'force',
+            disabled: isDispatching,
+          }, dict.stAiRedispatch),
+        ),
+      )
+    } else {
+      actionNodes.push(
+        element('button', {
+          type: 'button',
+          class: 'btn st-ai-btn',
+          'data-st-delegate-ai': '1',
+          disabled: isDispatching,
+        },
+          uiIcon('ai'),
+          isDispatching ? dict.stAiBusy : dict.stAiBtn(tri.aiCount),
+        ),
+      )
+    }
+  }
+
+  const sections = []
 
   // Group A: Auto-Heal Queue
   if (tri.autoCount > 0) {
-    const busy = smartHealing || fixingAll || Boolean(optimizingAction) || fixingActions.size > 0
-    cards.push(
-      element('article', { class: 'st-card st-auto', 'data-st-queue': 'auto' },
-        element('div', { class: 'st-card-head' },
-          element('div', { class: 'st-card-title-group' },
-            element('span', { class: 'st-queue-icon', 'aria-hidden': 'true' }, '⚡'),
-            element('h2', { class: 'st-card-title' }, dict.stAutoTitle),
-          ),
-          element('span', { class: 'st-count-pill is-auto mono' }, dict.stAutoCount(tri.autoCount)),
+    sections.push(
+      element('div', { class: 'st-group', 'data-st-queue': 'auto' },
+        element('div', { class: 'st-group-head' },
+          element('span', { class: 'st-group-label' }, uiIcon('heal'), dict.stAutoTitle),
+          element('span', { class: 'st-group-count mono' }, dict.stAutoCount(tri.autoCount)),
         ),
-        element('p', { class: 'st-card-desc' }, dict.stAutoDesc),
         element('ul', { class: 'st-preview-list' },
           tri.autoLines.map((line) =>
             element('li', { class: 'st-preview-row' },
@@ -4490,74 +4588,20 @@ function renderSmartTriage(snap) {
             ),
           ),
         ),
-        element('button', {
-          type: 'button',
-          class: 'btn btn-primary st-primary-btn',
-          'data-st-smart-heal': '1',
-          disabled: busy,
-        }, busy ? dict.stAutoBusy(smartHealProgress) : dict.stAutoBtn(tri.autoCount)),
-        receiptNode,
       ),
     )
-  } else if (receiptNode) {
-    cards.push(receiptNode)
   }
 
   // Group B: Delegate to AI Butler Queue
   if (tri.aiCount > 0) {
-    const fid = tri.aiBatchFindingId
-    const isDispatching = consultingFindings.has(fid)
-    const consulted = getConsultedRecord(snap, fid)
-    const failMsg = failedConsultMessages.get(fid) || ''
-    const botName = consulted?.targetBot || ''
-    const isOpening = Boolean(consulted?.chatId) && openingConsultChatId === consulted.chatId
-
-    const actionArea = consulted
-      ? element('div', { class: 'st-ai-dispatched' },
-        element('div', { class: 'st-ai-status-row' },
-          element('span', { class: 'st-ai-badge' }, `🤖 ${dict.stAiInProgress(botName)}`),
-          element('span', { class: 'st-ai-clear-hint' }, dict.stAiAutoClearHint),
-        ),
-        element('div', { class: 'st-ai-dispatched-actions' },
-          consulted.chatId
-            ? element('button', {
-              type: 'button',
-              class: 'btn btn-primary st-secondary-primary',
-              'data-open-consult-bot': botName,
-              'data-open-consult-chat': consulted.chatId,
-              disabled: isOpening,
-            }, isOpening ? dict.openingConsultChatBtn : dict.stAiOpenChat)
-            : '',
-          element('button', {
-            type: 'button',
-            class: 'btn btn-ghost',
-            'data-st-delegate-ai': 'force',
-            disabled: isDispatching,
-          }, dict.stAiRedispatch),
-        ),
-      )
-      : element('button', {
-        type: 'button',
-        class: 'btn st-ai-btn',
-        'data-st-delegate-ai': '1',
-        disabled: isDispatching,
-      }, isDispatching ? dict.stAiBusy : dict.stAiBtn(tri.aiCount))
-
-    cards.push(
-      element('article', {
-        class: `st-card st-ai${consulted ? ' is-handling' : ''}`,
-        'data-st-queue': 'ai',
-      },
-        element('div', { class: 'st-card-head' },
-          element('div', { class: 'st-card-title-group' },
-            element('span', { class: 'st-queue-icon', 'aria-hidden': 'true' }, '🤖'),
-            element('h2', { class: 'st-card-title' }, dict.stAiTitle),
-          ),
-          element('span', { class: `st-count-pill ${consulted ? 'is-handling' : 'is-ai'} mono` },
-            consulted ? dict.stAiInProgress('') : dict.stAiCount(tri.aiCount),
+    sections.push(
+      element('div', { class: `st-group${aiConsulted ? ' is-handling' : ''}`, 'data-st-queue': 'ai' },
+        element('div', { class: 'st-group-head' },
+          element('span', { class: 'st-group-label' }, uiIcon('ai'), dict.stAiTitle),
+          element('span', { class: 'st-group-count mono' },
+            aiConsulted ? dict.stAiInProgress('') : dict.stAiCount(tri.aiCount),
           ),
         ),
-        element('p', { class: 'st-card-desc' }, dict.stAiDesc),
         element('ul', { class: 'st-preview-list' },
           tri.aiLines.map((item) =>
             element('li', { class: 'st-preview-row' },
@@ -4566,22 +4610,22 @@ function renderSmartTriage(snap) {
             ),
           ),
         ),
-        actionArea,
-        failMsg ? element('p', { class: 'finding-fail-hint' }, dict.lastConsultFailed(failMsg)) : '',
+        aiConsulted ? element('p', { class: 'st-ai-clear-hint' }, dict.stAiAutoClearHint) : '',
+        aiFailMsg ? element('p', { class: 'finding-fail-hint' }, dict.lastConsultFailed(aiFailMsg)) : '',
       ),
     )
   }
 
-  // Group C: Needs You Queue (strictly zero technical jargon on main surface)
+  // Group C: Needs You Queue (strictly zero technical jargon on main surface; swap hint scoped to group rooms only)
   if (tri.humanCount > 0) {
-    const humanSections = []
+    const humanParts = []
     if (tri.humanRooms.length > 0) {
       const roomRows = tri.humanRooms.map((room) => {
         const roomLabel = room.threadName ? `${room.groupName} / ${room.threadName}` : room.groupName
         return element('div', { class: 'st-human-row' },
           element('div', { class: 'st-human-copy' },
             element('span', { class: 'st-human-name' }, roomLabel),
-            element('span', { class: 'st-human-sub' },
+            element('span', { class: 'st-human-meta' },
               room.hasPendingMove ? dict.stHumanRoomMoveFirst : dict.stHumanRoomSwapNow,
             ),
           ),
@@ -4593,10 +4637,9 @@ function renderSmartTriage(snap) {
           }, dict.stHumanCopyRoster),
         )
       })
-      humanSections.push(
-        element('div', { class: 'st-human-group' },
-          element('div', { class: 'st-human-subhead' }, dict.stHumanGroupSubhead),
-          element('p', { class: 'st-human-intro' }, dict.stHumanGroupIntro),
+      humanParts.push(
+        element('div', { class: 'st-human-sub' },
+          element('p', { class: 'st-human-note' }, dict.stHumanGroupIntro),
           element('div', { class: 'st-human-list' }, roomRows),
         ),
       )
@@ -4631,60 +4674,36 @@ function renderSmartTriage(snap) {
       )
     }
     if (extraRows.length > 0) {
-      humanSections.push(
-        element('div', { class: `st-human-group${tri.humanRooms.length > 0 ? ' is-separated' : ''}` },
-          element('div', { class: 'st-human-subhead' }, dict.stHumanCacheSubhead),
+      humanParts.push(
+        element('div', { class: `st-human-sub${tri.humanRooms.length > 0 ? ' is-separated' : ''}` },
           element('div', { class: 'st-human-list' }, extraRows),
         ),
       )
     }
-    cards.push(
-      element('article', { class: 'st-card st-human', 'data-st-queue': 'human' },
-        element('div', { class: 'st-card-head' },
-          element('div', { class: 'st-card-title-group' },
-            element('span', { class: 'st-queue-icon', 'aria-hidden': 'true' }, '👤'),
-            element('h2', { class: 'st-card-title' }, dict.stHumanTitle),
-          ),
-          element('span', { class: 'st-count-pill is-human mono' }, dict.stHumanCount(tri.humanCount)),
+    sections.push(
+      element('div', { class: 'st-group', 'data-st-queue': 'human' },
+        element('div', { class: 'st-group-head' },
+          element('span', { class: 'st-group-label' }, uiIcon('human'), dict.stHumanTitle),
+          element('span', { class: 'st-group-count mono' }, dict.stHumanCount(tri.humanCount)),
         ),
-        element('p', { class: 'st-card-desc' }, dict.stHumanDesc),
-        humanSections,
+        humanParts,
       ),
     )
   }
 
-  replaceContent(host, cards)
-}
-
-function renderDrawerDockMeta(snap) {
-  const dict = t()
-  const mac = snap?.vitals?.mac || {}
-  const vitalsMeta = $('drawerTabVitalsMeta')
-  if (vitalsMeta) {
-    const temp = typeof mac.tempNowC === 'number' ? `${Math.round(mac.tempNowC)}°C` : ''
-    const disk = typeof mac.diskFreeGb === 'number' ? `${Math.round(mac.diskFreeGb)}G` : ''
-    vitalsMeta.textContent = [temp, disk].filter(Boolean).join(' · ') || '--'
-  }
-  const detailsMeta = $('drawerTabDetailsMeta')
-  if (detailsMeta) {
-    const total = Array.isArray(snap?.findings) ? snap.findings.length : 0
-    detailsMeta.textContent = dict.drawerDetailsMeta ? dict.drawerDetailsMeta(total) : `${total}`
-  }
-}
-
-function switchBottomDrawer(drawerId) {
-  const next = drawerId === activeBottomDrawer ? '' : (drawerId === 'vitals' || drawerId === 'details' ? drawerId : '')
-  activeBottomDrawer = next
-  const tabs = { vitals: $('drawerTabVitals'), details: $('drawerTabDetails') }
-  const panes = { vitals: $('drawerPaneVitals'), details: $('drawerPaneDetails') }
-  for (const key of ['vitals', 'details']) {
-    const isOpen = key === activeBottomDrawer
-    if (tabs[key]) {
-      tabs[key].classList.toggle('is-active', isOpen)
-      tabs[key].setAttribute('aria-selected', isOpen ? 'true' : 'false')
-    }
-    if (panes[key]) panes[key].hidden = !isOpen
-  }
+  replaceContent(host,
+    element('article', { class: 'st-card', 'data-severity': cardSeverity },
+      element('div', { class: 'st-head' },
+        element('div', { class: 'st-head-left' },
+          element('h2', { class: 'st-head-title' }, headTitle),
+          element('span', { class: 'st-head-meta mono' }, summaryParts.join(' · ')),
+        ),
+      ),
+      actionNodes.length ? element('div', { class: 'st-action-bar' }, actionNodes) : '',
+      receiptNode,
+      element('div', { class: 'st-groups' }, sections),
+    ),
+  )
 }
 
 async function doSmartHeal() {
@@ -5039,7 +5058,6 @@ function renderAll(snap) {
   renderHeaderAndMatrix(snap)
   renderHeroPod(snap)
   renderSmartTriage(snap)
-  renderDrawerDockMeta(snap)
   renderFindings(snap)
   renderVitalsBand(snap)
   renderAutoSlim(snap)
@@ -5325,7 +5343,7 @@ async function doRescan() {
     scanning = false
     if (btn) {
       btn.disabled = false
-      btn.textContent = '↻'
+      replaceContent(btn, uiIcon('refresh'))
     }
   }
 }
@@ -5772,16 +5790,6 @@ $('skinBtn')?.addEventListener('click', () => void doToggleSkin())
 $('langBtn')?.addEventListener('click', () => void doToggleLanguage())
 $('rescanBtn')?.addEventListener('click', () => void doRescan())
 
-$('rankExpandBtn')?.addEventListener('click', () => {
-  rankDetailsExpanded = !rankDetailsExpanded
-  if (snapshot) renderSmartTriage(snapshot)
-  else {
-    const p = $('rankDetailsPanel')
-    if (p) p.hidden = !rankDetailsExpanded
-    applyStaticLabels()
-  }
-})
-
 $('smartTriageBody')?.addEventListener('click', (e) => {
   const healBtn = e.target.closest('[data-st-smart-heal]')
   if (healBtn) {
@@ -5818,7 +5826,6 @@ $('smartTriageBody')?.addEventListener('click', (e) => {
   }
   const openWtBtn = e.target.closest('[data-st-open-worktree]')
   if (openWtBtn) {
-    if (activeBottomDrawer !== 'vitals') switchBottomDrawer('vitals')
     const det = $('worktreeHygieneDetails')
     if (det) {
       det.hidden = false
@@ -5828,15 +5835,10 @@ $('smartTriageBody')?.addEventListener('click', (e) => {
   }
 })
 
-$('drawerTabBar')?.addEventListener('click', (e) => {
+$('runtimeGuardsBar')?.addEventListener('click', (e) => {
   const fbBtn = e.target.closest('[data-open-feedback]')
   if (fbBtn) {
     openFeedbackDialog()
-    return
-  }
-  const tabBtn = e.target.closest('[data-drawer-tab]')
-  if (tabBtn && tabBtn.dataset.drawerTab) {
-    switchBottomDrawer(tabBtn.dataset.drawerTab)
   }
 })
 
@@ -5919,7 +5921,6 @@ if (feedbackDialogEl && (typeof HTMLDialogElement === 'undefined' || !('closedBy
 }
 
 $('heroSmoothSub')?.addEventListener('click', () => {
-  if (activeBottomDrawer !== 'vitals') switchBottomDrawer('vitals')
   const det = $('optimizerSettingsDetails')
   if (det instanceof HTMLDetailsElement) {
     det.open = true
@@ -6013,11 +6014,12 @@ $('dimInspector')?.addEventListener('click', (e) => {
   const locateBtn = e.target.closest('[data-locate-dim]')
   if (locateBtn) {
     const dimId = locateBtn.dataset.locateDim
-    if (activeBottomDrawer !== 'details') switchBottomDrawer('details')
+    const findingsDrawer = $('findingsDetails')
     const card = [...($('findingsBody')?.querySelectorAll('[data-dim]') || [])].find((el) => el.dataset.dim === dimId)
     activeInspectorDim = ''
     if (snapshot) renderHeaderAndMatrix(snapshot)
     if (card) {
+      if (findingsDrawer instanceof HTMLDetailsElement) findingsDrawer.open = true
       const laterDetails = card.closest('.tier-later')
       if (laterDetails instanceof HTMLDetailsElement && !laterDetails.open) {
         laterTierUserPref = true

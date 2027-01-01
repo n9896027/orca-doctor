@@ -93,7 +93,7 @@ jobs:
           status=0
           orca plugin test . | tee "$RUNNER_TEMP/plugin.tap" || status=$?
           python3 scripts/check_test_counts.py tap "$RUNNER_TEMP/plugin.tap" --expected 74 \
-            --identity-sha256 aeede09033f93b3f4bbdb817a608acce6d7f2bbddc01c1794ee75a2067e5bbdd
+            --identity-sha256 6f377c7c98715b46c029531ce3c354aa0667cbf0a49c0611a55ab5e87c0cc525
           exit "$status"
 
       - name: Validate manifest rules, assets & privacy boundaries

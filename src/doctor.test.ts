@@ -3899,11 +3899,15 @@ test('panel Smart Triage HUD deduplicates 15 findings into 3 calm queues with ze
   assert.ok(html.includes('重跑 2 个失败的自动化'))
   assert.ok(html.includes('迁走 1 个群内定时任务'))
   assert.ok(html.includes('2 条滞留任务提醒待核查收口'))
-  assert.ok(html.includes('交给 AI 管家处理（5 项）'))
+  assert.ok(html.includes('交给 AI 管家（5 项）'))
   assert.ok(html.includes('项目同步群'))
   assert.ok(html.includes('研发讨论群'))
   assert.ok(html.includes('复制拉人名单'))
   assert.ok(html.includes('打开 CleanNest'))
+  // Zero system emoji icons on Smart Triage surface (monochrome linear SVG only)
+  for (const emoji of ['⚡', '🤖', '👤', '☀', '🌙', '☾']) {
+    assert.equal(html.includes(emoji), false, `Smart Triage must use linear SVG instead of emoji: ${emoji}`)
+  }
   assert.ok(els.detailsReconcileBar.textContent.includes('共 15 条原始发现（12 条进首屏 · 3 条低噪留档）；含 1 项群定时拆出迁移，首屏共 13 项行动'))
   const triInvariant = runInContext(`buildSmartTriage(snapshot, null)`, ctx) as {
     rawFindingsTotal: number
@@ -4026,7 +4030,8 @@ test('panel Smart Triage smart-heal receipt routes permission-denied schedule in
   assert.ok(afterHealHtml.includes('成功 1 项 · 转交 AI 管家 1 项'))
   assert.ok(afterHealHtml.includes('OpsBot'))
   assert.ok(afterHealHtml.includes('data-st-queue="ai"'))
-  assert.ok(afterHealHtml.includes('交给 AI 管家处理（1 项）'))
+  assert.ok(afterHealHtml.includes('交给 AI 管家（1 项）'))
+  assert.equal(afterHealHtml.includes('🤖'), false)
 
   // Delegate Group B to AI Butler -> shows AI Handling badge + Open Thread button
   await runInContext('doDelegateAiQueue(false)', ctx)
@@ -4044,7 +4049,7 @@ test('panel Smart Triage smart-heal receipt routes permission-denied schedule in
   assert.equal(els.smartTriageBody.innerHTML.includes('AI 处理中'), false)
 })
 
-test('panel 3 bottom drawers stay collapsed by default, toggle cleanly, and group bloat details label flips between 查看细节 and 收起细节', () => {
+test('panel restores classic Apple collapsible drawers with quiet footer feedback entry and clean group bloat details toggle', () => {
   const snap = makeSnapshot({
     findings: [
       {
@@ -4060,15 +4065,18 @@ test('panel 3 bottom drawers stay collapsed by default, toggle cleanly, and grou
       },
     ],
   })
+  const htmlDoc = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/index.html'), 'utf8')
+  // Classic Hero Pod + Auto-Slim + Apple utility-drawers restored; no 3-column bottom tab bar
+  assert.ok(htmlDoc.includes('class="hero-pod-shell"'))
+  assert.ok(htmlDoc.includes('class="autoslim-card"'))
+  assert.ok(htmlDoc.includes('id="findingsDetails"'))
+  assert.equal(htmlDoc.includes('drawer-tab-bar'), false)
+
   const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
-  runInContext(`switchBottomDrawer('vitals')`, ctx)
-  assert.equal(els.drawerPaneVitals.hidden, false)
-  assert.equal(els.drawerPaneDetails.hidden, true)
-  runInContext(`switchBottomDrawer('details')`, ctx)
-  assert.equal(els.drawerPaneVitals.hidden, true)
-  assert.equal(els.drawerPaneDetails.hidden, false)
-  runInContext(`switchBottomDrawer('details')`, ctx)
-  assert.equal(els.drawerPaneDetails.hidden, true)
+  runInContext(`renderAll(${JSON.stringify(snap)})`, ctx)
+  assert.equal(els.findingsDetailsMeta.textContent, '1 条')
+  assert.ok(els.runtimeGuardsBar.innerHTML.includes('data-open-feedback="1"'))
+  assert.ok(els.runtimeGuardsBar.textContent.includes('意见反馈'))
 
   // Group bloat details label flips cleanly when openMoreKeys toggles (no duplicate arrow glyphs)
   runInContext(`snapshot = ${JSON.stringify(snap)}; openMoreKeys.clear(); renderFindings(snapshot)`, ctx)
@@ -4128,42 +4136,49 @@ test('panel native <dialog> feedback form enforces 600-char limit, strips secret
   assert.equal(sanitized.length, 600)
 })
 
-test('panel theme button reflects dark/carbon/light state truthfully, cycles across themes, and keeps semantic colors consistent', async () => {
+test('panel theme button reflects dark/carbon/light state truthfully with linear SVG, restores classic dual-skin tokens, and keeps honest footer', async () => {
   const snap = makeSnapshot()
   const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
-  // Dark obsidian state
+  // Dark obsidian state (monochrome linear SVG + plain label, zero emoji)
   runInContext(`applyTheme('dark'); applySkin('obsidian'); applyStaticLabels()`, ctx)
-  assert.equal(els.skinBtn.textContent, '☾ 黑曜')
+  assert.equal(els.skinBtn.textContent, '黑曜')
+  assert.ok(els.skinBtn.innerHTML.includes('<svg '))
   assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
 
   // Cycle 1: dark obsidian -> dark carbon
   await runInContext('doToggleSkin()', ctx)
-  assert.equal(els.skinBtn.textContent, '◆ 碳金')
+  assert.equal(els.skinBtn.textContent, '碳金')
   assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
 
-  // Cycle 2: dark carbon -> light mode (must NEVER show ◆ 黑曜 on light mode)
+  // Cycle 2: dark carbon -> light mode (must NEVER show 黑曜 on light mode)
   await runInContext('doToggleSkin()', ctx)
-  assert.equal(els.skinBtn.textContent, '☀ 浅色')
+  assert.equal(els.skinBtn.textContent, '浅色')
   assert.equal(ctx.document.documentElement.dataset.theme, 'light')
   assert.equal(ctx.document.documentElement.classList.contains('light'), true)
   assert.equal(els.skinBtn.textContent.includes('黑曜'), false)
 
   // Cycle 3: light -> dark obsidian
   await runInContext('doToggleSkin()', ctx)
-  assert.equal(els.skinBtn.textContent, '☾ 黑曜')
+  assert.equal(els.skinBtn.textContent, '黑曜')
   assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
   assert.equal(ctx.document.documentElement.classList.contains('light'), false)
 
-  // Footer omits jargon "孤儿 0" and duplicate disk free figure when healthy
+  // Footer shows honest runtime status ("Orca 就绪") on left + quiet feedback link on right; never contradictory "运行正常" or "孤儿 0"
   runInContext(`renderGuardsFooter(${JSON.stringify(snap)})`, ctx)
   assert.equal(els.runtimeGuardsBar.textContent.includes('孤儿'), false)
   assert.equal(els.runtimeGuardsBar.textContent.includes('磁盘'), false)
-  assert.ok(els.runtimeGuardsBar.textContent.includes('运行正常'))
+  assert.equal(els.runtimeGuardsBar.textContent.includes('运行正常'), false)
+  assert.ok(els.runtimeGuardsBar.textContent.includes('Orca 就绪'))
+  assert.ok(els.runtimeGuardsBar.textContent.includes('意见反馈'))
 
-  // CSS semantic green unified across Obsidian, Carbon, and Light themes
+  // Classic origin/main dual-skin tokens, calm single-row 7-key strip, and compact (non-full-width) smart buttons
   const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
-  assert.ok(cssBlock(css, ':root,\nhtml[data-skin="obsidian"]').includes('--ok: #34d399'))
-  assert.ok(cssBlock(css, 'html[data-skin="carbon"]').includes('--ok: #34d399'))
-  assert.ok(cssBlock(css, 'html.light').includes('--ok: #059669'))
-  assert.ok(cssBlock(css, '.matrix-cell.is-advisory .matrix-dot').includes('#e2a738'))
+  assert.ok(cssBlock(css, ':root,\nhtml[data-skin="obsidian"]').includes('--ok: #7eb6ff'))
+  assert.ok(cssBlock(css, 'html[data-skin="carbon"]').includes('--ok: #dfb25b'))
+  assert.ok(cssBlock(css, 'html.light').includes('--ok: #087f5b'))
+  assert.ok(cssBlock(css, '.matrix-strip').includes('repeat(7, minmax(0, 1fr))'))
+  assert.equal(/@container[\s\S]*\.matrix-strip[\s\S]*repeat\(4/.test(css), false)
+  assert.ok(cssBlock(css, '.st-primary-btn').includes('width: auto'))
+  assert.ok(cssBlock(css, '.st-ai-btn').includes('width: auto'))
+  assert.ok(cssBlock(css, '.st-card').includes('border-left: 2px solid var(--err)'))
 })

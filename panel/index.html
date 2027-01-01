@@ -17,9 +17,11 @@
           </div>
           <div class="top-actions">
             <span class="badge" id="statusBadge" data-state="neutral">--</span>
-            <button type="button" class="btn-pill btn-skin" id="skinBtn" title="切换材质主题 / Switch Material Skin">◆ 黑曜</button>
+            <button type="button" class="btn-pill btn-skin" id="skinBtn" title="切换材质主题 / Switch Skin">黑曜</button>
             <button type="button" class="btn-pill btn-lang" id="langBtn" title="Switch Language / 切换语言">EN</button>
-            <button type="button" class="btn-pill btn-refresh" id="rescanBtn" title="立即体检" aria-label="Rescan">↻</button>
+            <button type="button" class="btn-pill btn-refresh" id="rescanBtn" title="立即体检" aria-label="Rescan">
+              <svg class="ui-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.75v2.75h-2.75"/></svg>
+            </button>
           </div>
         </header>
         <div class="hud-led-row">
@@ -31,36 +33,9 @@
       <div class="banner" id="feedbackBanner" role="status" hidden></div>
 
       <main class="content">
-        <!-- 段 1：顶部极简健康头（主视觉：健康态与行动结论；次级栏：清晰朱印身份与算力展开） -->
-        <section class="health-head-card" id="optimizerSection" aria-labelledby="healthHeadline">
-          <div class="health-primary-block">
-            <div class="health-status-row">
-              <span class="health-state-title" id="healthHeadline">--</span>
-              <span class="health-dim-pill mono" id="healthDimSummary">-/7</span>
-            </div>
-            <p class="health-triage-summary" id="healthTriageSummary">--</p>
-          </div>
-
-          <div class="health-identity-bar machine-token-usage" id="machineTokenUsage" aria-live="polite">
-            <div class="rank-badge-stage is-compact" id="machineTokenBadgeStage" data-grade="none" role="img" aria-label="Rank pending"></div>
-            <div class="health-rank-copy">
-              <div class="machine-token-tier" id="machineTokenTier">--</div>
-              <div class="machine-token-main mono" id="machineTokenMain">--</div>
-            </div>
-            <button
-              type="button"
-              class="health-expand-btn"
-              id="rankExpandBtn"
-              aria-expanded="false"
-              aria-controls="rankDetailsPanel"
-              title="展开算力认证明细"
-            >
-              <span id="rankExpandLabel">算力</span>
-              <span class="health-expand-chev" aria-hidden="true">▾</span>
-            </button>
-          </div>
-
-          <div class="health-rank-details" id="rankDetailsPanel" hidden>
+        <!-- 1. 原装经典首屏成就主仪表舱（战术副表头 + 完整毛笔段位朱印舞台 + 证据底栏） -->
+        <section class="hero-pod-shell" id="optimizerSection" aria-labelledby="optimizerTitle">
+          <div class="hero-pod-in">
             <div class="hero-tactical-bar">
               <div class="hero-pair">
                 <div class="hero-col">
@@ -76,12 +51,21 @@
               </div>
               <div id="heroScaleWrap" class="hero-scale-wrap"></div>
             </div>
-            <div class="machine-token-kicker sr-only" id="machineTokenLabel">全机 Token 月均</div>
-            <div class="machine-token-grade-scale" id="machineTokenGradeScale" aria-label="SSS SS S A B C"></div>
-            <div class="machine-token-bars" id="machineTokenBars"></div>
-            <div class="machine-token-meta">
-              <span class="machine-token-status mono" id="machineTokenStatus">--</span>
-              <span class="machine-token-note" id="machineTokenNote">本机全引擎去重实测 · 按全球 ~2500 万 AI 开发者幂律分布估算</span>
+            <div class="machine-token-usage" id="machineTokenUsage" aria-live="polite">
+              <div class="machine-token-hero">
+                <div class="rank-badge-stage" id="machineTokenBadgeStage" data-grade="none" role="img" aria-label="Rank pending"></div>
+                <div class="machine-token-narrative">
+                  <div class="machine-token-tier" id="machineTokenTier">--</div>
+                  <div class="machine-token-kicker" id="machineTokenLabel">全机 Token 月均</div>
+                  <div class="machine-token-main mono" id="machineTokenMain">扫描中… / Scanning…</div>
+                  <div class="machine-token-grade-scale" id="machineTokenGradeScale" aria-label="SSS SS S A B C"></div>
+                </div>
+              </div>
+              <div class="machine-token-bars" id="machineTokenBars"></div>
+              <div class="machine-token-meta">
+                <span class="machine-token-status mono" id="machineTokenStatus">--</span>
+                <span class="machine-token-note" id="machineTokenNote">本机全引擎去重实测 · 按全球 ~2500 万 AI 开发者幂律分布估算</span>
+              </div>
             </div>
             <div class="hero-foot mono" id="heroFootMeta">
               <span id="heroFootLeft">--</span>
@@ -90,222 +74,185 @@
           </div>
         </section>
 
-        <!-- 段 2：首屏 Smart Triage 行动中枢（3 队列极简自治总控台） -->
+        <!-- 2. 原装 Auto-Slim 磁盘自动瘦身三态卡 -->
+        <div class="maintenance-bento-grid" id="maintenanceBentoGrid" data-paired="false">
+          <section class="autoslim-card" id="autoSlimCard" aria-labelledby="autoSlimTitle">
+            <div class="autoslim-head">
+              <div class="autoslim-title-row">
+                <h2 id="autoSlimTitle"></h2>
+                <span class="autoslim-pill mono" id="autoSlimKicker"></span>
+              </div>
+              <label class="autoslim-toggle"><span id="autoSlimToggleText"></span><input id="autoSlimToggle" type="checkbox" aria-label="Enable Auto-Slim" /><i></i></label>
+            </div>
+            <div class="autoslim-stats" id="autoSlimStats"></div>
+            <div class="autoslim-foot">
+              <span class="autoslim-ledger" id="autoSlimLedger"></span>
+              <span class="autoslim-idle-status" id="autoSlimIdleStatus" hidden></span>
+              <button type="button" class="btn btn-secondary btn-compact" id="autoSlimApply" hidden></button>
+            </div>
+          </section>
+        </div>
+
+        <!-- 3. 原装极简告警语法承载的 v2.0.1 Smart Triage 智能处置区 -->
         <section class="smart-triage-hub" id="smartTriageSection" aria-label="Smart Triage Action Hub">
           <div id="smartTriageBody" class="smart-triage-list">
-            <p class="empty-note" id="loadingSmartTriageNote">正在分析运行态并生成行动队列…</p>
+            <p class="empty-note" id="loadingSmartTriageNote">正在采集 7 维运行态基线…</p>
           </div>
         </section>
 
-        <!-- 段 3：底部三标签按需抽屉（默认全部收起，点哪个展开哪个，零噪音） -->
-        <section class="drawer-dock" id="drawerDock" aria-label="On-Demand Diagnostic Drawers">
-          <div class="drawer-tab-bar" id="drawerTabBar" role="tablist" aria-label="Diagnostic Drawers">
-            <button
-              type="button"
-              class="drawer-tab"
-              id="drawerTabVitals"
-              data-drawer-tab="vitals"
-              role="tab"
-              aria-selected="false"
-              aria-controls="drawerPaneVitals"
-            >
-              <span class="drawer-tab-lbl" id="drawerTabVitalsLbl">系统体征</span>
-              <span class="drawer-tab-meta mono" id="drawerTabVitalsMeta">--</span>
-            </button>
-            <button
-              type="button"
-              class="drawer-tab"
-              id="drawerTabDetails"
-              data-drawer-tab="details"
-              role="tab"
-              aria-selected="false"
-              aria-controls="drawerPaneDetails"
-            >
-              <span class="drawer-tab-lbl" id="drawerTabDetailsLbl">7 维详情</span>
-              <span class="drawer-tab-meta mono" id="drawerTabDetailsMeta">--</span>
-            </button>
-            <button
-              type="button"
-              class="drawer-tab is-feedback"
-              id="drawerTabFeedback"
-              data-open-feedback="1"
-              aria-haspopup="dialog"
-              aria-controls="feedbackDialog"
-            >
-              <span class="drawer-tab-lbl" id="drawerTabFeedbackLbl">意见反馈</span>
-              <span class="drawer-tab-meta" id="drawerTabFeedbackMeta">免登录</span>
-            </button>
+        <!-- 4. 原装全宽统一内存 & 热力光谱带 -->
+        <section class="vitals-band" id="vitalsBand" aria-labelledby="memoryTitle">
+          <div class="band-head">
+            <div class="band-head-l">
+              <h2 id="memoryTitle">统一内存 &amp; 热力</h2>
+              <button type="button" class="cn-pill" id="cnBadgeBtn" hidden title="CleanNest">CleanNest ↗</button>
+            </div>
+            <span class="band-val mono" id="vitalsHeadline">--</span>
+          </div>
+          <div class="mem-wrap" id="memoryBarWrap">
+            <p class="empty-inline">Waiting for memory telemetry…</p>
+          </div>
+          <div class="chart-wrap" id="thermalChartWrap"></div>
+          <div class="band-caption mono" id="thermalSubLine">
+            <span id="thermalSummaryTxt">--</span>
+            <span id="cpuHeadline">CPU --%</span>
+          </div>
+          <div class="cn-promo" id="cnPromoBox" hidden></div>
+        </section>
+
+        <!-- 5. 原装 3 合 1 分段遥测台（工作区 / Bot 水位 / 定时刻度） -->
+        <section class="deck-card" id="fleetWorkspacesCard" aria-label="Live Workloads">
+          <div class="seg-bar" id="deckTabBar" role="tablist">
+            <button type="button" class="seg-tab is-active" id="tabBtnWs" data-deck-tab="ws" role="tab" aria-selected="true">工作区</button>
+            <button type="button" class="seg-tab" id="tabBtnBots" data-deck-tab="bots" role="tab" aria-selected="false">Bot 水位</button>
+            <button type="button" class="seg-tab" id="tabBtnCron" data-deck-tab="cron" role="tab" aria-selected="false">定时刻度</button>
           </div>
 
-          <!-- 抽屉 1：系统体征（Mac CPU/内存/热力 + Auto-Slim 磁盘 + 工作区/Bot/定时 + 设置核查） -->
-          <div class="drawer-pane" id="drawerPaneVitals" data-drawer-pane="vitals" role="tabpanel" aria-labelledby="drawerTabVitals" hidden>
-            <section class="vitals-band" id="vitalsBand" aria-labelledby="memoryTitle">
-              <div class="band-head">
-                <div class="band-head-l">
-                  <h2 id="memoryTitle">统一内存 &amp; 热力</h2>
-                  <button type="button" class="cn-pill" id="cnBadgeBtn" hidden title="CleanNest">CleanNest ↗</button>
-                </div>
-                <span class="band-val mono" id="vitalsHeadline">--</span>
-              </div>
-              <div class="mem-wrap" id="memoryBarWrap">
-                <p class="empty-inline">Waiting for memory telemetry…</p>
-              </div>
-              <div class="chart-wrap" id="thermalChartWrap"></div>
-              <div class="band-caption mono" id="thermalSubLine">
-                <span id="thermalSummaryTxt">--</span>
-                <span id="cpuHeadline">CPU --%</span>
-              </div>
-              <div class="cn-promo" id="cnPromoBox" hidden></div>
-            </section>
+          <div class="deck-pane" id="deckPaneWs" data-deck-pane="ws">
+            <div class="fleet-grid" id="fleetNodesWrap" hidden></div>
+            <div class="live-rows" id="workspacesList">
+              <p class="empty-inline" id="loadingWsNote">Reading Orca &amp; workspace telemetry…</p>
+            </div>
+          </div>
 
-            <div class="maintenance-bento-grid" id="maintenanceBentoGrid" data-paired="false">
-              <section class="autoslim-card" id="autoSlimCard" aria-labelledby="autoSlimTitle">
-                <div class="autoslim-head">
-                  <div class="autoslim-title-row">
-                    <h2 id="autoSlimTitle"></h2>
-                    <span class="autoslim-pill mono" id="autoSlimKicker"></span>
-                  </div>
-                  <label class="autoslim-toggle"><span id="autoSlimToggleText"></span><input id="autoSlimToggle" type="checkbox" aria-label="Enable Auto-Slim" /><i></i></label>
-                </div>
-                <div class="autoslim-stats" id="autoSlimStats"></div>
-                <div class="autoslim-foot">
-                  <span class="autoslim-ledger" id="autoSlimLedger"></span>
-                  <span class="autoslim-idle-status" id="autoSlimIdleStatus" hidden></span>
-                  <button type="button" class="btn btn-secondary btn-compact" id="autoSlimApply" hidden></button>
+          <div class="deck-pane" id="deckPaneBots" data-deck-pane="bots" hidden>
+            <div class="pane-meta-row bots-meta">
+              <div class="subview-pills" id="botSubviewPills" role="tablist">
+                <button type="button" class="subview-pill is-active" id="botViewLayersBtn" data-bot-view="layers" role="tab" aria-selected="true">三层 &amp; Token</button>
+                <button type="button" class="subview-pill" id="botViewSizeBtn" data-bot-view="size" role="tab" aria-selected="false">会话体积</button>
+              </div>
+              <span class="count-meta mono" id="botChatsMeta">--</span>
+            </div>
+            <div class="bot-ledger-summary" id="botLedgerSummary" hidden></div>
+            <div class="bot-pool-row" id="botPoolRow" hidden></div>
+            <div class="bot-bars" id="botChatsList">
+              <p class="empty-inline">Waiting for bot sessions…</p>
+            </div>
+            <div class="bot-unassigned" id="botUnassignedFoot" hidden></div>
+            <div class="tele-foot" id="botChatsFoot" hidden>
+              <button type="button" class="btn-link" id="toggleAllBotsBtn">Show all</button>
+            </div>
+          </div>
+
+          <div class="deck-pane" id="deckPaneCron" data-deck-pane="cron" hidden>
+            <div class="pane-meta-row">
+              <span class="count-meta mono" id="autoMeta">--</span>
+            </div>
+            <div class="ruler-wrap" id="autoRulerWrap">
+              <p class="empty-inline">Waiting for schedules…</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. 原装 Apple 风格折叠细节列表 -->
+        <section class="utility-drawers" aria-label="Clinical Utilities">
+          <details class="util-drawer" id="findingsDetails">
+            <summary class="util-summary">
+              <span id="findingsDetailsTitle">全部异常详情与证据</span>
+              <span class="count-meta mono" id="findingsDetailsMeta">0</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <p class="details-reconcile-bar" id="detailsReconcileBar" hidden></p>
+              <section class="heal-strip-shell" id="batchOptimizeBar" aria-label="Batch Safe Optimize" hidden></section>
+              <section class="section-triage" id="findingsSection" aria-label="Engineer Findings View">
+                <div id="findingsBody" class="findings-list">
+                  <p class="empty-note" id="loadingFindingsNote">Collecting 7-dimension runtime baseline…</p>
                 </div>
               </section>
             </div>
+          </details>
 
-            <section class="deck-card" id="fleetWorkspacesCard" aria-label="Live Workloads">
-              <div class="seg-bar" id="deckTabBar" role="tablist">
-                <button type="button" class="seg-tab is-active" id="tabBtnWs" data-deck-tab="ws" role="tab" aria-selected="true">工作区</button>
-                <button type="button" class="seg-tab" id="tabBtnBots" data-deck-tab="bots" role="tab" aria-selected="false">Bot 水位</button>
-                <button type="button" class="seg-tab" id="tabBtnCron" data-deck-tab="cron" role="tab" aria-selected="false">定时刻度</button>
+          <details class="util-drawer" id="worktreeHygieneDetails" hidden>
+            <summary class="util-summary">
+              <span id="worktreeHygieneTitle">Idle worktrees</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body" id="worktreeHygieneBody"></div>
+          </details>
+
+          <details class="util-drawer" id="optimizerSettingsDetails">
+            <summary class="util-summary">
+              <span id="optimizerSettingsSummaryText">Client Performance Settings Audit</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <div class="opt-settings-toolbar" id="optimizerSettingsToolbar" hidden></div>
+              <div class="opt-settings-list" id="optimizerSettingsList"></div>
+            </div>
+          </details>
+
+          <details class="util-drawer" id="consultDetails">
+            <summary class="util-summary">
+              <span id="consultTitle">Diagnosis &amp; External Rescue</span>
+              <span class="bot-route-pill" id="botStateMeta">On-demand</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <p id="botRouteNotice" class="wt-note" role="status" hidden></p>
+              <form class="consult-form" id="consultForm">
+                <label class="sr-only" for="symptomInput" id="symptomLabel">Describe an unknown symptom</label>
+                <input
+                  id="symptomInput"
+                  type="text"
+                  maxlength="240"
+                  placeholder="Describe issue (e.g., stuck bot, stalled session)…"
+                  autocomplete="off"
+                />
+                <button type="submit" class="btn btn-primary btn-compact" id="consultBtn">Diagnose</button>
+              </form>
+              <div class="helper-actions">
+                <button type="button" class="btn btn-secondary btn-compact" id="proposeBotBtn">
+                  Create Dedicated orca-doctor Bot
+                </button>
+                <button type="button" class="btn btn-ghost btn-compact" id="testAlertBtn">
+                  Test Alert
+                </button>
+                <button type="button" class="btn btn-ghost btn-compact" id="copyCliBtn">
+                  Copy External Rescue CLI
+                </button>
               </div>
+            </div>
+          </details>
 
-              <div class="deck-pane" id="deckPaneWs" data-deck-pane="ws">
-                <div class="fleet-grid" id="fleetNodesWrap" hidden></div>
-                <div class="live-rows" id="workspacesList">
-                  <p class="empty-inline" id="loadingWsNote">Reading Orca &amp; workspace telemetry…</p>
-                </div>
-              </div>
-
-              <div class="deck-pane" id="deckPaneBots" data-deck-pane="bots" hidden>
-                <div class="pane-meta-row bots-meta">
-                  <div class="subview-pills" id="botSubviewPills" role="tablist">
-                    <button type="button" class="subview-pill is-active" id="botViewLayersBtn" data-bot-view="layers" role="tab" aria-selected="true">三层 &amp; Token</button>
-                    <button type="button" class="subview-pill" id="botViewSizeBtn" data-bot-view="size" role="tab" aria-selected="false">会话体积</button>
-                  </div>
-                  <span class="count-meta mono" id="botChatsMeta">--</span>
-                </div>
-                <div class="bot-ledger-summary" id="botLedgerSummary" hidden></div>
-                <div class="bot-pool-row" id="botPoolRow" hidden></div>
-                <div class="bot-bars" id="botChatsList">
-                  <p class="empty-inline">Waiting for bot sessions…</p>
-                </div>
-                <div class="bot-unassigned" id="botUnassignedFoot" hidden></div>
-                <div class="tele-foot" id="botChatsFoot" hidden>
-                  <button type="button" class="btn-link" id="toggleAllBotsBtn">Show all</button>
-                </div>
-              </div>
-
-              <div class="deck-pane" id="deckPaneCron" data-deck-pane="cron" hidden>
-                <div class="pane-meta-row">
-                  <span class="count-meta mono" id="autoMeta">--</span>
-                </div>
-                <div class="ruler-wrap" id="autoRulerWrap">
-                  <p class="empty-inline">Waiting for schedules…</p>
-                </div>
-              </div>
-            </section>
-
-            <section class="utility-drawers" aria-label="System Utilities">
-              <details class="util-drawer" id="worktreeHygieneDetails" hidden>
-                <summary class="util-summary">
-                  <span id="worktreeHygieneTitle">Idle worktrees</span>
-                  <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                </summary>
-                <div class="util-body" id="worktreeHygieneBody"></div>
-              </details>
-
-              <details class="util-drawer" id="optimizerSettingsDetails">
-                <summary class="util-summary">
-                  <span id="optimizerSettingsSummaryText">Client Performance Settings Audit</span>
-                  <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                </summary>
-                <div class="util-body">
-                  <div class="opt-settings-toolbar" id="optimizerSettingsToolbar" hidden></div>
-                  <div class="opt-settings-list" id="optimizerSettingsList"></div>
-                </div>
-              </details>
-            </section>
-          </div>
-
-          <!-- 抽屉 2：7 维详情（完整 7 维诊断 + 逐条工程师 findings + 定向修复/忽略/深度会诊） -->
-          <div class="drawer-pane" id="drawerPaneDetails" data-drawer-pane="details" role="tabpanel" aria-labelledby="drawerTabDetails" hidden>
-            <p class="details-reconcile-bar" id="detailsReconcileBar" hidden></p>
-            <section class="heal-strip-shell" id="batchOptimizeBar" aria-label="Batch Safe Optimize" hidden></section>
-
-            <section class="section-triage" id="findingsSection" aria-label="Engineer Findings View">
-              <div id="findingsBody" class="findings-list">
-                <p class="empty-note" id="loadingFindingsNote">Collecting 7-dimension runtime baseline…</p>
-              </div>
-            </section>
-
-            <section class="utility-drawers" aria-label="7-Dimension Report and Rescue">
-              <details class="util-drawer" id="dimsDetails" open>
-                <summary class="util-summary">
-                  <span id="dimsTitle">7-Dimension Clinical Report</span>
-                  <span class="count-meta mono" id="dimsMeta">- / 7</span>
-                  <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                </summary>
-                <div class="util-body">
-                  <div id="dimsList" class="dims-list"></div>
-                </div>
-              </details>
-
-              <details class="util-drawer" id="consultDetails">
-                <summary class="util-summary">
-                  <span id="consultTitle">Diagnosis &amp; External Rescue</span>
-                  <span class="bot-route-pill" id="botStateMeta">On-demand</span>
-                  <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                </summary>
-                <div class="util-body">
-                  <p id="botRouteNotice" class="wt-note" role="status" hidden></p>
-                  <form class="consult-form" id="consultForm">
-                    <label class="sr-only" for="symptomInput" id="symptomLabel">Describe an unknown symptom</label>
-                    <input
-                      id="symptomInput"
-                      type="text"
-                      maxlength="240"
-                      placeholder="Describe issue (e.g., stuck bot, stalled session)…"
-                      autocomplete="off"
-                    />
-                    <button type="submit" class="btn btn-primary btn-compact" id="consultBtn">Diagnose</button>
-                  </form>
-                  <div class="helper-actions">
-                    <button type="button" class="btn btn-secondary btn-compact" id="proposeBotBtn">
-                      Create Dedicated orca-doctor Bot
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-compact" id="testAlertBtn">
-                      Test Alert
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-compact" id="copyCliBtn">
-                      Copy External Rescue CLI
-                    </button>
-                  </div>
-                </div>
-              </details>
-            </section>
-          </div>
+          <details class="util-drawer" id="dimsDetails">
+            <summary class="util-summary">
+              <span id="dimsTitle">7-Dimension Clinical Report</span>
+              <span class="count-meta mono" id="dimsMeta">- / 7</span>
+              <svg class="dim-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            </summary>
+            <div class="util-body">
+              <div id="dimsList" class="dims-list"></div>
+            </div>
+          </details>
         </section>
 
-        <!-- 极简底部守护与磁盘一行总结 -->
+        <!-- 7. 极轻单行页脚（左诚实运行态，右安静意见反馈轻入口） -->
         <footer class="guards-foot mono" id="runtimeGuardsBar"></footer>
       </main>
     </div>
 
-    <!-- 原地原生 <dialog> 免登录脱敏意见反馈弹窗（0 新增网络权限） -->
+    <!-- 原地原生 <dialog> 免登录脱敏意见反馈弹窗（0 新增网络权限，100% 沿用原装双皮肤 Token） -->
     <dialog class="feedback-dialog" id="feedbackDialog" closedby="any" aria-labelledby="feedbackDialogTitle">
       <div class="fb-dialog-inner">
         <header class="fb-dialog-head">
