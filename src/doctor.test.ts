@@ -4181,4 +4181,11 @@ test('panel theme button reflects dark/carbon/light state truthfully with linear
   assert.ok(cssBlock(css, '.st-primary-btn').includes('width: auto'))
   assert.ok(cssBlock(css, '.st-ai-btn').includes('width: auto'))
   assert.ok(cssBlock(css, '.st-card').includes('border-left: 2px solid var(--err)'))
+  // Light-mode SSS rank chip/bar use warm gilded gold so only the vermilion emperor seal pops without clashing with error red
+  const lightSssBlock = cssBlock(css, 'html.light .machine-token-usage[data-grade="SSS"]')
+  assert.ok(lightSssBlock.includes('--rank-chip-fg: #8a5300'))
+  assert.equal(lightSssBlock.includes('#991b1b'), false)
+  // Zero stray decorative star characters in panel JS
+  const panelJs = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.js'), 'utf8')
+  assert.equal(panelJs.includes('✦'), false)
 })

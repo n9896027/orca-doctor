@@ -224,8 +224,8 @@ const I18N = {
     machineTokenTotal: (tokens) => `累计 ${tokens} tokens`,
     machineTokenShortSample: '短样本按 3 天折算',
     machineTokenEngineNames: { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code', pi: 'Pi 本地', opencode: 'OpenCode', other: '其他估算' },
-    healBtnObsidian: (n) => `一键自愈 ${n} 项 ✦`,
-    healBtnCarbon: (n) => `一键自愈 ${n} 项 ◆`,
+    healBtnObsidian: (n) => `一键自愈 ${n} 项`,
+    healBtnCarbon: (n) => `一键自愈 ${n} 项`,
     healSubBase: '合并队列与安全优化，一次收口',
     healSub: (dismissed) => (dismissed > 0 ? `合并队列与安全优化 · ${dismissed} 项已忽略` : '合并队列与安全优化，一次收口'),
     nominalLine: '运行态最优 · 在线清理项已精简',
@@ -632,8 +632,8 @@ const I18N = {
     machineTokenTotal: (tokens) => `${tokens} tokens total`,
     machineTokenShortSample: 'Short sample normalized to 3 days',
     machineTokenEngineNames: { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code', pi: 'Pi local', opencode: 'OpenCode', other: 'Other estimate' },
-    healBtnObsidian: (n) => `Self-Heal ${n} ✦`,
-    healBtnCarbon: (n) => `Self-Heal ${n} ◆`,
+    healBtnObsidian: (n) => `Self-Heal ${n}`,
+    healBtnCarbon: (n) => `Self-Heal ${n}`,
     healSubBase: 'Unified queue & safe cleanup',
     healSub: (dismissed) => (dismissed > 0 ? `Unified queue & safe cleanup · ${dismissed} muted` : 'Unified queue & safe cleanup'),
     nominalLine: 'Runtime optimal · online cleanups clear',
@@ -2716,8 +2716,8 @@ function renderFindings(snap) {
   const bentoGrid = $('maintenanceBentoGrid')
   const dismissedCount = Number(snap.dismissedCount) || 0
   const tri = triageFindings(snap)
-  // Avoid duplicate legacy "一键自愈 N 项 ✦" strips inside the 7-Dim Details drawer:
-  // primary self-heal lives in the Smart Triage hero hub; keep the legacy strip strictly
+  // Avoid duplicate legacy self-heal strips inside the collapsible details drawer:
+  // primary self-heal lives in the Smart Triage action hub; keep the legacy strip strictly
   // when Codex-managed MCP items require dedicated per-server permanent-mute controls.
   const hasCodexMcp = tri.autoItems.some((item) => item && item.kind === 'fix' && typeof item.muteId === 'string')
   const autoNode = hasCodexMcp ? renderAutoTier(tri, dismissedCount) : ''
@@ -2756,7 +2756,7 @@ function renderFindings(snap) {
         )
         : ''
     replaceContent(listEl, element('div', { class: 'nominal-ribbon' },
-      element('span', {}, element('strong', {}, '✦'), ' ', dict.nominalLine),
+      element('span', { class: 'st-nominal-left' }, element('span', { class: 'st-nominal-ico', 'aria-hidden': 'true' }, uiIcon('check')), dict.nominalLine),
       restoreBtn,
     ))
     return
@@ -4935,8 +4935,8 @@ function renderFeedbackDialogLabels() {
       element('div', { class: 'fb-meta-chips mono' },
         element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaVersion}: v${meta.version}`),
         element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaLang}: ${meta.lang}`),
-        element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaTheme}: ${meta.theme}`),
         element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaOs}: ${meta.os}`),
+        element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaTheme}: ${meta.theme}`),
         element('span', { class: 'fb-meta-chip' }, `${dict.fbMetaErr}: ${meta.errorCode}`),
       ),
     )
