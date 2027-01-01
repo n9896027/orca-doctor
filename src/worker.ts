@@ -352,7 +352,44 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
 export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | 'fixAction'>): boolean {
   const act = String(f.fixAction || '')
   if (isCodexManagedMcpFinding(f)) return true
-  return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:') || act.startsWith('move_automation_runs_in:')))
+  return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:') || act.startsWith('move_automation_runs_in:') || act.startsWith('move_group_automations:')))
+}
+
+const GROUP_AUTOMATION_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+const MAX_BATCH_GROUP_AUTOMATION_MOVES = 20
+
+/** Verify that a batch/single group-schedule move action only targets IDs observed in current groupBloat findings. */
+export function isAllowedGroupAutomationMoveAction(
+  action: string,
+  findings: readonly DoctorFinding[] | undefined,
+): boolean {
+  if (!action || !Array.isArray(findings) || !findings.length) return false
+  let target = ''
+  if (action.startsWith('move_group_automations:')) {
+    target = action.slice('move_group_automations:'.length)
+  } else if (action.startsWith('move_automation_runs_in:')) {
+    target = action.slice('move_automation_runs_in:'.length)
+  } else {
+    return false
+  }
+  if (!target || target !== target.trim()) return false
+  const ids = action.startsWith('move_group_automations:') ? target.split(',') : [target]
+  if (!ids.length || ids.length > MAX_BATCH_GROUP_AUTOMATION_MOVES) return false
+  const seen = new Set<string>()
+  const allowedIds = new Set<string>()
+  for (const f of findings) {
+    for (const a of f.groupBloat?.automations || []) {
+      if (typeof a?.id === 'string' && GROUP_AUTOMATION_UUID_RE.test(a.id)) {
+        allowedIds.add(a.id)
+      }
+    }
+  }
+  if (!allowedIds.size) return false
+  for (const id of ids) {
+    if (!GROUP_AUTOMATION_UUID_RE.test(id) || seen.has(id) || !allowedIds.has(id)) return false
+    seen.add(id)
+  }
+  return true
 }
 
 export const CODEX_MCP_FIX_PREFIX = 'tighten_codex_global_mcp:'
@@ -1716,7 +1753,9 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
     const sourceFindings = rawLatest?.findings ?? latest?.findings ?? []
     const targetFinding = sourceFindings.find((f) => f.fixable && f.fixAction === action) ?? null
-    if (!action || !latest?.findings.some((f) => f.fixable && f.fixAction === action)) {
+    const allowedDirect = Boolean(action && latest?.findings.some((f) => f.fixable && f.fixAction === action))
+    const allowedGroupBatch = isAllowedGroupAutomationMoveAction(action, latest?.findings)
+    if (!action || (!allowedDirect && !allowedGroupBatch)) {
       return {
         ok: false,
         action: '',
@@ -1726,9 +1765,10 @@ export function avvia(orca: OrcaWorkerApi, deps: DoctorDeps = {}): void {
     }
     fixLock = true
     try {
+      const fixTimeoutMs = action.startsWith('move_group_automations:') ? 45000 : 20000
       const fixRes = await runCli(
         ['python3', '-B', scriptPath, 'fix', '--action', action, '--lang', lang, '--json'],
-        20000,
+        fixTimeoutMs,
       )
       let parsed: { ok?: boolean; action?: string; message?: string } = {}
       try {

@@ -67,6 +67,8 @@ let laterTierUserPref = null
 let lastRenderedLaterOpen = false
 let lastAutoSlimPreview = null
 let lastAutoSlimRefreshAt = 0
+let gbSmartBusy = false
+let gbSmartFeedback = null
 
 function applySkin(skin) {
   currentSkin = normalizeSkin(skin)
@@ -159,17 +161,26 @@ const I18N = {
     openCleanTabOk: '已按相同配置新建对话并收起该提醒。',
     fixFailedHint: (m) => `操作失败：${m}`,
     groupCount: (n) => `${n} 项`,
-    groupBloatDeckTitle: 'Bot 群聊会话过大',
-    groupBloatDeckMeta: (rooms, errSeats, warnSeats) => {
-      const parts = []
-      if (rooms > 1) parts.push(`${rooms} 个群`)
-      if (errSeats > 0) parts.push(`严重 ${errSeats} 席`)
-      if (warnSeats > 0) parts.push(`偏高 ${warnSeats} 席`)
-      return parts.join(' · ')
-    },
-    groupBloatBanLead: '别移出单个 Bot · 移出会将工具记录冻结进群消息，撑爆手机首屏（上限约 4.10 MB）',
-    groupBloatBanPathWithAuto: '安全路径：迁走群内定时 → 建新群拉同批 Bot → 整组删旧群',
-    groupBloatBanPathNoAuto: '安全路径：建新群拉同批 Bot → 新群验证正常 → 整组删旧群',
+    groupBloatDeckTitle: (n) => (n > 1 ? `${n} 个群聊快撑爆手机端` : '群聊会话过大'),
+    groupBloatDeckCount: (n) => `${n} 个群`,
+    groupBloatSubtitle: '别单独移出成员（会卡死手机端），建新群替换即可',
+    groupBloatRowNeedMove: (n) => `需先迁 ${n} 个定时，再换新群`,
+    groupBloatRowReadyErr: (n) => `${n} 席严重，可直接换新群`,
+    groupBloatRowReadyWarn: (n) => `${n} 席偏高，可直接换新群`,
+    groupBloatRowSafe: (n) => `${n} 席偏高，可安全刷新或换群`,
+    groupBloatSmartMoveCopyBtn: '一键迁定时并复制换群名单',
+    groupBloatSmartMovingBtn: '迁定时中…',
+    groupBloatCopySwapBtn: '复制换群名单',
+    groupBloatCopyOneSwapBtn: '复制此群名单',
+    groupBloatHandoffBtn: '交给 Bot 跟进',
+    groupBloatHandoffBusyBtn: '发送中…',
+    groupBloatHandoffSentBtn: '已交 Bot',
+    groupBloatHandoffOpenBtn: '查看跟进 ↗',
+    groupBloatDetailsToggle: '查看细节',
+    groupBloatMoveCopiedOk: (n) => `已安全迁走 ${n} 个定时，换群名单已复制 — 建新群拉人后整组删旧群`,
+    groupBloatMoveManualCopyOk: (n) => `已安全迁走 ${n} 个定时，请从上方文本框复制换群名单`,
+    groupBloatCopiedSwapHint: '已复制 · 建新群后整组删旧群',
+    groupBloatCopiedOneHint: (name) => `已复制「${name}」换群名单`,
     groupBloatSeatErr: (n) => `严重 ${n} 席`,
     groupBloatSeatWarn: (n) => `偏高 ${n} 席`,
     groupBloatScreenLabel: '手机首屏',
@@ -180,7 +191,7 @@ const I18N = {
     groupBloatScreen: (cur, proj) => `手机首屏 ${cur} → 移出后约 ${proj}`,
     groupBloatItems: (n) => `${n} 条`,
     groupBloatToolPct: (p) => `工具 ${p}%`,
-    groupBloatAutoMineTitle: (n) => `群内定时暗雷 · ${n} 条`,
+    groupBloatAutoMineTitle: (n) => `群内定时 · ${n} 条`,
     groupBloatAutoMineHint: () => '删旧群会断流；只改绑新群 7 天后仍复发，请先迁至新会话',
     groupBloatAutoMine: (names) => `群内定时暗雷 ${names} —— 直接删旧群会断流；只改绑新群 7 天后仍会复发，需先迁移`,
     groupBloatAutoNone: '0 群内定时 · 成员直接在群座位执行重工具堆积',
@@ -443,17 +454,32 @@ const I18N = {
     openCleanTabOk: 'Opened a clean matching tab and dismissed this alert.',
     fixFailedHint: (m) => `Action failed: ${m}`,
     groupCount: (n) => `${n} items`,
-    groupBloatDeckTitle: 'Oversized Bot Group Sessions',
-    groupBloatDeckMeta: (rooms, errSeats, warnSeats) => {
-      const parts = []
-      if (rooms > 1) parts.push(`${rooms} rooms`)
-      if (errSeats > 0) parts.push(`${errSeats} critical`)
-      if (warnSeats > 0) parts.push(`${warnSeats} high`)
-      return parts.join(' · ')
-    },
-    groupBloatBanLead: 'Do not remove a single bot · Removal freezes tool logs into group messages and overflows Mobile (~4.10 MB limit)',
-    groupBloatBanPathWithAuto: 'Safe path: move in-group schedules first → create a new group with the same bots → delete the old group',
-    groupBloatBanPathNoAuto: 'Safe path: create a new group with the same bots → verify replies → delete the old group',
+    groupBloatDeckTitle: (n) => (n > 1 ? `${n} group chats risk freezing Mobile` : 'Group chat session too large'),
+    groupBloatDeckCount: (n) => `${n} rooms`,
+    groupBloatSubtitle: "Don't remove single bots (it freezes Mobile) — create a new group instead.",
+    groupBloatRowNeedMove: (n) => (n === 1 ? 'Move 1 schedule first, then swap' : `Move ${n} schedules first, then swap`),
+    groupBloatRowReadyErr: (n) => `${n} critical · ready to swap`,
+    groupBloatRowReadyWarn: (n) => `${n} bloated · ready to swap`,
+    groupBloatRowSafe: (n) => `${n} bloated · safe to reset or swap`,
+    groupBloatSmartMoveCopyBtn: 'Move schedules & copy swap list',
+    groupBloatSmartMovingBtn: 'Moving…',
+    groupBloatCopySwapBtn: 'Copy swap list',
+    groupBloatCopyOneSwapBtn: 'Copy room list',
+    groupBloatHandoffBtn: 'Hand off to Bot',
+    groupBloatHandoffBusyBtn: 'Sending…',
+    groupBloatHandoffSentBtn: 'Handed off',
+    groupBloatHandoffOpenBtn: 'Open thread ↗',
+    groupBloatDetailsToggle: 'View details',
+    groupBloatMoveCopiedOk: (n) =>
+      n === 1
+        ? 'Moved 1 schedule and copied swap list — create the new group, then delete the old one'
+        : `Moved ${n} schedules and copied swap list — create the new group, then delete the old one`,
+    groupBloatMoveManualCopyOk: (n) =>
+      n === 1
+        ? 'Moved 1 schedule. Copy the swap list from the box above.'
+        : `Moved ${n} schedules. Copy the swap list from the box above.`,
+    groupBloatCopiedSwapHint: 'Copied · create new group, then delete old one',
+    groupBloatCopiedOneHint: (name) => `Copied swap list for "${name}"`,
     groupBloatSeatErr: (n) => `${n} critical`,
     groupBloatSeatWarn: (n) => `${n} high`,
     groupBloatScreenLabel: 'Mobile screen',
@@ -1474,7 +1500,7 @@ function getConsultedRecord(snap, findingId) {
 function isManualPerItemAction(action) {
   const act = String(action || '')
   return act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:') ||
-    act.startsWith('move_automation_runs_in:')
+    act.startsWith('move_automation_runs_in:') || act.startsWith('move_group_automations:')
 }
 
 function isBatchAutoFixable(f) {
@@ -1730,27 +1756,91 @@ function renderAutoTier(tri, dismissedCount) {
 
 const GROUP_MOBILE_LIMIT_KB = 4096
 
-function renderGroupBloatCopyButtons(g) {
-  const dict = t()
-  const cmds = copyCommandsOf(g)
-  if (!cmds.length) return []
-  const ordered = [...cmds].sort((a, b) => {
-    const aMove = String(a.id || '').endsWith(':move-schedules') ? 0 : 1
-    const bMove = String(b.id || '').endsWith(':move-schedules') ? 0 : 1
-    return aMove - bMove
-  })
-  return ordered.map((cmd) => {
-    const isMoveAll = String(cmd.id || '').endsWith(':move-schedules')
-    const fullLabel = cmd.label || dict.cmdCopied
-    const attrs = {
-      type: 'button',
-      class: isMoveAll ? 'btn btn-primary' : 'btn',
-      'data-copy-cmd': cmd.text,
+function roomMemberNamesOf(f) {
+  const gb = f && f.groupBloat
+  if (!gb) return []
+  if (Array.isArray(gb.memberNames) && gb.memberNames.length) {
+    return gb.memberNames.map((n) => String(n || '').trim()).filter(Boolean)
+  }
+  const seen = new Set()
+  const out = []
+  for (const m of gb.members || []) {
+    const name = String(m?.botName || '').trim()
+    if (name && !seen.has(name)) {
+      seen.add(name)
+      out.push(name)
     }
-    if (cmd.id) attrs['data-copy-id'] = cmd.id
-    if (fullLabel) attrs.title = fullLabel
-    return element('button', attrs, fullLabel)
-  })
+  }
+  return out
+}
+
+function buildGroupSwapListText(rooms, { includeSchedules = true } = {}) {
+  const isEn = currentLang === 'en'
+  const sep = isEn ? ', ' : '、'
+  const blocks = []
+  for (const item of rooms || []) {
+    const f = item?.lead || item
+    const gb = f && f.groupBloat
+    if (!gb) continue
+    const roomTag = gb.threadName ? `${gb.groupName} / ${gb.threadName}` : String(gb.groupName || '')
+    const names = roomMemberNamesOf(f)
+    const count = names.length || Number(gb.totalMembers) || 0
+    const lines = []
+    if (isEn) {
+      const botWord = count === 1 ? 'bot' : 'bots'
+      lines.push(`[${roomTag}] New group (${count} ${botWord}): ${names.join(sep)}`)
+    } else {
+      lines.push(`【${roomTag}】新建群拉 ${count} 人：${names.join(sep)}`)
+    }
+    const autos = Array.isArray(gb.automations) ? gb.automations : []
+    if (includeSchedules && autos.length) {
+      if (isEn) {
+        lines.push(autos.length === 1 ? 'Move schedule first (1):' : `Move schedules first (${autos.length}):`)
+        for (const a of autos) {
+          lines.push(`  · ${a.name} (${a.shortId}) → orca automations edit ${a.id} --runs-in new`)
+        }
+      } else {
+        lines.push(`需先迁定时（${autos.length}）：`)
+        for (const a of autos) {
+          lines.push(`  · ${a.name}（${a.shortId}）→ orca automations edit ${a.id} --runs-in new`)
+        }
+      }
+    }
+    blocks.push(lines.join('\n'))
+  }
+  return blocks.join('\n')
+}
+
+function collectRoomAutomations(rooms) {
+  const seen = new Set()
+  const out = []
+  for (const r of rooms || []) {
+    const f = r?.lead || r
+    for (const a of f?.groupBloat?.automations || []) {
+      const id = String(a?.id || '').trim()
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      out.push(a)
+    }
+  }
+  return out
+}
+
+function buildMoveAutomationsAction(autos) {
+  if (!autos || !autos.length) return ''
+  if (autos.length === 1) return `move_automation_runs_in:${autos[0].id}`
+  return `move_group_automations:${autos.map((a) => a.id).join(',')}`
+}
+
+function groupRoomRowSummaryText(f, dict) {
+  const gb = f && f.groupBloat
+  if (!gb) return ''
+  const autos = Array.isArray(gb.automations) ? gb.automations : []
+  if (autos.length) return dict.groupBloatRowNeedMove(autos.length)
+  const flagged = Number(gb.flaggedCount) || (Array.isArray(gb.members) ? gb.members.length : 0)
+  if (f.freezeCheck?.state === 'safe') return dict.groupBloatRowSafe(flagged)
+  if (Number(gb.errorCount) > 0 || f.severity === 'error') return dict.groupBloatRowReadyErr(flagged)
+  return dict.groupBloatRowReadyWarn(flagged)
 }
 
 function renderGroupBloatScreenBar(f) {
@@ -1783,12 +1873,11 @@ function renderGroupBloatScreenBar(f) {
   )
 }
 
-function renderGroupBloatRoomCard(g, snap, { inDeck = false } = {}) {
+function renderGroupBloatDetailRoom(g, snap) {
   const dict = t()
   const f = g.lead
   const gb = f && f.groupBloat
   if (!gb || !Array.isArray(gb.members) || !gb.members.length) return ''
-  const isOpen = openMoreKeys.has(g.key)
   const isErrRoom = Number(gb.errorCount) > 0 || f.severity === 'error'
   const seatPills = [
     Number(gb.errorCount) > 0
@@ -1799,13 +1888,23 @@ function renderGroupBloatRoomCard(g, snap, { inDeck = false } = {}) {
       : '',
   ].filter(Boolean)
 
-  const roomHead = element('div', { class: 'gb-room-head' },
+  const singleSwapText = buildGroupSwapListText([g], { includeSchedules: true })
+  const roomHead = element('div', { class: 'gb-detail-head' },
     element('div', { class: 'gb-room-title-group' },
       element('h4', { class: 'gb-room-name' }, gb.groupName || f.title),
       gb.threadName ? element('span', { class: 'gb-thread-tag' }, `/ ${gb.threadName}`) : '',
       seatPills.length ? element('span', { class: 'gb-seat-pills' }, seatPills) : '',
     ),
-    renderDismissButton(g),
+    element('div', { class: 'gb-detail-head-actions' },
+      element('button', {
+        type: 'button',
+        class: 'btn btn-compact gb-copy-one-btn',
+        'data-gb-copy-one': singleSwapText,
+        'data-gb-room-name': gb.groupName || '',
+        'data-copy-id': `${f.id}:swap-list`,
+      }, dict.groupBloatCopyOneSwapBtn),
+      renderDismissButton(g),
+    ),
   )
 
   const screenBar = renderGroupBloatScreenBar(f)
@@ -1858,65 +1957,190 @@ function renderGroupBloatRoomCard(g, snap, { inDeck = false } = {}) {
       element('span', { class: 'gb-schedule-zero-txt' }, dict.groupBloatAutoNone),
     )
 
-  const softHint = !inDeck && f.hint && f.freezeCheck?.state !== 'unsafe'
-    ? element('p', { class: 'gb-soft-hint' }, f.hint)
+  const evidenceFold = f.evidence
+    ? element('details', { class: 'finding-evidence-fold gb-evidence-fold' },
+      element('summary', {}, dict.evidenceTitle),
+      element('p', { class: 'finding-evidence' }, f.evidence),
+    )
     : ''
 
-  const fixBtn = f.fixable && f.fixAction ? renderFixButton(f) : ''
-  const copyBtns = renderGroupBloatCopyButtons(g)
-  const moreToggle = element('button', {
-    type: 'button',
-    class: 'tri-more-btn is-gb-more',
-    'data-toggle-more': g.key,
-    'aria-expanded': isOpen ? 'true' : 'false',
-  }, dict.more)
-
-  const actionRow = element('div', { class: 'tri-action-row gb-room-actions' },
-    element('div', { class: 'tri-quick-actions group-bloat-actions' }, fixBtn, ...copyBtns),
-    moreToggle,
-  )
-
   return element('section', {
-    class: `gb-room-card ${isErrRoom ? 'is-err' : 'is-warn'}${inDeck ? ' is-in-deck' : ' is-standalone'}`,
-    'data-dim': f.dimension || '',
+    class: `gb-detail-room ${isErrRoom ? 'is-err' : 'is-warn'}`,
     'data-finding-id': f.id || '',
   },
     roomHead,
     screenBar,
     members,
     scheduleBox,
-    softHint,
-    actionRow,
-    renderFixFailHint(f),
-    renderDetails(g, snap, dict.more, isOpen, true),
+    evidenceFold,
+  )
+}
+
+function renderGroupBloatHandoffButton(rooms, snap) {
+  const dict = t()
+  const lead = rooms[0]?.lead
+  if (!lead) return ''
+  const isConsulting = consultingFindings.has(lead.id)
+  const consulted = getConsultedRecord(snap, lead.id)
+  if (isConsulting) {
+    return element('button', { type: 'button', class: 'btn gb-secondary-btn', disabled: true }, dict.groupBloatHandoffBusyBtn)
+  }
+  if (consulted && consulted.chatId) {
+    const botName = consulted.targetBot || 'bot'
+    const isOpening = openingConsultChatId === consulted.chatId
+    return element('button', {
+      type: 'button',
+      class: 'btn gb-secondary-btn',
+      'data-open-consult-bot': botName,
+      'data-open-consult-chat': consulted.chatId,
+      disabled: isOpening,
+    }, isOpening ? dict.openingConsultChatBtn : dict.groupBloatHandoffOpenBtn)
+  }
+  if (consulted) {
+    return element('button', {
+      type: 'button',
+      class: 'btn gb-secondary-btn',
+      'data-gb-handoff': lead.id,
+      title: consulted.subject || dict.groupBloatHandoffSentBtn,
+    }, dict.groupBloatHandoffSentBtn)
+  }
+  return element('button', {
+    type: 'button',
+    class: 'btn gb-secondary-btn',
+    'data-gb-handoff': lead.id,
+  }, dict.groupBloatHandoffBtn)
+}
+
+function renderGroupBloatSmartCard(rooms, snap, { key, isUnsafeDeck = true } = {}) {
+  const dict = t()
+  if (!rooms || !rooms.length) return ''
+  const cardKey = key || rooms[0].key || 'group-chat-bloat-freeze-deck'
+  const isOpen = openMoreKeys.has(cardKey)
+  const allIds = rooms.flatMap((r) => r.items.filter(isDismissibleFinding).map((f) => f.id))
+  const allAutos = collectRoomAutomations(rooms)
+  const hasSchedules = allAutos.length > 0
+  const moveAction = buildMoveAutomationsAction(allAutos)
+  const cleanSwapText = buildGroupSwapListText(rooms, { includeSchedules: false })
+  const currentSwapText = buildGroupSwapListText(rooms, { includeSchedules: true })
+  const isMoving = gbSmartBusy || (moveAction && fixingActions.has(moveAction))
+
+  const head = element('div', { class: 'gb-head' },
+    element('h3', { class: 'tri-title gb-title' }, dict.groupBloatDeckTitle(rooms.length)),
+    element('div', { class: 'gb-head-right' },
+      allIds.length
+        ? element('button', {
+          type: 'button',
+          class: 'btn btn-ghost gb-dismiss-btn',
+          'data-dismiss-ids': allIds.join(','),
+          disabled: dismissBusy,
+        }, rooms.length > 1 ? dict.dismissAllBtn : dict.dismissBtn)
+        : '',
+    ),
+  )
+
+  const subtitleText = isUnsafeDeck
+    ? dict.groupBloatSubtitle
+    : (rooms[0].lead?.hint || dict.groupBloatSubtitle)
+  const subtitle = element('p', { class: 'gb-subtitle' }, subtitleText)
+
+  const summaryList = element('ul', { class: 'gb-summary-list' },
+    rooms.map((r) => {
+      const f = r.lead
+      const gb = f.groupBloat
+      const isErr = Number(gb.errorCount) > 0 || f.severity === 'error'
+      const hasAuto = Array.isArray(gb.automations) && gb.automations.length > 0
+      const label = gb.threadName ? `${gb.groupName} / ${gb.threadName}` : gb.groupName
+      return element('li', { class: `gb-summary-row${isErr ? ' is-err' : ' is-warn'}` },
+        element('button', {
+          type: 'button',
+          class: 'gb-summary-btn',
+          'data-gb-toggle-details': cardKey,
+          'aria-expanded': isOpen ? 'true' : 'false',
+        },
+          element('span', { class: 'gb-summary-left' },
+            element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
+            element('span', { class: 'gb-summary-name' }, label),
+          ),
+          element('span', { class: `gb-summary-status${hasAuto ? ' is-mine' : ' is-ready'}` },
+            groupRoomRowSummaryText(f, dict),
+          ),
+        ),
+      )
+    }),
+  )
+
+  const primaryBtn = hasSchedules
+    ? element('button', {
+      type: 'button',
+      class: 'btn btn-primary gb-primary-btn',
+      'data-gb-move-copy': moveAction,
+      'data-gb-swap-text': cleanSwapText,
+      'data-gb-auto-count': String(allAutos.length),
+      disabled: isMoving,
+    }, isMoving ? dict.groupBloatSmartMovingBtn : dict.groupBloatSmartMoveCopyBtn)
+    : element('button', {
+      type: 'button',
+      class: 'btn btn-primary gb-primary-btn',
+      'data-gb-copy-swap': cleanSwapText,
+      'data-gb-deck-copy': '1',
+    }, dict.groupBloatCopySwapBtn)
+
+  const secondaryBtn = hasSchedules
+    ? element('button', {
+      type: 'button',
+      class: 'btn gb-secondary-btn',
+      'data-gb-copy-swap': currentSwapText,
+      'data-gb-deck-copy': '1',
+    }, dict.groupBloatCopySwapBtn)
+    : renderGroupBloatHandoffButton(rooms, snap)
+
+  const detailsBtn = element('button', {
+    type: 'button',
+    class: 'tri-more-btn is-gb-more',
+    'data-gb-toggle-details': cardKey,
+    'aria-expanded': isOpen ? 'true' : 'false',
+  }, dict.groupBloatDetailsToggle)
+
+  const actionBar = element('div', { class: 'gb-action-bar' },
+    primaryBtn,
+    element('div', { class: 'gb-action-subrow' },
+      secondaryBtn,
+      detailsBtn,
+    ),
+  )
+
+  const feedbackNode = gbSmartFeedback && gbSmartFeedback.key === cardKey && gbSmartFeedback.text
+    ? element('p', { class: `gb-inline-feedback is-${gbSmartFeedback.tone || 'ok'}`, role: 'status' }, gbSmartFeedback.text)
+    : ''
+
+  const drawer = element('details', {
+    class: 'gb-details-drawer',
+    'data-more-key': cardKey,
+    open: isOpen,
+  },
+    element('summary', { class: 'sr-only' }, dict.groupBloatDetailsToggle),
+    element('div', { class: 'gb-detail-rooms' },
+      rooms.map((r) => renderGroupBloatDetailRoom(r, snap)),
+    ),
+  )
+
+  const hasErr = rooms.some((r) => r.severity === 'error' || Number(r.lead?.groupBloat?.errorCount) > 0)
+  return element('article', {
+    class: `tri-card is-you gb-deck${hasErr ? '' : ' is-warn-deck'}${isUnsafeDeck ? '' : ' is-later-deck'}`,
+    'data-dim': rooms[0].lead?.dimension || 'home_chat_bloat',
+    'data-gb-state': hasSchedules ? 'move-first' : 'ready-to-swap',
+  },
+    head,
+    subtitle,
+    summaryList,
+    actionBar,
+    feedbackNode,
+    drawer,
   )
 }
 
 function renderGroupBloatFreezeDeck(deck, snap) {
-  const dict = t()
-  const rooms = deck.rooms || []
-  const errSeats = rooms.reduce((sum, r) => sum + (Number(r.lead?.groupBloat?.errorCount) || 0), 0)
-  const warnSeats = rooms.reduce((sum, r) => sum + (Number(r.lead?.groupBloat?.warningCount) || 0), 0)
-  const anyHasAuto = rooms.some((r) => Array.isArray(r.lead?.groupBloat?.automations) && r.lead.groupBloat.automations.length > 0)
-  const metaText = dict.groupBloatDeckMeta(rooms.length, errSeats, warnSeats)
-  const banPath = anyHasAuto ? dict.groupBloatBanPathWithAuto : dict.groupBloatBanPathNoAuto
-
-  return element('article', {
-    class: `tri-card is-you gb-deck${deck.severity === 'warning' ? ' is-warn-deck' : ''}`,
-    'data-dim': deck.lead?.dimension || 'home_chat_bloat',
-  },
-    element('div', { class: 'gb-deck-head' },
-      element('h3', { class: 'tri-title' }, dict.groupBloatDeckTitle),
-      metaText ? element('span', { class: 'gb-deck-meta' }, metaText) : '',
-    ),
-    element('div', { class: 'tri-hint is-ban gb-ban-banner', role: 'note' },
-      element('p', { class: 'gb-ban-lead' }, dict.groupBloatBanLead),
-      element('p', { class: 'gb-ban-path' }, banPath),
-    ),
-    element('div', { class: 'gb-room-stack' },
-      rooms.map((r) => renderGroupBloatRoomCard(r, snap, { inDeck: true })),
-    ),
-  )
+  return renderGroupBloatSmartCard(deck.rooms || [], snap, { key: deck.key, isUnsafeDeck: true })
 }
 
 function renderRows(g, maxRows) {
@@ -2065,9 +2289,7 @@ function renderYouCard(g, snap) {
     return renderGroupBloatFreezeDeck(g, snap)
   }
   if (g.items.length === 1 && g.lead?.groupBloat) {
-    return element('article', { class: 'tri-card is-you gb-single-shell', 'data-dim': g.lead.dimension || '' },
-      renderGroupBloatRoomCard(g, snap, { inDeck: false }),
-    )
+    return renderGroupBloatSmartCard([g], snap, { key: g.key, isUnsafeDeck: g.lead?.freezeCheck?.state === 'unsafe' })
   }
   const dict = t()
   const isOpen = openMoreKeys.has(g.key)
@@ -2117,7 +2339,7 @@ function renderLaterTier(tri, snap) {
     .map((g) => {
       if (g.items.length === 1 && g.lead?.groupBloat) {
         return element('div', { class: 'tri-later-item is-gb-later', 'data-dim': g.lead.dimension || '' },
-          renderGroupBloatRoomCard(g, snap, { inDeck: false }),
+          renderGroupBloatSmartCard([g], snap, { key: g.key, isUnsafeDeck: false }),
         )
       }
       const isOpen = openMoreKeys.has(g.key)
@@ -4050,6 +4272,69 @@ async function doConsult(symptom, findingId, options = {}) {
   }
 }
 
+async function doGroupBloatSmartMoveAndCopy(action, cleanSwapText, autoCount, cardKey, triggerBtn) {
+  if (!action || gbSmartBusy || fixingActions.has(action) || !api?.plugin) return
+  const dict = t()
+  gbSmartBusy = true
+  fixingActions.add(action)
+  gbSmartFeedback = null
+  if (snapshot) renderFindings(snapshot)
+  try {
+    const res = await api.plugin.request('doctor.fix', { action })
+    if (res?.ok) {
+      const movedCount = Math.max(1, Number(autoCount) || 1)
+      let copied = false
+      if (cleanSwapText) {
+        copied = await copyQuiet(
+          cleanSwapText,
+          dict.groupBloatMoveCopiedOk(movedCount),
+          { triggerBtn, copyId: `${cardKey}:swap-list` },
+        )
+      }
+      gbSmartFeedback = {
+        key: cardKey,
+        tone: 'ok',
+        text: copied ? dict.groupBloatMoveCopiedOk(movedCount) : dict.groupBloatMoveManualCopyOk(movedCount),
+      }
+      if (res.snapshot) {
+        renderAll(res.snapshot)
+      } else if (snapshot) {
+        renderFindings(snapshot)
+      }
+      if (copied) showBanner('ok', gbSmartFeedback.text)
+    } else {
+      const msg = res?.message || dict.fixErrDefault
+      gbSmartFeedback = { key: cardKey, tone: 'err', text: msg }
+      if (res?.snapshot) {
+        renderAll(res.snapshot)
+      } else if (snapshot) {
+        renderFindings(snapshot)
+      }
+      showBanner('err', msg)
+    }
+  } catch (err) {
+    const msg = err?.message || String(err)
+    gbSmartFeedback = { key: cardKey, tone: 'err', text: dict.fixCallErr(msg) }
+    if (snapshot) renderFindings(snapshot)
+    showBanner('err', dict.fixCallErr(msg))
+  } finally {
+    gbSmartBusy = false
+    fixingActions.delete(action)
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
+async function doGroupBloatCopySwap(text, cardKey, triggerBtn, okMsg) {
+  if (!text) return
+  const dict = t()
+  const msg = okMsg || dict.groupBloatCopiedSwapHint
+  const copied = await copyQuiet(text, msg, { triggerBtn, copyId: `${cardKey}:swap-list` })
+  if (copied && cardKey) {
+    gbSmartFeedback = { key: cardKey, tone: 'ok', text: msg }
+    if (snapshot) renderFindings(snapshot)
+  }
+}
+
 async function doOpenConsultChat(targetBot, chatId) {
   if (!targetBot || !chatId || openingConsultChatId || !api?.plugin) return
   openingConsultChatId = chatId
@@ -4285,6 +4570,68 @@ $('findingsBody')?.addEventListener('click', (e) => {
   const restoreBtn = e.target.closest('[data-restore-dismissed]')
   if (restoreBtn) {
     void doRestoreDismissed()
+    return
+  }
+  const gbToggleBtn = e.target.closest('[data-gb-toggle-details]')
+  if (gbToggleBtn && gbToggleBtn.dataset.gbToggleDetails) {
+    const key = gbToggleBtn.dataset.gbToggleDetails
+    const willOpen = !openMoreKeys.has(key)
+    if (willOpen) openMoreKeys.add(key)
+    else openMoreKeys.delete(key)
+    const card = gbToggleBtn.closest('.gb-deck')
+    if (card) {
+      for (const ctrl of card.querySelectorAll(`[data-gb-toggle-details="${key}"]`)) {
+        ctrl.setAttribute('aria-expanded', willOpen ? 'true' : 'false')
+      }
+      const drawer = card.querySelector('details.gb-details-drawer')
+      if (drawer) drawer.open = willOpen
+    }
+    return
+  }
+  const gbMoveBtn = e.target.closest('[data-gb-move-copy]')
+  if (gbMoveBtn && gbMoveBtn.dataset.gbMoveCopy) {
+    const card = gbMoveBtn.closest('.gb-deck')
+    const drawer = card?.querySelector('details.gb-details-drawer')
+    const cardKey = drawer?.dataset.moreKey || 'group-chat-bloat-freeze-deck'
+    void doGroupBloatSmartMoveAndCopy(
+      gbMoveBtn.dataset.gbMoveCopy,
+      gbMoveBtn.dataset.gbSwapText || '',
+      Number(gbMoveBtn.dataset.gbAutoCount) || 1,
+      cardKey,
+      gbMoveBtn,
+    )
+    return
+  }
+  const gbCopySwapBtn = e.target.closest('[data-gb-copy-swap]')
+  if (gbCopySwapBtn && gbCopySwapBtn.dataset.gbCopySwap) {
+    const card = gbCopySwapBtn.closest('.gb-deck')
+    const drawer = card?.querySelector('details.gb-details-drawer')
+    const cardKey = drawer?.dataset.moreKey || 'group-chat-bloat-freeze-deck'
+    void doGroupBloatCopySwap(gbCopySwapBtn.dataset.gbCopySwap, cardKey, gbCopySwapBtn)
+    return
+  }
+  const gbCopyOneBtn = e.target.closest('[data-gb-copy-one]')
+  if (gbCopyOneBtn && gbCopyOneBtn.dataset.gbCopyOne) {
+    const roomName = gbCopyOneBtn.dataset.gbRoomName || ''
+    const okMsg = roomName ? t().groupBloatCopiedOneHint(roomName) : t().groupBloatCopiedSwapHint
+    void copyQuiet(gbCopyOneBtn.dataset.gbCopyOne, okMsg, {
+      triggerBtn: gbCopyOneBtn,
+      copyId: gbCopyOneBtn.dataset.copyId || '',
+    })
+    return
+  }
+  const gbHandoffBtn = e.target.closest('[data-gb-handoff]')
+  if (gbHandoffBtn && gbHandoffBtn.dataset.gbHandoff && snapshot) {
+    const fid = gbHandoffBtn.dataset.gbHandoff
+    const groupFindingsList = (snapshot.findings || []).filter((x) => x && x.groupBloat)
+    const lead = groupFindingsList.find((x) => x.id === fid) || groupFindingsList[0]
+    if (lead) {
+      const swapSummary = buildGroupSwapListText(groupFindingsList.length > 1 ? groupFindingsList : [lead], { includeSchedules: true })
+      const prefix = currentLang === 'en'
+        ? 'Help coordinate replacing these oversized group chats (do not remove single bots):'
+        : '请协助跟进以下膨胀群聊的新群替换（请勿单独移出成员）：'
+      void doConsult(`${prefix}\n${swapSummary}`, lead.id)
+    }
     return
   }
   const toggleMoreBtn = e.target.closest('[data-toggle-more]')

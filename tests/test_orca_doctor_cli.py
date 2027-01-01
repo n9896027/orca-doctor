@@ -1602,6 +1602,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(gb["scope"], "group")
             self.assertEqual(gb["flaggedCount"], 2)
             self.assertEqual(gb["totalMembers"], 2)
+            self.assertEqual(gb["memberNames"], ["AlphaBot", "BetaBot"])
             self.assertEqual(gb["errorCount"], 1)
             self.assertEqual(gb["warningCount"], 1)
             self.assertEqual(len(gb["members"]), 2)
@@ -1611,9 +1612,8 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(gb["members"][1]["blobPct"], 15)
             self.assertEqual(gb["automations"], [])
             swap = f_err["copyCommands"][0]
-            self.assertEqual(swap["label"], "复制换群清单")
-            self.assertIn("AlphaBot、BetaBot", swap["text"])
-            self.assertIn("1. 新建群组并拉入以上全部成员 Bot", swap["text"])
+            self.assertEqual(swap["label"], "复制换群名单")
+            self.assertEqual(swap["text"], "【Growth Ops】新建群拉 2 人：AlphaBot、BetaBot")
 
             self.assertEqual(f_by_id["group-chat-bloat-grp11111-tth-activ"]["severity"], "warning")
             self.assertEqual(f_by_id["group-chat-bloat-grp22222"]["severity"], "warning")
@@ -2478,9 +2478,9 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(sched["fixAction"], f"move_automation_runs_in:{aid_a}")
             self.assertEqual(sched["fixLabel"], "迁走群内定时")
             self.assertIn(f"迁走群内定时：orca automations edit {aid_a} --runs-in new", "\n".join(sched["steps"]))
+            self.assertIn("【Schedule Room】新建群拉 1 人：ToolBot", sched["copyCommands"][0]["text"])
+            self.assertIn("需先迁定时（1）：", sched["copyCommands"][0]["text"])
             self.assertIn(f"orca automations edit {aid_a} --runs-in new", sched["copyCommands"][0]["text"])
-            self.assertIn("需先解绑群内定时", sched["copyCommands"][0]["text"])
-            self.assertIn("2. 在新群验证收发正常、群内定时已迁到新位置", sched["copyCommands"][0]["text"])
             self.assertNotIn("<id>", "\n".join(sched["steps"]))
             # Tool output share surfaces in the main view (blob is part of the session total)
             self.assertEqual(sched["groupBloat"]["members"][0]["blobPct"], 70)
@@ -2501,18 +2501,19 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertIn(f"orca automations edit {aid_c} --runs-in new", multi_steps)
             self.assertNotIn("<id>", multi_steps)
 
-            # No bound schedule -> explicit zero note, no fix action, and the swap list never mentions schedules
+            # No bound schedule -> explicit zero note, no fix action, and the minimal swap list never mentions schedules
             self.assertIn("0 群内定时", plain["evidence"])
             self.assertEqual(plain["groupBloat"]["automations"], [])
+            self.assertEqual(plain["groupBloat"]["memberNames"], ["HeavyBot"])
             self.assertFalse(plain["fixable"])
             self.assertIsNone(plain["fixAction"])
             plain_swap = plain["copyCommands"][0]["text"]
-            self.assertIn("2. 在新群验证收发正常\n", plain_swap)
+            self.assertEqual(plain_swap, "【Plain Room】新建群拉 1 人：HeavyBot")
             self.assertNotIn("定时", plain_swap)
             self.assertNotIn("迁走群内定时", "\n".join(plain["steps"]))
             plain_swap_en = next(f for f in findings_en if f["groupBloat"]["groupName"] == "Plain Room")["copyCommands"][0]["text"]
-            self.assertIn("2. Verify replies in the new group\n", plain_swap_en)
-            self.assertNotIn("schedules", plain_swap_en)
+            self.assertEqual(plain_swap_en, "[Plain Room] New group (1 bot): HeavyBot")
+            self.assertNotIn("schedule", plain_swap_en.lower())
             sched_en = next(f for f in findings_en if f["groupBloat"]["groupName"] == "Schedule Room")
             self.assertIn("1 in-group schedule:", sched_en["evidence"])
             self.assertNotIn("schedule(s)", sched_en["evidence"])
@@ -2601,6 +2602,92 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("denied", res["message"])
             self.assertIn(f"orca automations edit {aid} --runs-in new", res["message"])
+
+    def test_move_group_automations_batch_fix_guards_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            a1 = "11111111-5981-4d24-87e5-331ed2c950a4"
+            a2 = "22222222-5981-4d24-87e5-331ed2c950a4"
+            a3 = "33333333-5981-4d24-87e5-331ed2c950a4"
+            sid1 = "bot-group-member-aaaa1111-727a-4519-90ee-fff3e98f5e50"
+            sid2 = "bot-group-member-bbbb2222-727a-4519-90ee-fff3e98f5e50"
+
+            # Reject invalid, empty, duplicate, and over-limit targets before calling CLI
+            self.assertFalse(cli.run_fix(paths, "move_group_automations:", lang="en")["ok"])
+            self.assertFalse(cli.run_fix(paths, f"move_group_automations:{a1},bad-id", lang="en")["ok"])
+            self.assertFalse(cli.run_fix(paths, f"move_group_automations:{a1},{a1}", lang="en")["ok"])
+            too_many = ",".join(f"000000{i:02d}-5981-4d24-87e5-331ed2c950a4" for i in range(21))
+            self.assertFalse(cli.run_fix(paths, f"move_group_automations:{too_many}", lang="en")["ok"])
+
+            autos_map = {
+                a1: {"id": a1, "name": "Job One", "enabled": True, "bot": {"runsIn": "chat", "chat": {"sessionId": sid1}}},
+                a2: {"id": a2, "name": "Job Two", "enabled": True, "bot": {"runsIn": "new", "chat": {"sessionId": sid2}}},
+                a3: {"id": a3, "name": "Job Three", "enabled": True, "bot": {"runsIn": "chat", "chat": {"sessionId": sid2}}},
+            }
+
+            def show_map(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                if args[:2] == ["automations", "show"] and "--id" in args:
+                    aid = args[args.index("--id") + 1]
+                    if aid in autos_map:
+                        return True, {"automation": autos_map[aid]}, ""
+                return False, None, "not found"
+
+            # Happy path: moves chat-bound items and skips already-new item idempotently
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_map), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(0, '{"ok": true}', "")) as run_cmd:
+                res = cli.run_fix(paths, f"move_group_automations:{a1},{a2},{a3}", lang="zh")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["movedCount"], 2)
+            self.assertEqual(res["alreadyNewCount"], 1)
+            self.assertEqual(res["movedIds"], [a1, a3])
+            self.assertEqual(run_cmd.call_count, 2)
+            self.assertIn("已安全迁走 2 个群内定时", res["message"])
+
+            # Preflight rejection: one non-group-member automation aborts the entire batch with 0 edits
+            autos_bad = {
+                **autos_map,
+                a3: {"id": a3, "name": "Home Job", "enabled": True, "bot": {"runsIn": "chat", "chat": {"sessionId": "home-chat-9"}}},
+            }
+
+            def show_bad(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                aid = args[args.index("--id") + 1]
+                return True, {"automation": autos_bad[aid]}, ""
+
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_bad), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(0, '{"ok": true}', "")) as run_cmd:
+                res = cli.run_fix(paths, f"move_group_automations:{a1},{a3}", lang="en")
+            self.assertFalse(res["ok"])
+            self.assertEqual(run_cmd.call_count, 0)
+
+            # Partial failure: fail closed immediately on second edit and report progress truthfully
+            autos_three = {
+                a1: {"id": a1, "name": "Job One", "enabled": True, "bot": {"runsIn": "chat", "chat": {"sessionId": sid1}}},
+                a2: {"id": a2, "name": "Job Two", "enabled": True, "bot": {"runsIn": "chat", "chat": {"sessionId": sid2}}},
+                a3: {"id": a3, "name": "Job Three", "enabled": True, "bot": {"runsIn": "chat", "chat": {"sessionId": sid2}}},
+            }
+
+            def show_three(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                aid = args[args.index("--id") + 1]
+                return True, {"automation": autos_three[aid]}, ""
+
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_three), \
+                 mock.patch.object(cli, "_run_cmd", side_effect=[(0, '{"ok": true}', ""), (1, "", "rate limit")]) as run_cmd:
+                res = cli.run_fix(paths, f"move_group_automations:{a1},{a2},{a3}", lang="zh")
+            self.assertFalse(res["ok"])
+            self.assertEqual(run_cmd.call_count, 2)  # stopped before a3
+            self.assertEqual(res["movedCount"], 1)
+            self.assertEqual(res["movedIds"], [a1])
+            self.assertEqual(res["failedId"], a2)
+            self.assertIn("已安全迁移 1 个", res["message"])
+            self.assertIn(f"orca automations edit {a2} --runs-in new", res["message"])
 
     def test_cli_strictly_readonly_for_orca_sqlite(self) -> None:
         src_path = Path(cli.__file__)

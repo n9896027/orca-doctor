@@ -45,6 +45,7 @@ export interface DoctorGroupBloat {
   threadName?: string | null
   flaggedCount: number
   totalMembers: number
+  memberNames?: string[]
   errorCount: number
   warningCount: number
   firstKb?: number | null

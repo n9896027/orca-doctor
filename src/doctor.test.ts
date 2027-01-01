@@ -14,6 +14,7 @@ import {
   deactivate,
   defaultRunClipboardCli,
   HANDOFF_MD_PROMPTS,
+  isAllowedGroupAutomationMoveAction,
   isDismissibleFinding,
   MAX_CLIPBOARD_TEXT_BYTES,
   normalizeCodexMcpHealed,
@@ -1145,7 +1146,7 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
   assert.equal(cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length, sendsBefore)
 })
 
-test('panel renders aggregated group bloat card with member rows, schedule mines and swap list', () => {
+test('panel renders minimal smart group bloat card in default view and keeps full diagnostics inside details drawer', () => {
   const errUnsafeFinding = {
     id: 'group-chat-bloat-grp00001',
     dimension: 'home_chat_bloat',
@@ -1158,8 +1159,8 @@ test('panel renders aggregated group bloat card with member rows, schedule mines
     groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-grp00001',
     groupTitle: 'Bot 群聊会话过大（别移出，会撑爆手机端）',
     summary: '测试群 · 严重 1 席',
-    hint: '别移出单个 Bot：移出会冻结工具快照撑爆手机端首屏。正确做法：先迁走群内定时 → 建新群拉同批 Bot → 整组删旧群。',
-    steps: ['群聊「测试群」：别移出超标成员（严重 1 席）', '迁走群内定时：orca automations edit 05a2b06d-5981-4d24-87e5-331ed2c950a4 --runs-in new'],
+    hint: '别移出单个 Bot：移出会冻结工具快照撑爆手机端首屏。',
+    steps: ['群聊「测试群」：别移出超标成员（严重 1 席）'],
     metric: { currentKb: 4200, limitKb: 3500 },
     freezeCheck: { state: 'unsafe' as const, firstKb: 187, projectedKb: 10650 },
     groupBloat: {
@@ -1167,7 +1168,8 @@ test('panel renders aggregated group bloat card with member rows, schedule mines
       scope: 'group' as const,
       threadName: null,
       flaggedCount: 1,
-      totalMembers: 5,
+      totalMembers: 3,
+      memberNames: ['alpha-bot', 'helper-a', 'helper-b'],
       errorCount: 1,
       warningCount: 0,
       firstKb: 187,
@@ -1178,7 +1180,7 @@ test('panel renders aggregated group bloat card with member rows, schedule mines
       }],
       automations: [{ id: '05a2b06d-5981-4d24-87e5-331ed2c950a4', shortId: '05a2b06d', name: '每日 09:05 早报' }],
     },
-    copyCommands: [{ id: 'group-chat-bloat-grp00001:swap-list', label: '复制换群清单', text: '群「测试群」换群清单\n成员：alpha-bot' }],
+    copyCommands: [{ id: 'group-chat-bloat-grp00001:swap-list', label: '复制换群名单', text: '【测试群】新建群拉 3 人：alpha-bot、helper-a、helper-b' }],
   }
   const warnUnsafeFinding = {
     ...errUnsafeFinding,
@@ -1186,7 +1188,6 @@ test('panel renders aggregated group bloat card with member rows, schedule mines
     severity: 'warning' as const,
     title: '群聊「高频群」成员会话膨胀 · 偏高 2 席',
     summary: '高频群 · 偏高 2 席',
-    hint: '别移出单个 Bot：移出会冻结工具快照撑爆手机端首屏。正确做法：建新群拉同批 Bot → 新群验证正常 → 整组删旧群。',
     groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-grp00002',
     fixable: false,
     fixAction: null,
@@ -1198,7 +1199,8 @@ test('panel renders aggregated group bloat card with member rows, schedule mines
       scope: 'group' as const,
       threadName: null,
       flaggedCount: 2,
-      totalMembers: 8,
+      totalMembers: 4,
+      memberNames: ['delta-pi', 'gamma-bot', 'helper-c', 'helper-d'],
       errorCount: 0,
       warningCount: 2,
       firstKb: 88,
@@ -1215,83 +1217,54 @@ test('panel renders aggregated group bloat card with member rows, schedule mines
       ],
       automations: [],
     },
-    copyCommands: [{ id: 'group-chat-bloat-grp00002:swap-list', label: '复制换群清单', text: '群「高频群」换群清单\n成员：delta-pi、gamma-bot' }],
+    copyCommands: [{ id: 'group-chat-bloat-grp00002:swap-list', label: '复制换群名单', text: '【高频群】新建群拉 4 人：delta-pi、gamma-bot、helper-c、helper-d' }],
   }
-  const warningLaterFinding = {
-    ...errUnsafeFinding,
-    id: 'group-chat-bloat-grp00003',
-    severity: 'warning' as const,
-    title: '群聊「次群」成员会话膨胀 · 偏高 1 席',
-    summary: '次群 · 偏高 1 席',
-    hint: '群设置 → 移出再加回（常用手机端建议新建群组）',
-    groupKey: 'group-chat-bloat:group-chat-bloat-grp00003',
-    groupTitle: 'Bot 群聊会话过大',
-    fixable: true,
-    fixAction: 'move_automation_runs_in:11111111-5981-4d24-87e5-331ed2c950a4',
-    fixLabel: '迁走群内定时',
-    freezeCheck: { state: 'unknown' as const, firstKb: null, projectedKb: null },
-    groupBloat: {
-      ...errUnsafeFinding.groupBloat,
-      groupName: '次群',
-      errorCount: 0,
-      warningCount: 1,
-      firstKb: null,
-      projectedKb: null,
-      members: [{
-        botName: 'beta-bot', agent: 'antigravity', sessionId: 'bot-group-member-demo0004',
-        status: 'warning' as const, kb: 1620, items: 410, blobKb: 194, blobPct: 12, warnKb: 1500, errKb: 3500,
-      }],
-      automations: [{ id: '11111111-5981-4d24-87e5-331ed2c950a4', shortId: '11111111', name: '次群巡检' }],
-    },
-    copyCommands: [{ id: 'group-chat-bloat-grp00003:swap-list', label: '复制换群清单', text: '群「次群」换群清单' }],
-  }
-  const snap = { ...makeSnapshot(), findings: [errUnsafeFinding, warnUnsafeFinding, warningLaterFinding] }
+  const snap = { ...makeSnapshot(), findings: [errUnsafeFinding, warnUnsafeFinding] }
   const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
   runInContext(`snapshot = ${JSON.stringify(snap)}; renderFindings(snapshot)`, ctx)
   const html = els.findingsBody.innerHTML
-  // Exactly ONE shared red ban banner for both freeze-risk rooms, zero duplicate ban copy
-  assert.equal(html.split('tri-hint is-ban').length - 1, 1)
-  assert.equal(html.split('别移出单个 Bot').length - 1, 1)
-  assert.equal(html.split('gb-room-card').length - 1, 3)
-  assert.equal(html.split('group-bloat-members').length - 1, 3)
-  // Structured ratios + true tool shares (including 28% and 12%, not hidden below 30%)
-  assert.ok(html.includes('4.20 / 1.80 MB'))
-  assert.ok(html.includes('工具 70%'))
-  assert.ok(html.includes('1.77 / 1.50 MB'))
-  assert.ok(html.includes('工具 71%'))
-  assert.ok(html.includes('1.10 MB / 800 KB'))
-  assert.ok(html.includes('工具 28%'))
-  assert.ok(html.includes('工具 12%'))
-  // Tabular Mobile first-screen comparisons
-  assert.ok(html.includes('187 KB'))
-  assert.ok(html.includes('10.65 MB'))
-  assert.ok(html.includes('超上限 2.6×'))
-  assert.ok(html.includes('88 KB'))
-  assert.ok(html.includes('6.27 MB'))
-  assert.ok(html.includes('超上限 1.5×'))
-  // Red dark-mine schedule strip vs neutral 0-schedule strip
-  assert.ok(html.includes('每日 09:05 早报'))
-  assert.ok(html.includes('05a2b06d'))
-  assert.equal(html.split('gb-schedule-box is-auto-mine').length - 1, 2)
-  assert.equal(html.split('gb-schedule-box is-zero').length - 1, 1)
-  assert.ok(html.includes('0 群内定时'))
-  // Decimal-MB units only: no mixed MiB presentation on group cards
+  const [surfaceHtml, drawerHtml] = html.split('<details class="gb-details-drawer"')
+  assert.ok(surfaceHtml && drawerHtml)
+  const surfaceText = surfaceHtml.replace(/<[^>]+>/g, ' ')
+  // Default visible surface stays clean & plain-language: zero engineer jargon in main view
+  assert.ok(surfaceText.includes('2 个群聊快撑爆手机端'))
+  assert.ok(surfaceText.includes('别单独移出成员（会卡死手机端），建新群替换即可'))
+  assert.ok(surfaceText.includes('需先迁 1 个定时，再换新群'))
+  assert.ok(surfaceText.includes('2 席偏高，可直接换新群'))
+  assert.ok(surfaceText.includes('全部忽略'))
+  assert.ok(!surfaceText.includes('187 KB'))
+  assert.ok(!surfaceText.includes('10.65 MB'))
+  assert.ok(!surfaceText.includes('05a2b06d'))
+  assert.ok(!surfaceText.includes('工具 70%'))
+  assert.ok(!surfaceText.includes('grok'))
+  assert.ok(!surfaceText.includes('antigravity'))
+  // State A adaptive primary + lightweight secondary + details trigger
+  assert.ok(surfaceHtml.includes('一键迁定时并复制换群名单'))
+  assert.ok(surfaceHtml.includes('data-gb-move-copy="move_automation_runs_in:05a2b06d-5981-4d24-87e5-331ed2c950a4"'))
+  assert.ok(surfaceHtml.includes('复制换群名单'))
+  assert.ok(surfaceHtml.includes('查看细节'))
+  // Full technical evidence stays preserved inside collapsed details drawer
+  assert.ok(drawerHtml.includes('4.20 / 1.80 MB'))
+  assert.ok(drawerHtml.includes('工具 70%'))
+  assert.ok(drawerHtml.includes('1.77 / 1.50 MB'))
+  assert.ok(drawerHtml.includes('工具 71%'))
+  assert.ok(drawerHtml.includes('1.10 MB / 800 KB'))
+  assert.ok(drawerHtml.includes('工具 28%'))
+  assert.ok(drawerHtml.includes('187 KB'))
+  assert.ok(drawerHtml.includes('10.65 MB'))
+  assert.ok(drawerHtml.includes('超上限 2.6×'))
+  assert.ok(drawerHtml.includes('每日 09:05 早报'))
+  assert.ok(drawerHtml.includes('05a2b06d'))
+  assert.ok(drawerHtml.includes('0 群内定时'))
+  assert.ok(drawerHtml.includes('复制此群名单'))
+  assert.ok(drawerHtml.includes('data-dismiss-ids="group-chat-bloat-grp00001"'))
+  assert.ok(drawerHtml.includes('data-dismiss-ids="group-chat-bloat-grp00002"'))
+  // Decimal-MB units only: no mixed MiB presentation
   assert.ok(!html.includes('4.1 MiB'))
   assert.ok(!html.includes('3.4 MiB'))
-  // Executable exits rendered ONCE per room (no duplicate fix button in later tier, no duplicate copy button in details)
-  assert.equal(html.split('data-fix="move_automation_runs_in:05a2b06d-5981-4d24-87e5-331ed2c950a4"').length - 1, 1)
-  assert.equal(html.split('data-fix="move_automation_runs_in:11111111-5981-4d24-87e5-331ed2c950a4"').length - 1, 1)
-  assert.equal(html.split('data-copy-id="group-chat-bloat-grp00001:swap-list"').length - 1, 1)
-  assert.equal(html.split('data-copy-id="group-chat-bloat-grp00002:swap-list"').length - 1, 1)
-  // Independent per-room dismiss and details toggle controls
-  assert.ok(html.includes('data-dismiss-ids="group-chat-bloat-grp00001"'))
-  assert.ok(html.includes('data-dismiss-ids="group-chat-bloat-grp00002"'))
-  assert.ok(html.includes('data-dismiss-ids="group-chat-bloat-grp00003"'))
-  assert.ok(html.includes('data-toggle-more="group-chat-bloat-freeze-risk:group-chat-bloat-grp00001"'))
-  assert.ok(html.includes('data-toggle-more="group-chat-bloat-freeze-risk:group-chat-bloat-grp00002"'))
 })
 
-test('panel group bloat deck omits schedule step when all rooms have zero schedules and surfaces multi-schedule batch copy in English', () => {
+test('panel group bloat card switches cleanly between State A (multi-schedule batch) and State B (zero-schedule) and completes move-and-copy flow', async () => {
   const zeroOnly = {
     id: 'group-chat-bloat-zero0001',
     dimension: 'home_chat_bloat',
@@ -1302,7 +1275,7 @@ test('panel group bloat deck omits schedule step when all rooms have zero schedu
     fixAction: null,
     fixLabel: null,
     groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-zero0001',
-    groupTitle: 'Bot group sessions too large (removing them would break Mobile)',
+    groupTitle: 'Bot group sessions too large',
     summary: 'Zero Room · 1 high',
     hint: 'Do not remove a single bot.',
     steps: ['Create a new group'],
@@ -1314,6 +1287,7 @@ test('panel group bloat deck omits schedule step when all rooms have zero schedu
       threadName: null,
       flaggedCount: 1,
       totalMembers: 3,
+      memberNames: ['alpha', 'beta', 'quiet-bot'],
       errorCount: 0,
       warningCount: 1,
       firstKb: 95,
@@ -1324,17 +1298,20 @@ test('panel group bloat deck omits schedule step when all rooms have zero schedu
       }],
       automations: [],
     },
-    copyCommands: [{ id: 'group-chat-bloat-zero0001:swap-list', label: 'Copy group swap list', text: 'Group "Zero Room" swap list' }],
+    copyCommands: [{ id: 'group-chat-bloat-zero0001:swap-list', label: 'Copy swap list', text: '[Zero Room] New group (3 bots): alpha, beta, quiet-bot' }],
   }
+  // State B (0 schedules): primary is Copy swap list, secondary is Hand off to Bot, zero schedule chatter
   const snapZero = { ...makeSnapshot(), findings: [zeroOnly] }
   const { ctx: ctxZ, els: elsZ } = renderDoctorPanel('en-US', snapZero as unknown as Record<string, unknown>)
   runInContext(`snapshot = ${JSON.stringify(snapZero)}; renderFindings(snapshot)`, ctxZ)
   const htmlZ = elsZ.findingsBody.innerHTML
-  assert.equal(htmlZ.split('tri-hint is-ban').length - 1, 1)
-  assert.ok(!htmlZ.includes('move in-group schedules first'))
-  assert.ok(htmlZ.includes('create a new group with the same bots'))
-  assert.ok(htmlZ.includes('0 in-group schedules'))
+  assert.ok(htmlZ.includes('data-gb-state="ready-to-swap"'))
+  assert.ok(htmlZ.includes('Copy swap list'))
+  assert.ok(htmlZ.includes('Hand off to Bot'))
+  assert.ok(!htmlZ.includes('Move schedules &amp; copy swap list'))
+  assert.ok(htmlZ.includes('[Zero Room] New group (3 bots): alpha, beta, quiet-bot'))
 
+  // State A (>=2 schedules): primary uses batch move_group_automations action and transitions to State B on success
   const multiSched = {
     ...zeroOnly,
     id: 'group-chat-bloat-multi001',
@@ -1350,27 +1327,124 @@ test('panel group bloat deck omits schedule step when all rooms have zero schedu
         { id: '99dd52e1-bbbb-4d24-87e5-331ed2c950a4', shortId: '99dd52e1', name: 'Watch Two' },
       ],
     },
-    copyCommands: [
-      { id: 'group-chat-bloat-multi001:swap-list', label: 'Copy group swap list', text: 'Group "Busy Room" swap list' },
-      {
-        id: 'group-chat-bloat-multi001:move-schedules',
-        label: 'Copy all schedule move commands',
-        text: 'orca automations edit 77cc31f0-aaaa-4d24-87e5-331ed2c950a4 --runs-in new\norca automations edit 99dd52e1-bbbb-4d24-87e5-331ed2c950a4 --runs-in new',
-      },
-    ],
   }
   const snapMulti = { ...makeSnapshot(), findings: [multiSched] }
-  const { ctx: ctxM, els: elsM } = renderDoctorPanel('en-US', snapMulti as unknown as Record<string, unknown>)
+  const snapAfterMove = {
+    ...makeSnapshot(),
+    findings: [{ ...multiSched, groupBloat: { ...multiSched.groupBloat, automations: [] } }],
+  }
+  const reqCalls: Array<{ method: string; input: unknown }> = []
+  const copiedTexts: string[] = []
+  let failNextFix = true
+  const { ctx: ctxM, els: elsM } = renderDoctorPanel('zh-CN', snapMulti as unknown as Record<string, unknown>)
+  ;(ctxM as Record<string, any>).orca.plugin = {
+    on() {},
+    request: async (method: string, input?: unknown) => {
+      reqCalls.push({ method, input })
+      if (method === 'doctor.fix') {
+        if (failNextFix) {
+          return { ok: false, action: (input as { action?: string })?.action, message: '迁移失败：网络超时', snapshot: snapMulti }
+        }
+        return { ok: true, action: (input as { action?: string })?.action, message: '已安全迁走 2 个群内定时', snapshot: snapAfterMove }
+      }
+      if (method === 'doctor.copyText') {
+        copiedTexts.push(String((input as { text?: string })?.text || ''))
+        return { ok: true }
+      }
+      return snapMulti
+    },
+  }
   runInContext(`snapshot = ${JSON.stringify(snapMulti)}; renderFindings(snapshot)`, ctxM)
   const htmlM = elsM.findingsBody.innerHTML
-  assert.ok(htmlM.includes('move in-group schedules first'))
-  assert.ok(htmlM.includes('In-group schedules · 2'))
-  assert.ok(htmlM.includes('Watch One'))
-  assert.ok(htmlM.includes('Watch Two'))
-  assert.ok(htmlM.includes('Copy all schedule move commands'))
-  assert.ok(htmlM.includes('77cc31f0-aaaa-4d24-87e5-331ed2c950a4'))
-  assert.ok(!htmlM.includes('&lt;id&gt;'))
-  assert.ok(htmlM.indexOf('Copy all schedule move commands') < htmlM.indexOf('Copy group swap list'))
+  assert.ok(htmlM.includes('data-gb-state="move-first"'))
+  assert.ok(htmlM.includes('需先迁 2 个定时，再换新群'))
+  assert.ok(htmlM.includes('data-gb-move-copy="move_group_automations:77cc31f0-aaaa-4d24-87e5-331ed2c950a4,99dd52e1-bbbb-4d24-87e5-331ed2c950a4"'))
+
+  // Failure path: must NOT copy or claim success
+  const cleanText = '【Busy Room】新建群拉 3 人：alpha、beta、quiet-bot'
+  await runInContext(
+    `doGroupBloatSmartMoveAndCopy('move_group_automations:77cc31f0-aaaa-4d24-87e5-331ed2c950a4,99dd52e1-bbbb-4d24-87e5-331ed2c950a4', ${JSON.stringify(cleanText)}, 2, 'group-chat-bloat-freeze-deck', null)`,
+    ctxM,
+  )
+  assert.equal(copiedTexts.length, 0)
+  assert.ok(elsM.findingsBody.innerHTML.includes('data-gb-state="move-first"'))
+  assert.ok(elsM.findingsBody.innerHTML.includes('迁移失败：网络超时'))
+
+  // Success path: moves schedules, copies clean roster, transitions card to State B
+  failNextFix = false
+  await runInContext(
+    `doGroupBloatSmartMoveAndCopy('move_group_automations:77cc31f0-aaaa-4d24-87e5-331ed2c950a4,99dd52e1-bbbb-4d24-87e5-331ed2c950a4', ${JSON.stringify(cleanText)}, 2, 'group-chat-bloat-freeze-deck', null)`,
+    ctxM,
+  )
+  assert.equal(reqCalls.filter((c) => c.method === 'doctor.fix').length, 2)
+  assert.equal(copiedTexts[0], cleanText)
+  assert.ok(elsM.findingsBody.innerHTML.includes('data-gb-state="ready-to-swap"'))
+  assert.ok(elsM.findingsBody.innerHTML.includes('已安全迁走 2 个定时，换群名单已复制'))
+  assert.ok(elsM.findingsBody.innerHTML.includes('交给 Bot 跟进'))
+})
+
+test('worker allows batch move_group_automations strictly for IDs observed in current groupBloat findings', async () => {
+  const a1 = '77cc31f0-aaaa-4d24-87e5-331ed2c950a4'
+  const a2 = '99dd52e1-bbbb-4d24-87e5-331ed2c950a4'
+  const rogue = 'ffffffff-cccc-4d24-87e5-331ed2c950a4'
+  const findings = [{
+    id: 'group-chat-bloat-grp00001',
+    dimension: 'home_chat_bloat',
+    severity: 'error' as const,
+    title: '群聊「测试群」成员会话膨胀 · 严重 1 席',
+    evidence: 'test',
+    fixable: false,
+    fixAction: null,
+    fixLabel: null,
+    groupBloat: {
+      groupName: '测试群',
+      scope: 'group' as const,
+      threadName: null,
+      flaggedCount: 1,
+      totalMembers: 2,
+      memberNames: ['alpha', 'beta'],
+      errorCount: 1,
+      warningCount: 0,
+      members: [],
+      automations: [
+        { id: a1, shortId: '77cc31f0', name: 'Job 1' },
+        { id: a2, shortId: '99dd52e1', name: 'Job 2' },
+      ],
+    },
+  }]
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_group_automations:${a1},${a2}`, findings), true)
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_automation_runs_in:${a1}`, findings), true)
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_group_automations:${a1},${rogue}`, findings), false)
+  assert.equal(isAllowedGroupAutomationMoveAction(`move_group_automations:${a1},${a1}`, findings), false)
+  assert.equal(isAllowedGroupAutomationMoveAction('move_group_automations:not-a-uuid', findings), false)
+
+  const host = makeHost()
+  const cliCalls: string[][] = []
+  const snap = makeSnapshot({ status: 'error', findings })
+  activeWorker = await mountWorker(
+    {
+      default: (orca) =>
+        avvia(orca, {
+          cliScriptPath: '/tmp/fake_doctor_cli.py',
+          orcaBin: '/tmp/fake_orca',
+          runCli: async (args) => {
+            cliCalls.push(args)
+            if (args.includes('audit')) return { stdout: JSON.stringify(snap), stderr: '', exitCode: 2 }
+            return { stdout: JSON.stringify({ ok: true, action: `move_group_automations:${a1},${a2}`, message: 'Moved 2' }), stderr: '', exitCode: 0 }
+          },
+        }),
+      deactivate,
+    },
+    { host, events: ['agent.status.changed', 'workspace.changed'], commands: ['show', 'scan', 'optimize', 'testAlert'] },
+  )
+  await activeWorker.request('doctor.snapshot')
+  const blocked = await activeWorker.request('doctor.fix', { action: `move_group_automations:${a1},${rogue}` })
+  assert.equal(blocked.ok, false)
+  assert.equal(cliCalls.filter((c) => c.includes('fix')).length, 0)
+
+  const okRes = await activeWorker.request('doctor.fix', { action: `move_group_automations:${a1},${a2}` })
+  assert.equal(okRes.ok, true)
+  assert.equal(cliCalls.filter((c) => c.includes('fix')).length, 1)
 })
 
 test('trend sampling throttles to 30 minutes, prunes old samples, and reports readiness after 6 hours', () => {

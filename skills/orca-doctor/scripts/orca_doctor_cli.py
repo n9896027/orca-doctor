@@ -84,6 +84,7 @@ GROUP_REPLY_SWALLOWED_MAX_DELTA_MS = 5000
 GROUP_REPLY_SWALLOWED_MIN_PROSE_CHARS = 20
 GROUP_CHAT_WARN_KB = 1500.0
 RE_AUTOMATION_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+MAX_BATCH_MOVE_GROUP_AUTOMATIONS = 20
 AUTOMATION_ACTIVE_RUN_STATES = ("queued", "dispatching", "dispatched", "running", "pending")
 GROUP_CHAT_ERR_KB = 3500.0
 GROUP_CHAT_PI_WARN_KB = 800.0
@@ -2289,42 +2290,29 @@ def _check_active_group_member_bloat(
                 group_key_base = "group-chat-bloat"
                 group_title = tr(lang, "Bot 群聊会话过大", "Bot group sessions too large")
 
-            member_names_zh = "、".join(sorted({redact_text(m["bot_name"]) for m in room_ms}))
-            member_names_en = ", ".join(sorted({redact_text(m["bot_name"]) for m in room_ms}))
-            swap_lines_zh = [f"群「{safe_gname}」换群清单" + (f" · 子话题「{safe_tname}」" if safe_tname else ""),
-                             f"成员：{member_names_zh}"]
-            swap_lines_en = [f'Group "{safe_gname}" swap list' + (f' · thread "{safe_tname}"' if safe_tname else ""),
-                             f"Members: {member_names_en}"]
+            member_names_list = sorted({redact_text(m["bot_name"]) for m in room_ms})
+            member_names_zh = "、".join(member_names_list)
+            member_names_en = ", ".join(member_names_list)
+            room_tag_zh = f"{safe_gname} / {safe_tname}" if safe_tname else safe_gname
+            room_tag_en = f"{safe_gname} / {safe_tname}" if safe_tname else safe_gname
+            bot_word_en = "bot" if len(member_names_list) == 1 else "bots"
+            swap_lines_zh = [f"【{room_tag_zh}】新建群拉 {len(member_names_list)} 人：{member_names_zh}"]
+            swap_lines_en = [f"[{room_tag_en}] New group ({len(member_names_list)} {bot_word_en}): {member_names_en}"]
             if autos:
-                swap_lines_zh.append(f"需先解绑群内定时（{len(autos)} 条）：")
+                swap_lines_zh.append(f"需先迁定时（{len(autos)}）：")
                 swap_lines_en.append(
-                    f"Unbind in-group schedule first ({len(autos)}):"
+                    f"Move schedule first ({len(autos)}):"
                     if len(autos) == 1
-                    else f"Unbind in-group schedules first ({len(autos)}):"
+                    else f"Move schedules first ({len(autos)}):"
                 )
                 for a in autos:
                     swap_lines_zh.append(f"  · {a['name']}（{a['shortId']}）→ orca automations edit {a['id']} --runs-in new")
                     swap_lines_en.append(f'  · {a["name"]} ({a["shortId"]}) → orca automations edit {a["id"]} --runs-in new')
-            swap_lines_zh.extend(
-                [
-                    "1. 新建群组并拉入以上全部成员 Bot",
-                    "2. 在新群验证收发正常、群内定时已迁到新位置" if autos else "2. 在新群验证收发正常",
-                    "3. 确认无误后整组删除旧群（冻结快照随旧群消失）",
-                ]
-            )
-            swap_lines_en.extend(
-                [
-                    "1. Create a new group and add every member bot above",
-                    "2. Verify replies in the new group and that schedules now run elsewhere" if autos
-                    else "2. Verify replies in the new group",
-                    "3. Delete the old group as a whole once verified (frozen snapshots go with it)",
-                ]
-            )
             swap_text = "\n".join(swap_lines_zh if lang != "en" else swap_lines_en)
             copy_commands: list[dict[str, Any]] = [
                 {
                     "id": f"{fid}:swap-list",
-                    "label": tr(lang, "复制换群清单", "Copy group swap list"),
+                    "label": tr(lang, "复制换群名单", "Copy swap list"),
                     "text": swap_text,
                 }
             ]
@@ -2381,6 +2369,7 @@ def _check_active_group_member_bloat(
                         "threadName": safe_tname,
                         "flaggedCount": len(flagged),
                         "totalMembers": len(room_ms),
+                        "memberNames": member_names_list,
                         "errorCount": len(err_ms),
                         "warningCount": len(warn_ms),
                         "firstKb": plan.get("firstKb"),
@@ -8349,29 +8338,31 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         if not RE_AUTOMATION_UUID.fullmatch(target):
             return unverified()
 
-    if kind == "move_automation_runs_in":
-        ok_a, a_res, err = _run_orca_json(paths, ["automations", "show", "--id", target, "--json"], timeout=8)
+    def _verify_group_automation(aid: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        ok_a, a_res, err = _run_orca_json(paths, ["automations", "show", "--id", aid, "--json"], timeout=8)
         if not ok_a or not isinstance(a_res, dict):
-            return {
+            return None, {
                 "ok": False,
                 "action": action,
                 "message": tr(lang, f"读取自动化失败: {err}", f"Failed to read automation: {err}"),
             }
         auto = a_res.get("automation")
-        if not isinstance(auto, dict) or auto.get("id") != target or not auto.get("enabled"):
-            return unverified()
+        if not isinstance(auto, dict) or auto.get("id") != aid or not auto.get("enabled"):
+            return None, unverified()
         bot_cfg = auto.get("bot") if isinstance(auto.get("bot"), dict) else {}
         chat_cfg = bot_cfg.get("chat") if isinstance(bot_cfg.get("chat"), dict) else {}
         bound_sid = str(chat_cfg.get("sessionId") or "").strip()
         if not bound_sid.startswith("bot-group-member-"):
-            return unverified()
-        if str(bot_cfg.get("runsIn") or "").strip().lower() == "new":
-            return {
-                "ok": True,
-                "action": action,
-                "message": tr(lang, "该自动化的运行位置已在新会话，无需迁移", "This automation already runs in a new session"),
-            }
-        cmd = [paths.orca_bin, "automations", "edit", target, "--runs-in", "new", "--json"]
+            return None, unverified()
+        return {
+            "id": aid,
+            "name": redact_text(str(auto.get("name") or aid[:8])),
+            "bound_sid": bound_sid,
+            "already_new": str(bot_cfg.get("runsIn") or "").strip().lower() == "new",
+        }, None
+
+    def _edit_automation_runs_in_new(aid: str) -> tuple[bool, str]:
+        cmd = [paths.orca_bin, "automations", "edit", aid, "--runs-in", "new", "--json"]
         rc, ed_out, ed_err = _run_cmd(cmd, timeout=12)
         envelope_err = ""
         if rc == 0 and ed_out.strip():
@@ -8386,10 +8377,29 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
             except ValueError:
                 pass
         if rc != 0 or envelope_err:
-            reason = redact_text(envelope_err or ed_err or f"exit {rc}")
+            return False, redact_text(envelope_err or ed_err or f"exit {rc}")
+        return True, ""
+
+    if kind == "move_automation_runs_in":
+        info, err_res = _verify_group_automation(target)
+        if err_res is not None or info is None:
+            return err_res or unverified()
+        if info["already_new"]:
+            return {
+                "ok": True,
+                "action": action,
+                "movedCount": 0,
+                "alreadyNewCount": 1,
+                "movedIds": [],
+                "message": tr(lang, "该自动化的运行位置已在新会话，无需迁移", "This automation already runs in a new session"),
+            }
+        ok_ed, reason = _edit_automation_runs_in_new(target)
+        if not ok_ed:
             return {
                 "ok": False,
                 "action": action,
+                "movedCount": 0,
+                "failedId": target,
                 "message": tr(
                     lang,
                     f"迁移运行位置失败：{reason}（可重试，或手动执行 orca automations edit {target} --runs-in new）",
@@ -8400,12 +8410,89 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         return {
             "ok": True,
             "action": action,
+            "movedCount": 1,
+            "alreadyNewCount": 0,
+            "movedIds": [target],
             "message": tr(
                 lang,
-                f"已把「{redact_text(str(auto.get('name') or target[:8]))}」的运行位置迁到新会话（原群座位 {_short_group_session_id(bound_sid)}）；"
+                f"已把「{info['name']}」的运行位置迁到新会话（原群座位 {_short_group_session_id(info['bound_sid'])}）；"
                 f"旧群删除后不再复发。",
-                f"Moved \"{redact_text(str(auto.get('name') or target[:8]))}\" to a new run location (was group seat "
-                f"{_short_group_session_id(bound_sid)}); it will not regrow after the old group is deleted.",
+                f"Moved \"{info['name']}\" to a new run location (was group seat "
+                f"{_short_group_session_id(info['bound_sid'])}); it will not regrow after the old group is deleted.",
+            ),
+        }
+
+    if kind == "move_group_automations":
+        raw_ids = target.split(",")
+        if not raw_ids or len(raw_ids) > MAX_BATCH_MOVE_GROUP_AUTOMATIONS:
+            return unverified()
+        seen_ids: set[str] = set()
+        batch_ids: list[str] = []
+        for item in raw_ids:
+            if not RE_AUTOMATION_UUID.fullmatch(item) or item in seen_ids:
+                return unverified()
+            seen_ids.add(item)
+            batch_ids.append(item)
+        # Phase 1: strictly read-only preflight every automation before changing anything.
+        verified: list[dict[str, Any]] = []
+        for aid in batch_ids:
+            info, err_res = _verify_group_automation(aid)
+            if err_res is not None or info is None:
+                return err_res or unverified()
+            verified.append(info)
+        # Phase 2: apply sequentially and fail closed on the first error.
+        moved_ids: list[str] = []
+        already_new_ids: list[str] = []
+        for info in verified:
+            aid = info["id"]
+            if info["already_new"]:
+                already_new_ids.append(aid)
+                continue
+            ok_ed, reason = _edit_automation_runs_in_new(aid)
+            if not ok_ed:
+                done_zh = f"已安全迁移 {len(moved_ids)} 个，" if moved_ids else ""
+                done_en = f"Moved {len(moved_ids)} schedule(s), then " if moved_ids else ""
+                return {
+                    "ok": False,
+                    "action": action,
+                    "movedCount": len(moved_ids),
+                    "movedIds": moved_ids,
+                    "alreadyNewCount": len(already_new_ids),
+                    "failedId": aid,
+                    "message": tr(
+                        lang,
+                        f"{done_zh}迁移「{info['name']}」失败：{reason}（已中止剩余项；可重试或手动执行 orca automations edit {aid} --runs-in new）",
+                        f'{done_en}failed to move "{info["name"]}": {reason} (stopped remaining items; retry or run '
+                        f"orca automations edit {aid} --runs-in new)",
+                    ),
+                }
+            moved_ids.append(aid)
+        total_moved = len(moved_ids)
+        if total_moved == 0:
+            return {
+                "ok": True,
+                "action": action,
+                "movedCount": 0,
+                "alreadyNewCount": len(already_new_ids),
+                "movedIds": [],
+                "message": tr(
+                    lang,
+                    f"全部 {len(already_new_ids)} 个群内定时均已在新会话运行，无需迁移",
+                    f"All {len(already_new_ids)} in-group schedule(s) already run in new sessions",
+                ),
+            }
+        skip_zh = f"（另有 {len(already_new_ids)} 个已在新会话）" if already_new_ids else ""
+        skip_en = f" ({len(already_new_ids)} already in new sessions)" if already_new_ids else ""
+        return {
+            "ok": True,
+            "action": action,
+            "movedCount": total_moved,
+            "alreadyNewCount": len(already_new_ids),
+            "movedIds": moved_ids,
+            "message": tr(
+                lang,
+                f"已安全迁走 {total_moved} 个群内定时至新会话{skip_zh}",
+                f"Moved {total_moved} in-group schedule(s) to new sessions{skip_en}",
             ),
         }
 
