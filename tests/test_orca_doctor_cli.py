@@ -1612,7 +1612,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(gb["members"][1]["blobPct"], 15)
             self.assertEqual(gb["automations"], [])
             swap = f_err["copyCommands"][0]
-            self.assertEqual(swap["label"], "复制换群名单")
+            self.assertEqual(swap["label"], "复制拉人名单")
             self.assertEqual(swap["text"], "【Growth Ops】新建群拉 2 人：AlphaBot、BetaBot")
 
             self.assertEqual(f_by_id["group-chat-bloat-grp11111-tth-activ"]["severity"], "warning")

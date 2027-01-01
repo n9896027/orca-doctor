@@ -8,9 +8,39 @@ const SKIN_STORAGE_KEY = 'orca.doctor.skin'
 const FEEDBACK_MAX_CHARS = 600
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_:-]{2,48}$/
 
+let currentTheme = document.documentElement.classList.contains('light') ? 'light' : 'dark'
+
+function syncThemeButton() {
+  const skinBtn = $('skinBtn')
+  if (!skinBtn) return
+  let dict = null
+  try {
+    dict = typeof t === 'function' ? t() : null
+  } catch {
+    return
+  }
+  if (!dict) return
+  if (currentTheme === 'light') {
+    skinBtn.textContent = dict.skinLight
+    skinBtn.title = dict.skinTipLight
+    skinBtn.dataset.themeState = 'light'
+  } else if (currentSkin === 'carbon') {
+    skinBtn.textContent = dict.skinCarbon
+    skinBtn.title = dict.skinTipCarbon
+    skinBtn.dataset.themeState = 'carbon'
+  } else {
+    skinBtn.textContent = dict.skinObsidian
+    skinBtn.title = dict.skinTipObsidian
+    skinBtn.dataset.themeState = 'obsidian'
+  }
+}
+
 function applyTheme(scheme) {
-  const isLight = scheme === 'light' || document.documentElement.classList.contains('light')
+  const isLight = scheme === 'light' || (scheme !== 'dark' && document.documentElement.classList.contains('light'))
+  currentTheme = isLight ? 'light' : 'dark'
   document.documentElement.classList.toggle('light', isLight)
+  document.documentElement.dataset.theme = currentTheme
+  syncThemeButton()
 }
 
 if (api?.on) {
@@ -91,9 +121,13 @@ function applySkin(skin) {
 const I18N = {
   zh: {
     statusLabels: { healthy: '正常', warning: '待处理', error: '故障', neutral: '扫描中' },
-    skinObsidian: '◆ 黑曜',
+    skinObsidian: '☾ 黑曜',
     skinCarbon: '◆ 碳金',
-    skinTip: '切换主题材质（A1 黑曜薄膜 ⇄ A3 锻造碳金）',
+    skinLight: '☀ 浅色',
+    skinTip: '切换主题（深色黑曜 ⇄ 深色碳金 ⇄ 浅色）',
+    skinTipObsidian: '当前深色黑曜 · 点击切换至深色碳金',
+    skinTipCarbon: '当前深色碳金 · 点击切换至浅色模式',
+    skinTipLight: '当前浅色模式 · 点击切换至深色黑曜',
     dimShort: {
       runtime_watchdog: '守护',
       home_chat_bloat: '聊天',
@@ -180,10 +214,10 @@ const I18N = {
     groupBloatRowReadyErr: (n) => `${n} 席严重，可直接换新群`,
     groupBloatRowReadyWarn: (n) => `${n} 席偏高，可直接换新群`,
     groupBloatRowSafe: (n) => `${n} 席偏高，可安全刷新或换群`,
-    groupBloatSmartMoveCopyBtn: '一键迁定时并复制换群名单',
+    groupBloatSmartMoveCopyBtn: '一键迁定时并复制拉人名单',
     groupBloatSmartMovingBtn: '迁定时中…',
-    groupBloatCopySwapBtn: '复制换群名单',
-    groupBloatCopyOneSwapBtn: '复制此群名单',
+    groupBloatCopySwapBtn: '复制拉人名单',
+    groupBloatCopyOneSwapBtn: '复制拉人名单',
     groupBloatHandoffBtn: '交给 Bot 跟进',
     groupBloatHandoffBusyBtn: '发送中…',
     groupBloatHandoffSentBtn: '已交 Bot',
@@ -201,7 +235,7 @@ const I18N = {
     healthSummaryAuto: (n) => `${n} 项一键修`,
     healthSummaryAi: (n) => `${n} 项交 AI`,
     healthSummaryHuman: (n) => `${n} 项手动`,
-    healthSummaryObserved: (n) => `${n} 项轻微观察已收进详情`,
+    healthSummaryObserved: (n) => `${n} 项轻微观察`,
     stNominalTitle: '一切正常',
     stNominalSub: '所有核心维度平稳运行，暂无需要介入的事项。',
     stNominalNoise: (n) => `另有 ${n} 项轻微观察记录已收纳在「7 维详情」。`,
@@ -217,8 +251,8 @@ const I18N = {
     stAutoPlugin: (n) => `停用 ${n} 个故障插件`,
     stAutoSoul: (n) => `补齐 ${n} 个 Bot 群聊静默守则`,
     stAutoMcp: (n) => `收紧 ${n} 项高权限全局 MCP`,
-    stAutoOptimize: '归档历史日志并执行安全在线优化',
-    stAutoSlim: '执行无损磁盘安全瘦身',
+    stAutoOptimize: '1 项历史日志归档与在线安全优化',
+    stAutoSlim: '1 项无损磁盘安全瘦身',
     stReceiptSummary: (ok, del, fail) => {
       const parts = []
       if (ok > 0) parts.push(`成功 ${ok} 项`)
@@ -229,35 +263,55 @@ const I18N = {
     stReceiptDismiss: '收起回执',
     stReceiptDelegatedTag: (bot) => (bot ? `权限受限 · 已自动转交下方 AI 管家（责任 Bot：${bot}）` : '权限受限 · 已自动转交下方 AI 管家'),
     stAiTitle: '交给 AI 管家闭环处理',
-    stAiDesc: '需多步交接或跨 Bot 权限，一键派发只读处方单',
+    stAiDesc: '需多步交接或跨 Bot 权限，自动整理诊断要点派发',
     stAiCount: (n) => `${n} 项`,
     stAiBtn: (n) => `交给 AI 管家处理（${n} 项）`,
-    stAiBusy: '正在派发处方单…',
+    stAiBusy: '正在整理并派发给 AI 管家…',
     stAiInProgress: (bot) => (bot ? `AI 处理中 · ${bot}` : 'AI 处理中'),
     stAiOpenChat: '打开处理会话 ↗',
     stAiRedispatch: '重新派发',
     stAiAutoClearHint: '下次体检确认问题消失后将自动核销',
     stAiWorkTab: (n) => `${n} 个工作页上下文偏大（先保存交接再开新页）`,
-    stAiStaleItems: (n) => `${n} 项滞留任务需要核查并收口`,
+    stAiStaleItems: (n) => `${n} 条滞留任务提醒待核查收口`,
     stAiHomeChat: (n) => `${n} 个 Bot 主聊天偏大，建议安全轮换`,
-    stAiLayers: 'Bot 模型与档位配置可进一步调优',
+    stAiLayers: (n) => `${n} 项 Bot 模型与档位配置调优`,
     stAiDelegatedMove: (n, bots) => (bots ? `${n} 个群内定时受权限保护，需由所属 Bot（${bots}）代迁` : `${n} 个群内定时受权限保护，需交由 AI 管家代迁`),
     stAiLostReply: (n) => `${n} 条群聊回复待补发核对`,
     stAiGeneral: (n) => `${n} 项运行态异常需排查定位`,
     stHumanTitle: '仅需你手动处理',
     stHumanDesc: '仅保留需在界面中确认的操作',
     stHumanCount: (n) => `${n} 项`,
+    stHumanGroupSubhead: '膨胀群聊替换',
     stHumanGroupIntro: '别单独移出成员，新建群拉同批人后再整组删旧群',
     stHumanRoomMoveFirst: '先迁定时，再建新群替换',
     stHumanRoomSwapNow: '可直接建新群替换',
     stHumanCopyRoster: '复制拉人名单',
-    stHumanCacheLine: '闲置工作区存在可审阅的构建缓存',
+    stHumanCacheSubhead: '构建缓存清理',
+    stHumanCacheLine: '清理闲置项目构建缓存',
     stHumanOpenCleanNest: '打开 CleanNest',
-    stHumanWorktreeLine: '有已合并的闲置工作区可回收',
+    stHumanWorktreeLine: '清理已合并的闲置工作区',
     stHumanViewWorktree: '查看回收命令',
     drawerVitals: '系统体征',
     drawerDetails: '7 维详情',
+    drawerDetailsMeta: (n) => `${n} 条`,
+    detailsReconcile: (total, routed, obs, splitMoves, maint, deduped, totalActions) => {
+      const base = obs > 0
+        ? `共 ${total} 条原始发现（${routed} 条进首屏 · ${obs} 条低噪留档）`
+        : `共 ${total} 条原始发现已全部归入首屏`
+      const extras = []
+      if (splitMoves > 0) extras.push(`含 ${splitMoves} 项群定时拆出迁移`)
+      if (maint > 0) extras.push(`另并入 ${maint} 项系统维护优化`)
+      if (deduped > 0) extras.push(`合并 ${deduped} 项重复修复`)
+      return extras.length
+        ? `${base}；${extras.join('、')}，首屏共 ${totalActions} 项行动`
+        : `${base}，首屏共 ${totalActions} 项行动`
+    },
     drawerFeedback: '意见反馈',
+    drawerFeedbackMeta: '免登录',
+    groupBloatMoveCopiedOk: (n) => `已安全迁走 ${n} 个定时，拉人名单已复制 — 建新群拉人后整组删旧群`,
+    groupBloatMoveManualCopyOk: (n) => `已安全迁走 ${n} 个定时，请从上方文本框复制拉人名单`,
+    groupBloatCopiedSwapHint: '已复制拉人名单 · 建新群后整组删旧群',
+    groupBloatCopiedOneHint: (name) => `已复制「${name}」拉人名单`,
     fbTitle: '意见反馈',
     fbSub: '免登录生成脱敏反馈单，绝不上传聊天内容或隐私',
     fbCatLabel: '反馈分类',
@@ -282,10 +336,6 @@ const I18N = {
     fbCopyAgain: '再次复制',
     fbDone: '完成',
     fbCloseAria: '关闭意见反馈弹窗',
-    groupBloatMoveCopiedOk: (n) => `已安全迁走 ${n} 个定时，换群名单已复制 — 建新群拉人后整组删旧群`,
-    groupBloatMoveManualCopyOk: (n) => `已安全迁走 ${n} 个定时，请从上方文本框复制换群名单`,
-    groupBloatCopiedSwapHint: '已复制 · 建新群后整组删旧群',
-    groupBloatCopiedOneHint: (name) => `已复制「${name}」换群名单`,
     groupBloatSeatErr: (n) => `严重 ${n} 席`,
     groupBloatSeatWarn: (n) => `偏高 ${n} 席`,
     groupBloatScreenLabel: '手机首屏',
@@ -452,8 +502,8 @@ const I18N = {
     dimsMeta: (p, t) => `${p}/${t}`,
     dimNoDetails: '无额外明细',
     orcaOffline: '离线',
-    daemonsOnline: (n, orph) => (typeof orph === 'number' ? `${n} 守护在线 · 孤儿 ${orph}` : `${n} 守护在线`),
-    orphansLabel: (v) => `孤儿 ${v ?? '--'}`,
+    daemonsOnline: (n) => `运行正常 · ${n} 项守护在线`,
+    orphansLabel: (v) => `发现 ${v ?? '--'} 个残留进程`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `磁盘余 ${v}G` : '磁盘 --'),
     pollLive: (s) => `${s}s 实时`,
     pollBg: (s) => `${s}s 后台`,
@@ -477,9 +527,13 @@ const I18N = {
   },
   en: {
     statusLabels: { healthy: 'Nominal', warning: 'Attention', error: 'Critical', neutral: 'Scanning' },
-    skinObsidian: '◆ Obsidian',
+    skinObsidian: '☾ Obsidian',
     skinCarbon: '◆ Carbon',
-    skinTip: 'Toggle material skin (A1 Obsidian Halo ⇄ A3 Forged Carbon Gold)',
+    skinLight: '☀ Light',
+    skinTip: 'Toggle theme (Obsidian Dark ⇄ Carbon Gold ⇄ Light)',
+    skinTipObsidian: 'Obsidian Dark · Click to switch to Carbon Gold',
+    skinTipCarbon: 'Carbon Gold · Click to switch to Light mode',
+    skinTipLight: 'Light mode · Click to switch to Obsidian Dark',
     dimShort: {
       runtime_watchdog: 'Core',
       home_chat_bloat: 'Chat',
@@ -566,10 +620,10 @@ const I18N = {
     groupBloatRowReadyErr: (n) => `${n} critical · ready to swap`,
     groupBloatRowReadyWarn: (n) => `${n} bloated · ready to swap`,
     groupBloatRowSafe: (n) => `${n} bloated · safe to reset or swap`,
-    groupBloatSmartMoveCopyBtn: 'Move schedules & copy swap list',
+    groupBloatSmartMoveCopyBtn: 'Move schedules & copy member list',
     groupBloatSmartMovingBtn: 'Moving…',
-    groupBloatCopySwapBtn: 'Copy swap list',
-    groupBloatCopyOneSwapBtn: 'Copy room list',
+    groupBloatCopySwapBtn: 'Copy member list',
+    groupBloatCopyOneSwapBtn: 'Copy member list',
     groupBloatHandoffBtn: 'Hand off to Bot',
     groupBloatHandoffBusyBtn: 'Sending…',
     groupBloatHandoffSentBtn: 'Handed off',
@@ -587,7 +641,7 @@ const I18N = {
     healthSummaryAuto: (n) => `${n} auto-heal`,
     healthSummaryAi: (n) => `${n} AI Butler`,
     healthSummaryHuman: (n) => `${n} manual`,
-    healthSummaryObserved: (n) => `${n} quiet note(s) in Details`,
+    healthSummaryObserved: (n) => `${n} quiet note(s)`,
     stNominalTitle: 'Everything Looks Good',
     stNominalSub: 'All core checks are steady and no intervention is needed right now.',
     stNominalNoise: (n) => `${n} quiet observation(s) are available inside 7-Dim Details.`,
@@ -603,8 +657,8 @@ const I18N = {
     stAutoPlugin: (n) => `Disable ${n} faulty plugin${n > 1 ? 's' : ''}`,
     stAutoSoul: (n) => `Add group silence rule to ${n} bot${n > 1 ? 's' : ''}`,
     stAutoMcp: (n) => `Tighten ${n} high-privilege global MCP${n > 1 ? 's' : ''}`,
-    stAutoOptimize: 'Archive rotated logs & run safe online cleanup',
-    stAutoSlim: 'Run lossless disk Auto-Slim',
+    stAutoOptimize: '1 safe online log archive & cleanup',
+    stAutoSlim: '1 lossless disk Auto-Slim pass',
     stReceiptSummary: (ok, del, fail) => {
       const parts = []
       if (ok > 0) parts.push(`${ok} succeeded`)
@@ -615,35 +669,61 @@ const I18N = {
     stReceiptDismiss: 'Dismiss',
     stReceiptDelegatedTag: (bot) => (bot ? `Permission boundary · moved to AI Butler queue (owner bot: ${bot})` : 'Permission boundary · moved to AI Butler queue'),
     stAiTitle: 'Delegate to AI Butler',
-    stAiDesc: 'Multi-step handoffs, cross-bot permissions, or context review dispatched via read-only prescription',
+    stAiDesc: 'Multi-step handoffs or cross-bot permissions compiled into a diagnostic brief',
     stAiCount: (n) => `${n}`,
     stAiBtn: (n) => `Hand Off to AI Butler (${n})`,
-    stAiBusy: 'Dispatching prescription…',
+    stAiBusy: 'Preparing brief for AI Butler…',
     stAiInProgress: (bot) => (bot ? `AI Handling · ${bot}` : 'AI Handling'),
     stAiOpenChat: 'Open Thread ↗',
     stAiRedispatch: 'Re-send',
     stAiAutoClearHint: 'Clears automatically once the next scan confirms resolution',
     stAiWorkTab: (n) => `${n} oversized work tab${n > 1 ? 's' : ''} (save handoff before rotating)`,
-    stAiStaleItems: (n) => `${n} stalled item${n > 1 ? 's' : ''} needing triage & closure`,
+    stAiStaleItems: (n) => `${n} stalled item alert${n > 1 ? 's' : ''} needing triage & closure`,
     stAiHomeChat: (n) => `${n} oversized bot Home Chat${n > 1 ? 's' : ''} to rotate safely`,
-    stAiLayers: 'Bot model & effort configuration tuning',
+    stAiLayers: (n) => `${n} bot model & effort config tuning`,
     stAiDelegatedMove: (n, bots) => (bots ? `${n} in-group schedule${n > 1 ? 's' : ''} require owner bot (${bots}) to migrate` : `${n} in-group schedule${n > 1 ? 's' : ''} require AI Butler migration`),
     stAiLostReply: (n) => `${n} unposted group repl${n > 1 ? 'ies' : 'y'} to verify`,
     stAiGeneral: (n) => `${n} runtime issue${n > 1 ? 's' : ''} needing investigation`,
     stHumanTitle: 'Needs You',
     stHumanDesc: 'Only steps that must be done directly in the UI',
     stHumanCount: (n) => `${n}`,
+    stHumanGroupSubhead: 'Oversized Group Replacement',
     stHumanGroupIntro: 'Create a fresh group with the same members, then delete the old group',
     stHumanRoomMoveFirst: 'Move schedule first, then swap group',
     stHumanRoomSwapNow: 'Ready to swap to a new group',
-    stHumanCopyRoster: 'Copy roster',
-    stHumanCacheLine: 'Idle workspaces hold reviewable build caches',
+    stHumanCopyRoster: 'Copy member list',
+    stHumanCacheSubhead: 'Build Cache Cleanup',
+    stHumanCacheLine: 'Clean idle project build caches',
     stHumanOpenCleanNest: 'Open CleanNest',
-    stHumanWorktreeLine: 'Merged idle worktrees ready to reclaim',
+    stHumanWorktreeLine: 'Reclaim merged idle worktrees',
     stHumanViewWorktree: 'View commands',
     drawerVitals: 'System Vitals',
     drawerDetails: '7-Dim Details',
+    drawerDetailsMeta: (n) => `${n}`,
+    detailsReconcile: (total, routed, obs, splitMoves, maint, deduped, totalActions) => {
+      const base = obs > 0
+        ? `${total} raw findings (${routed} routed · ${obs} quiet archived)`
+        : `${total} raw findings, all routed`
+      const extras = []
+      if (splitMoves > 0) extras.push(`+${splitMoves} split schedule move${splitMoves > 1 ? 's' : ''}`)
+      if (maint > 0) extras.push(`+${maint} system maintenance`)
+      if (deduped > 0) extras.push(`-${deduped} merged duplicate${deduped > 1 ? 's' : ''}`)
+      return extras.length
+        ? `${base}; ${extras.join(', ')} = ${totalActions} queued actions`
+        : `${base} = ${totalActions} queued actions`
+    },
     drawerFeedback: 'Feedback',
+    drawerFeedbackMeta: 'Local',
+    groupBloatMoveCopiedOk: (n) =>
+      n === 1
+        ? 'Moved 1 schedule and copied member list — create the new group, then delete the old one'
+        : `Moved ${n} schedules and copied member list — create the new group, then delete the old one`,
+    groupBloatMoveManualCopyOk: (n) =>
+      n === 1
+        ? 'Moved 1 schedule. Copy the member list from the box above.'
+        : `Moved ${n} schedules. Copy the member list from the box above.`,
+    groupBloatCopiedSwapHint: 'Copied member list · create new group, then delete old one',
+    groupBloatCopiedOneHint: (name) => `Copied member list for "${name}"`,
     fbTitle: 'Send Feedback',
     fbSub: 'No sign-in needed · anonymized local report, never uploads chats or secrets',
     fbCatLabel: 'Category',
@@ -668,16 +748,6 @@ const I18N = {
     fbCopyAgain: 'Copy Again',
     fbDone: 'Done',
     fbCloseAria: 'Close feedback dialog',
-    groupBloatMoveCopiedOk: (n) =>
-      n === 1
-        ? 'Moved 1 schedule and copied swap list — create the new group, then delete the old one'
-        : `Moved ${n} schedules and copied swap list — create the new group, then delete the old one`,
-    groupBloatMoveManualCopyOk: (n) =>
-      n === 1
-        ? 'Moved 1 schedule. Copy the swap list from the box above.'
-        : `Moved ${n} schedules. Copy the swap list from the box above.`,
-    groupBloatCopiedSwapHint: 'Copied · create new group, then delete old one',
-    groupBloatCopiedOneHint: (name) => `Copied swap list for "${name}"`,
     groupBloatSeatErr: (n) => `${n} critical`,
     groupBloatSeatWarn: (n) => `${n} high`,
     groupBloatScreenLabel: 'Mobile screen',
@@ -847,8 +917,8 @@ const I18N = {
     dimsMeta: (p, t) => `${p}/${t}`,
     dimNoDetails: 'No extra details',
     orcaOffline: 'offline',
-    daemonsOnline: (n, orph) => (typeof orph === 'number' ? `${n} daemons online · Orphans ${orph}` : `${n} daemons online`),
-    orphansLabel: (v) => `Orphans ${v ?? '--'}`,
+    daemonsOnline: (n) => `Runtime healthy · ${n} daemons`,
+    orphansLabel: (v) => `${v ?? '--'} stray helper(s)`,
     diskFreeLabel: (v) => (typeof v === 'number' ? `Disk ${v}G` : 'Disk --'),
     pollLive: (s) => `${s}s live`,
     pollBg: (s) => `${s}s bg`,
@@ -1042,11 +1112,7 @@ function applyStaticLabels() {
   document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en'
   const langBtn = $('langBtn')
   if (langBtn) langBtn.textContent = dict.langSwitchLabel
-  const skinBtn = $('skinBtn')
-  if (skinBtn) {
-    skinBtn.textContent = currentSkin === 'carbon' ? dict.skinCarbon : dict.skinObsidian
-    skinBtn.title = dict.skinTip
-  }
+  syncThemeButton()
   const rescanBtn = $('rescanBtn')
   if (rescanBtn) {
     rescanBtn.textContent = scanning ? dict.rescanBusy : '↻'
@@ -1068,6 +1134,7 @@ function applyStaticLabels() {
   if ($('drawerTabVitalsLbl')) $('drawerTabVitalsLbl').textContent = dict.drawerVitals
   if ($('drawerTabDetailsLbl')) $('drawerTabDetailsLbl').textContent = dict.drawerDetails
   if ($('drawerTabFeedbackLbl')) $('drawerTabFeedbackLbl').textContent = dict.drawerFeedback
+  if ($('drawerTabFeedbackMeta')) $('drawerTabFeedbackMeta').textContent = dict.drawerFeedbackMeta
   if ($('rankExpandLabel')) $('rankExpandLabel').textContent = rankDetailsExpanded ? dict.healthRankCollapse : dict.healthRankExpand
   if (typeof renderFeedbackDialogLabels === 'function') renderFeedbackDialogLabels()
   if (!snapshot) {
@@ -1437,14 +1504,14 @@ function buildRankBrushSvg(grade) {
     svgElement('ellipse', { cx: '118', cy: '23', rx: '1.1', ry: '0.7', transform: 'rotate(-18 118 23)', fill: `url(#${gradId})`, opacity: '0.62' }),
     svgElement('circle', { cx: '15', cy: '89', r: '1.4', fill: `url(#${gradId})`, opacity: '0.68' }),
     svgElement('ellipse', { cx: '10', cy: '83', rx: '1.3', ry: '0.65', transform: 'rotate(-24 10 83)', fill: `url(#${gradId})`, opacity: '0.52' }),
-    // Restrained 18x18 vermilion noble-title seal chop (帝/王/公/侯/伯/子) at bottom-right corner
+    // Enlarged high-clarity vermilion noble-title seal chop (帝/王/公/侯/伯/子) at bottom-right corner
     (() => {
       const seal = RANK_NOBLE_SEALS[grade] || RANK_NOBLE_SEALS.C
       return svgElement('g', {
         class: `rank-seal-chop${seal.doubleFrame ? ' is-emperor' : ''}`,
         'data-seal': seal.char,
         'data-grade': grade,
-        transform: 'translate(105 77) rotate(2.8)',
+        transform: 'translate(99 71) scale(1.28) rotate(2.2)',
       },
         svgElement('rect', {
           class: 'rank-seal-frame',
@@ -1455,7 +1522,7 @@ function buildRankBrushSvg(grade) {
           rx: '2.2',
           fill: seal.doubleFrame ? 'var(--seal-emperor-bg, rgba(196, 48, 38, 0.2))' : 'var(--seal-bg, rgba(201, 56, 46, 0.14))',
           stroke: seal.doubleFrame ? 'var(--seal-emperor-border, #d84336)' : 'var(--seal-border, #c9382e)',
-          'stroke-width': seal.doubleFrame ? '1.42' : '1.3',
+          'stroke-width': seal.doubleFrame ? '1.46' : '1.35',
         }),
         seal.doubleFrame
           ? svgElement('rect', {
@@ -1467,8 +1534,8 @@ function buildRankBrushSvg(grade) {
             rx: '1.3',
             fill: 'none',
             stroke: 'var(--seal-emperor-border, #d84336)',
-            'stroke-width': '0.52',
-            opacity: '0.58',
+            'stroke-width': '0.58',
+            opacity: '0.64',
           })
           : null,
         svgElement('path', {
@@ -1476,7 +1543,7 @@ function buildRankBrushSvg(grade) {
           d: seal.d,
           fill: 'none',
           stroke: seal.doubleFrame ? 'var(--seal-emperor-ink, #e24d40)' : 'var(--seal-ink, #d6453a)',
-          'stroke-width': seal.strokeWidth,
+          'stroke-width': String(Math.max(1.18, Number(seal.strokeWidth) + 0.12)),
           'stroke-linecap': 'round',
           'stroke-linejoin': 'round',
         }),
@@ -2594,7 +2661,11 @@ function renderFindings(snap) {
   const bentoGrid = $('maintenanceBentoGrid')
   const dismissedCount = Number(snap.dismissedCount) || 0
   const tri = triageFindings(snap)
-  const autoNode = renderAutoTier(tri, dismissedCount)
+  // Avoid duplicate legacy "一键自愈 N 项 ✦" strips inside the 7-Dim Details drawer:
+  // primary self-heal lives in the Smart Triage hero hub; keep the legacy strip strictly
+  // when Codex-managed MCP items require dedicated per-server permanent-mute controls.
+  const hasCodexMcp = tri.autoItems.some((item) => item && item.kind === 'fix' && typeof item.muteId === 'string')
+  const autoNode = hasCodexMcp ? renderAutoTier(tri, dismissedCount) : ''
   const hasBatch = Boolean(autoNode)
 
   if (batchBar) {
@@ -2609,7 +2680,15 @@ function renderFindings(snap) {
     renderAutoSlim(snap)
   }
 
-  if (!tri.autoItems.length && !tri.you.length && !tri.later.length) {
+  // When legacy batch strip is hidden, keep auto-fixable findings visible individually in 7-Dim Details
+  // so engineers can still inspect evidence or run targeted single-item fixes without duplicate batch counters.
+  const rawAutoFindings = !hasCodexMcp
+    ? groupFindings((snap.findings || []).filter((f) => f && isBatchAutoFixable(f)))
+    : []
+  const detailsLater = rawAutoFindings.length ? [...rawAutoFindings, ...tri.later] : tri.later
+  const detailsTri = rawAutoFindings.length ? { ...tri, later: detailsLater } : tri
+
+  if (!tri.autoItems.length && !tri.you.length && !detailsLater.length) {
     const partial = snap.dimensions?.find((d) => d.homeChatScan === 'incomplete')
     if (partial) {
       replaceContent(listEl, element('p', { class: 'empty-note' }, partial.summary), renderDismissedFooter(dismissedCount))
@@ -2629,11 +2708,11 @@ function renderFindings(snap) {
   }
 
   const youNodes = tri.you.length ? element('div', { class: 'tier-you' }, tri.you.map((g) => renderYouCard(g, snap))) : ''
-  const showSeparateFooter = !tri.autoItems.length && dismissedCount > 0
+  const showSeparateFooter = !hasBatch && dismissedCount > 0
   replaceContent(listEl,
     batchBar ? '' : autoNode,
     youNodes,
-    renderLaterTier(tri, snap),
+    renderLaterTier(detailsTri, snap),
     showSeparateFooter ? renderDismissedFooter(dismissedCount) : '',
   )
 }
@@ -3857,7 +3936,6 @@ function renderGuardsFooter(snap) {
   const badDaemons = daemons.filter((d) => !d.ok)
   const orphans = mac.orphanMcpCount
   const hasOrphans = typeof orphans === 'number' && orphans > 0
-  const diskStr = dict.diskFreeLabel(mac.diskFreeGb)
 
   if (rtOk && badDaemons.length === 0 && !hasOrphans) {
     const tipParts = [
@@ -3867,9 +3945,8 @@ function renderGuardsFooter(snap) {
     replaceContent(el,
       element('span', { title: tipParts.join(' · ') },
         element('i', { class: 'guard-dot', style: 'display:inline-block;margin-right:5px' }),
-        dict.daemonsOnline(daemons.length, mac.cleannestInstalled !== false ? orphans : null),
+        dict.daemonsOnline(daemons.length),
       ),
-      element('span', {}, diskStr),
     )
     return
   }
@@ -3888,7 +3965,6 @@ function renderGuardsFooter(snap) {
       element('i', { class: 'guard-dot is-warn' }),
       dict.orphansLabel(orphans),
     )] : []),
-    element('span', { class: 'guard-pill' }, diskStr),
   ]
   replaceContent(el, pills)
 }
@@ -3953,6 +4029,7 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
   let pluginCount = 0
   let soulCount = 0
   let mcpCount = 0
+  let dedupedAutoCount = 0
   const activeGroupMoveIds = new Set()
 
   // Group B buckets
@@ -4032,10 +4109,12 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
     if (f.fixable && act) {
       if (act.startsWith('cancel_stuck_automation_run:')) {
         if (pushAutoAct(act)) stuckCount += 1
+        else dedupedAutoCount += 1
         continue
       }
       if (act.startsWith('rerun_automation:')) {
         if (pushAutoAct(act)) rerunCount += 1
+        else dedupedAutoCount += 1
         continue
       }
       if (
@@ -4044,18 +4123,22 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
         act.startsWith('stagger_pi_schedule:')
       ) {
         if (pushAutoAct(act)) schedCalibCount += 1
+        else dedupedAutoCount += 1
         continue
       }
       if (act.startsWith('disable_faulty_plugin:')) {
         if (pushAutoAct(act)) pluginCount += 1
+        else dedupedAutoCount += 1
         continue
       }
       if (act.startsWith('append_soul_no_reply_rule:')) {
         if (pushAutoAct(act)) soulCount += 1
+        else dedupedAutoCount += 1
         continue
       }
       if (act.startsWith('tighten_codex_global_mcp:')) {
         if (pushAutoAct(act)) mcpCount += 1
+        else dedupedAutoCount += 1
         continue
       }
       if (act.startsWith('open_clean_tab:')) {
@@ -4146,7 +4229,7 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
     })))
   }
   if (aiStaleItems.length > 0) {
-    aiLines.push({ kind: 'stale-items', text: dict.stAiStaleItems(aiStaleTotalCount || aiStaleItems.length) })
+    aiLines.push({ kind: 'stale-items', text: dict.stAiStaleItems(aiStaleItems.length) })
     aiSourceItems.push(...aiStaleItems.map((f) => ({
       id: f.id,
       kind: 'stale-items',
@@ -4166,7 +4249,7 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
     })))
   }
   if (aiLayers.length > 0) {
-    aiLines.push({ kind: 'layers', text: dict.stAiLayers })
+    aiLines.push({ kind: 'layers', text: dict.stAiLayers(aiLayers.length) })
     aiSourceItems.push(...aiLayers.map((f) => ({
       id: f.id,
       kind: 'layers',
@@ -4200,6 +4283,11 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
   const aiBatchFindingId = aiSourceItems.length ? `smart-triage-ai:${shortHashHex(aiKeySeed)}` : ''
 
   const humanCount = humanRooms.length + (humanCacheFinding ? 1 : 0) + (humanWorktreeFinding ? 1 : 0)
+  const rawFindingsTotal = findings.length
+  const routedFindingsCount = Math.max(0, rawFindingsTotal - suppressedNoiseCount)
+  const splitScheduleMovesCount = moveGroupCount + aiDelegatedMoves.length
+  const maintenanceExtraCount = (hasSafeOpt ? 1 : 0) + (hasReclaimSlim ? 1 : 0)
+  const totalQueuedActions = autoActions.length + aiSourceItems.length + humanCount
 
   return {
     autoActions,
@@ -4207,7 +4295,7 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
     autoCount: autoActions.length,
     aiLines,
     aiSourceItems,
-    aiCount: aiLines.length,
+    aiCount: aiSourceItems.length,
     aiRawCount: aiSourceItems.length,
     aiBatchFindingId,
     humanRooms,
@@ -4215,7 +4303,13 @@ function buildSmartTriage(snap, slimPreview = lastAutoSlimPreview) {
     humanWorktreeFinding,
     humanCount,
     suppressedNoiseCount,
-    isAllClear: autoActions.length === 0 && aiLines.length === 0 && humanCount === 0,
+    rawFindingsTotal,
+    routedFindingsCount,
+    splitScheduleMovesCount,
+    maintenanceExtraCount,
+    dedupedAutoCount,
+    totalQueuedActions,
+    isAllClear: autoActions.length === 0 && aiSourceItems.length === 0 && humanCount === 0,
   }
 }
 
@@ -4223,11 +4317,11 @@ function buildAiPrescription(snap, tri, lang) {
   const isEn = lang === 'en'
   const lines = []
   if (isEn) {
-    lines.push(`Doctor v${snap?.pluginVersion || '2.0.1'} Smart Triage Read-Only Prescription (${tri.aiSourceItems.length} item(s))`)
+    lines.push(`Doctor v${snap?.pluginVersion || '2.0.1'} Diagnostic Brief (${tri.aiSourceItems.length} item(s))`)
     lines.push('Guardrails: Read-only audit first; never write Orca SQLite; never interrupt active worktrees; ask confirmation before risky mutations.')
     lines.push('Items to handle:')
   } else {
-    lines.push(`Doctor v${snap?.pluginVersion || '2.0.1'} 智能分诊只读处方单（共 ${tri.aiSourceItems.length} 项）`)
+    lines.push(`Doctor v${snap?.pluginVersion || '2.0.1'} 智能分诊诊断要点（共 ${tri.aiSourceItems.length} 项）`)
     lines.push('安全边界：先只读核验再处理，严禁写 Orca SQLite，严禁中断进行中的活跃工作区，涉及不可逆改动前先确认。')
     lines.push('待闭环事项：')
   }
@@ -4283,6 +4377,24 @@ function renderHealthHead(snap, tri) {
       if (tri.aiCount > 0) segs.push(dict.healthSummaryAi(tri.aiCount))
       if (tri.humanCount > 0) segs.push(dict.healthSummaryHuman(tri.humanCount))
       subEl.textContent = segs.join(' · ')
+    }
+  }
+  const reconcileEl = $('detailsReconcileBar')
+  if (reconcileEl) {
+    if (tri.rawFindingsTotal > 0) {
+      reconcileEl.hidden = false
+      reconcileEl.textContent = dict.detailsReconcile(
+        tri.rawFindingsTotal,
+        tri.routedFindingsCount,
+        tri.suppressedNoiseCount,
+        tri.splitScheduleMovesCount,
+        tri.maintenanceExtraCount,
+        tri.dedupedAutoCount,
+        tri.totalQueuedActions,
+      )
+    } else {
+      reconcileEl.hidden = true
+      reconcileEl.textContent = ''
     }
   }
   if (expandBtn) {
@@ -4483,6 +4595,7 @@ function renderSmartTriage(snap) {
       })
       humanSections.push(
         element('div', { class: 'st-human-group' },
+          element('div', { class: 'st-human-subhead' }, dict.stHumanGroupSubhead),
           element('p', { class: 'st-human-intro' }, dict.stHumanGroupIntro),
           element('div', { class: 'st-human-list' }, roomRows),
         ),
@@ -4519,7 +4632,10 @@ function renderSmartTriage(snap) {
     }
     if (extraRows.length > 0) {
       humanSections.push(
-        element('div', { class: `st-human-list${tri.humanRooms.length > 0 ? ' is-separated' : ''}` }, extraRows),
+        element('div', { class: `st-human-group${tri.humanRooms.length > 0 ? ' is-separated' : ''}` },
+          element('div', { class: 'st-human-subhead' }, dict.stHumanCacheSubhead),
+          element('div', { class: 'st-human-list' }, extraRows),
+        ),
       )
     }
     cards.push(
@@ -4541,6 +4657,7 @@ function renderSmartTriage(snap) {
 }
 
 function renderDrawerDockMeta(snap) {
+  const dict = t()
   const mac = snap?.vitals?.mac || {}
   const vitalsMeta = $('drawerTabVitalsMeta')
   if (vitalsMeta) {
@@ -4551,7 +4668,7 @@ function renderDrawerDockMeta(snap) {
   const detailsMeta = $('drawerTabDetailsMeta')
   if (detailsMeta) {
     const total = Array.isArray(snap?.findings) ? snap.findings.length : 0
-    detailsMeta.textContent = `${total}`
+    detailsMeta.textContent = dict.drawerDetailsMeta ? dict.drawerDetailsMeta(total) : `${total}`
   }
 }
 
@@ -5129,18 +5246,30 @@ async function openCleanNestRepo() {
 
 async function doToggleSkin() {
   if (switchingSkin) return
-  const next = currentSkin === 'carbon' ? 'obsidian' : 'carbon'
-  applySkin(next)
+  let nextSkin = currentSkin
+  let nextTheme = currentTheme
+  if (currentTheme === 'light') {
+    nextTheme = 'dark'
+    nextSkin = 'obsidian'
+  } else if (currentSkin === 'obsidian') {
+    nextTheme = 'dark'
+    nextSkin = 'carbon'
+  } else {
+    nextTheme = 'light'
+    nextSkin = 'obsidian'
+  }
+  applyTheme(nextTheme)
+  applySkin(nextSkin)
   applyStaticLabels()
   if (snapshot) {
-    renderAll({ ...snapshot, skin: next })
+    renderAll({ ...snapshot, skin: nextSkin })
   }
   if (!api?.plugin) return
   switchingSkin = true
   const btn = $('skinBtn')
   if (btn) btn.disabled = true
   try {
-    await api.plugin.request('doctor.setSkin', { skin: next })
+    await api.plugin.request('doctor.setSkin', { skin: nextSkin })
   } catch {
     // local preference already applied visually
   } finally {

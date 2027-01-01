@@ -31,34 +31,33 @@
       <div class="banner" id="feedbackBanner" role="status" hidden></div>
 
       <main class="content">
-        <!-- 段 1：顶部极简健康头（精致毛笔朱印徽章 + 整体健康状态与行动概览） -->
+        <!-- 段 1：顶部极简健康头（主视觉：健康态与行动结论；次级栏：清晰朱印身份与算力展开） -->
         <section class="health-head-card" id="optimizerSection" aria-labelledby="healthHeadline">
-          <div class="health-head-main">
-            <div class="health-identity machine-token-usage" id="machineTokenUsage" aria-live="polite">
-              <div class="rank-badge-stage is-compact" id="machineTokenBadgeStage" data-grade="none" role="img" aria-label="Rank pending"></div>
-              <div class="health-identity-copy">
-                <div class="health-status-row">
-                  <span class="health-state-title" id="healthHeadline">--</span>
-                  <span class="health-dim-pill mono" id="healthDimSummary">-/7</span>
-                </div>
-                <p class="health-triage-summary" id="healthTriageSummary">--</p>
-                <div class="health-rank-meta">
-                  <span class="machine-token-tier" id="machineTokenTier">--</span>
-                  <span class="machine-token-main mono" id="machineTokenMain">--</span>
-                </div>
-              </div>
-              <button
-                type="button"
-                class="health-expand-btn"
-                id="rankExpandBtn"
-                aria-expanded="false"
-                aria-controls="rankDetailsPanel"
-                title="展开算力认证明细"
-              >
-                <span id="rankExpandLabel">算力</span>
-                <span class="health-expand-chev" aria-hidden="true">▾</span>
-              </button>
+          <div class="health-primary-block">
+            <div class="health-status-row">
+              <span class="health-state-title" id="healthHeadline">--</span>
+              <span class="health-dim-pill mono" id="healthDimSummary">-/7</span>
             </div>
+            <p class="health-triage-summary" id="healthTriageSummary">--</p>
+          </div>
+
+          <div class="health-identity-bar machine-token-usage" id="machineTokenUsage" aria-live="polite">
+            <div class="rank-badge-stage is-compact" id="machineTokenBadgeStage" data-grade="none" role="img" aria-label="Rank pending"></div>
+            <div class="health-rank-copy">
+              <div class="machine-token-tier" id="machineTokenTier">--</div>
+              <div class="machine-token-main mono" id="machineTokenMain">--</div>
+            </div>
+            <button
+              type="button"
+              class="health-expand-btn"
+              id="rankExpandBtn"
+              aria-expanded="false"
+              aria-controls="rankDetailsPanel"
+              title="展开算力认证明细"
+            >
+              <span id="rankExpandLabel">算力</span>
+              <span class="health-expand-chev" aria-hidden="true">▾</span>
+            </button>
           </div>
 
           <div class="health-rank-details" id="rankDetailsPanel" hidden>
@@ -134,6 +133,7 @@
               aria-controls="feedbackDialog"
             >
               <span class="drawer-tab-lbl" id="drawerTabFeedbackLbl">意见反馈</span>
+              <span class="drawer-tab-meta" id="drawerTabFeedbackMeta">免登录</span>
             </button>
           </div>
 
@@ -243,6 +243,7 @@
 
           <!-- 抽屉 2：7 维详情（完整 7 维诊断 + 逐条工程师 findings + 定向修复/忽略/深度会诊） -->
           <div class="drawer-pane" id="drawerPaneDetails" data-drawer-pane="details" role="tabpanel" aria-labelledby="drawerTabDetails" hidden>
+            <p class="details-reconcile-bar" id="detailsReconcileBar" hidden></p>
             <section class="heal-strip-shell" id="batchOptimizeBar" aria-label="Batch Safe Optimize" hidden></section>
 
             <section class="section-triage" id="findingsSection" aria-label="Engineer Findings View">

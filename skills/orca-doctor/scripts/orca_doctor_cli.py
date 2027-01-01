@@ -2405,7 +2405,7 @@ def _check_active_group_member_bloat(
             copy_commands: list[dict[str, Any]] = [
                 {
                     "id": f"{fid}:swap-list",
-                    "label": tr(lang, "复制换群名单", "Copy swap list"),
+                    "label": tr(lang, "复制拉人名单", "Copy member list"),
                     "text": swap_text,
                 }
             ]

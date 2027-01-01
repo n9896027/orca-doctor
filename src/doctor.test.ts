@@ -1239,10 +1239,10 @@ test('panel renders minimal smart group bloat card in default view and keeps ful
   assert.ok(!surfaceText.includes('工具 70%'))
   assert.ok(!surfaceText.includes('grok'))
   assert.ok(!surfaceText.includes('antigravity'))
-  // State A adaptive primary + lightweight secondary + details trigger
-  assert.ok(surfaceHtml.includes('一键迁定时并复制换群名单'))
+  // State A adaptive primary + lightweight secondary + details trigger (unified member-list wording)
+  assert.ok(surfaceHtml.includes('一键迁定时并复制拉人名单'))
   assert.ok(surfaceHtml.includes('data-gb-move-copy="move_automation_runs_in:05a2b06d-5981-4d24-87e5-331ed2c950a4"'))
-  assert.ok(surfaceHtml.includes('复制换群名单'))
+  assert.ok(surfaceHtml.includes('复制拉人名单'))
   assert.ok(surfaceHtml.includes('查看细节'))
   // Full technical evidence stays preserved inside collapsed details drawer
   assert.ok(drawerHtml.includes('4.20 / 1.80 MB'))
@@ -1257,7 +1257,7 @@ test('panel renders minimal smart group bloat card in default view and keeps ful
   assert.ok(drawerHtml.includes('每日 09:05 早报'))
   assert.ok(drawerHtml.includes('05a2b06d'))
   assert.ok(drawerHtml.includes('0 群内定时'))
-  assert.ok(drawerHtml.includes('复制此群名单'))
+  assert.ok(drawerHtml.includes('复制拉人名单'))
   assert.ok(drawerHtml.includes('data-dismiss-ids="group-chat-bloat-grp00001"'))
   assert.ok(drawerHtml.includes('data-dismiss-ids="group-chat-bloat-grp00002"'))
   // Decimal-MB units only: no mixed MiB presentation
@@ -1301,15 +1301,15 @@ test('panel group bloat card switches cleanly between State A (multi-schedule ba
     },
     copyCommands: [{ id: 'group-chat-bloat-zero0001:swap-list', label: 'Copy swap list', text: '[Zero Room] New group (3 bots): alpha, beta, quiet-bot' }],
   }
-  // State B (0 schedules): primary is Copy swap list, secondary is Hand off to Bot, zero schedule chatter
+  // State B (0 schedules): primary is Copy member list, secondary is Hand off to Bot, zero schedule chatter
   const snapZero = { ...makeSnapshot(), findings: [zeroOnly] }
   const { ctx: ctxZ, els: elsZ } = renderDoctorPanel('en-US', snapZero as unknown as Record<string, unknown>)
   runInContext(`snapshot = ${JSON.stringify(snapZero)}; renderFindings(snapshot)`, ctxZ)
   const htmlZ = elsZ.findingsBody.innerHTML
   assert.ok(htmlZ.includes('data-gb-state="ready-to-swap"'))
-  assert.ok(htmlZ.includes('Copy swap list'))
+  assert.ok(htmlZ.includes('Copy member list'))
   assert.ok(htmlZ.includes('Hand off to Bot'))
-  assert.ok(!htmlZ.includes('Move schedules &amp; copy swap list'))
+  assert.ok(!htmlZ.includes('Move schedules &amp; copy member list'))
   assert.ok(htmlZ.includes('[Zero Room] New group (3 bots): alpha, beta, quiet-bot'))
 
   // State A (>=2 schedules): primary uses batch move_group_automations action and transitions to State B on success
@@ -1380,7 +1380,7 @@ test('panel group bloat card switches cleanly between State A (multi-schedule ba
   assert.equal(reqCalls.filter((c) => c.method === 'doctor.fix').length, 2)
   assert.equal(copiedTexts[0], cleanText)
   assert.ok(elsM.findingsBody.innerHTML.includes('data-gb-state="ready-to-swap"'))
-  assert.ok(elsM.findingsBody.innerHTML.includes('已安全迁走 2 个定时，换群名单已复制'))
+  assert.ok(elsM.findingsBody.innerHTML.includes('已安全迁走 2 个定时，拉人名单已复制'))
   assert.ok(elsM.findingsBody.innerHTML.includes('交给 Bot 跟进'))
 })
 
@@ -1831,12 +1831,23 @@ function renderDoctorPanel(language: string, snap: Record<string, unknown>) {
   const panelPath = resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.js')
   const source = readFileSync(panelPath, 'utf8')
   const els: Record<string, HTMLElement> = {}
+  const rootClasses = new Set<string>()
   const sandbox = {
     orca: {},
     els,
     document: {
       documentElement: {
-        classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+        classList: {
+          contains: (name: string) => rootClasses.has(name),
+          toggle: (name: string, force?: boolean) => {
+            const on = force === undefined ? !rootClasses.has(name) : Boolean(force)
+            if (on) rootClasses.add(name)
+            else rootClasses.delete(name)
+            return on
+          },
+          add: (name: string) => { rootClasses.add(name) },
+          remove: (name: string) => { rootClasses.delete(name) },
+        },
         dataset: {},
         lang: '',
       },
@@ -3887,12 +3898,35 @@ test('panel Smart Triage HUD deduplicates 15 findings into 3 calm queues with ze
   assert.ok(html.includes('取消 2 条停滞的自动化运行'))
   assert.ok(html.includes('重跑 2 个失败的自动化'))
   assert.ok(html.includes('迁走 1 个群内定时任务'))
-  assert.ok(html.includes('3 项滞留任务需要核查并收口'))
-  assert.ok(html.includes('交给 AI 管家处理（4 项）'))
+  assert.ok(html.includes('2 条滞留任务提醒待核查收口'))
+  assert.ok(html.includes('交给 AI 管家处理（5 项）'))
   assert.ok(html.includes('项目同步群'))
   assert.ok(html.includes('研发讨论群'))
   assert.ok(html.includes('复制拉人名单'))
   assert.ok(html.includes('打开 CleanNest'))
+  assert.ok(els.detailsReconcileBar.textContent.includes('共 15 条原始发现（12 条进首屏 · 3 条低噪留档）；含 1 项群定时拆出迁移，首屏共 13 项行动'))
+  const triInvariant = runInContext(`buildSmartTriage(snapshot, null)`, ctx) as {
+    rawFindingsTotal: number
+    routedFindingsCount: number
+    suppressedNoiseCount: number
+    splitScheduleMovesCount: number
+    maintenanceExtraCount: number
+    dedupedAutoCount: number
+    totalQueuedActions: number
+    autoCount: number
+    aiCount: number
+    humanCount: number
+  }
+  assert.equal(triInvariant.rawFindingsTotal, triInvariant.routedFindingsCount + triInvariant.suppressedNoiseCount)
+  assert.equal(
+    triInvariant.totalQueuedActions,
+    triInvariant.routedFindingsCount + triInvariant.splitScheduleMovesCount + triInvariant.maintenanceExtraCount - triInvariant.dedupedAutoCount,
+  )
+  assert.equal(triInvariant.totalQueuedActions, triInvariant.autoCount + triInvariant.aiCount + triInvariant.humanCount)
+  // Details drawer suppresses legacy "一键自愈 N 项" strip for non-Codex-MCP findings
+  runInContext(`renderFindings(snapshot)`, ctx)
+  assert.equal(els.batchOptimizeBar.hidden, true)
+  assert.equal(els.batchOptimizeBar.innerHTML.includes('一键自愈'), false)
   // Zero engineering jargon on the main Needs You & Smart Triage surface
   for (const jargon of ['10.68 MB', '187 KB', '1300.7 MiB', '工具 70%', '44444444', 'grok', 'antigravity', '扫描不完整', '无法核验 MCP']) {
     assert.equal(html.includes(jargon), false, `Smart Triage main surface must not expose jargon: ${jargon}`)
@@ -3997,7 +4031,7 @@ test('panel Smart Triage smart-heal receipt routes permission-denied schedule in
   // Delegate Group B to AI Butler -> shows AI Handling badge + Open Thread button
   await runInContext('doDelegateAiQueue(false)', ctx)
   assert.equal(consultCalls.length, 1)
-  assert.ok(String(consultCalls[0].symptom).includes('只读处方单'))
+  assert.ok(String(consultCalls[0].symptom).includes('诊断要点'))
   const handlingHtml = els.smartTriageBody.innerHTML
   assert.ok(handlingHtml.includes('AI 处理中 · orca-doctor'))
   assert.ok(handlingHtml.includes('打开处理会话 ↗'))
@@ -4092,4 +4126,44 @@ test('panel native <dialog> feedback form enforces 600-char limit, strips secret
   // Sanitized body stays <= 600 chars
   const sanitized = runInContext(`sanitizeFeedbackUserText(${JSON.stringify('a'.repeat(800))})`, ctx) as string
   assert.equal(sanitized.length, 600)
+})
+
+test('panel theme button reflects dark/carbon/light state truthfully, cycles across themes, and keeps semantic colors consistent', async () => {
+  const snap = makeSnapshot()
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  // Dark obsidian state
+  runInContext(`applyTheme('dark'); applySkin('obsidian'); applyStaticLabels()`, ctx)
+  assert.equal(els.skinBtn.textContent, '☾ 黑曜')
+  assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
+
+  // Cycle 1: dark obsidian -> dark carbon
+  await runInContext('doToggleSkin()', ctx)
+  assert.equal(els.skinBtn.textContent, '◆ 碳金')
+  assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
+
+  // Cycle 2: dark carbon -> light mode (must NEVER show ◆ 黑曜 on light mode)
+  await runInContext('doToggleSkin()', ctx)
+  assert.equal(els.skinBtn.textContent, '☀ 浅色')
+  assert.equal(ctx.document.documentElement.dataset.theme, 'light')
+  assert.equal(ctx.document.documentElement.classList.contains('light'), true)
+  assert.equal(els.skinBtn.textContent.includes('黑曜'), false)
+
+  // Cycle 3: light -> dark obsidian
+  await runInContext('doToggleSkin()', ctx)
+  assert.equal(els.skinBtn.textContent, '☾ 黑曜')
+  assert.equal(ctx.document.documentElement.dataset.theme, 'dark')
+  assert.equal(ctx.document.documentElement.classList.contains('light'), false)
+
+  // Footer omits jargon "孤儿 0" and duplicate disk free figure when healthy
+  runInContext(`renderGuardsFooter(${JSON.stringify(snap)})`, ctx)
+  assert.equal(els.runtimeGuardsBar.textContent.includes('孤儿'), false)
+  assert.equal(els.runtimeGuardsBar.textContent.includes('磁盘'), false)
+  assert.ok(els.runtimeGuardsBar.textContent.includes('运行正常'))
+
+  // CSS semantic green unified across Obsidian, Carbon, and Light themes
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../panel/doctor.css'), 'utf8')
+  assert.ok(cssBlock(css, ':root,\nhtml[data-skin="obsidian"]').includes('--ok: #34d399'))
+  assert.ok(cssBlock(css, 'html[data-skin="carbon"]').includes('--ok: #34d399'))
+  assert.ok(cssBlock(css, 'html.light').includes('--ok: #059669'))
+  assert.ok(cssBlock(css, '.matrix-cell.is-advisory .matrix-dot').includes('#e2a738'))
 })
