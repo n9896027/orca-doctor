@@ -1567,44 +1567,67 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(dim["status"], "error")
 
             f_by_id = {f["id"]: f for f in findings}
-            self.assertEqual(len(findings), 4)
-            self.assertEqual(len(f_by_id), 4)
-            self.assertIn("group-chat-bloat-grp11111-alpha-bot", f_by_id)
-            self.assertIn("group-chat-bloat-grp11111-beta-bot", f_by_id)
-            self.assertIn("group-chat-bloat-grp11111-tth-activ-alpha-bot", f_by_id)
-            self.assertIn("group-chat-bloat-grp22222-alpha-bot", f_by_id)
+            # v1.9.1: one aggregated card per room instead of one flat card per member
+            self.assertEqual(len(findings), 3)
+            self.assertEqual(len(f_by_id), 3)
+            self.assertIn("group-chat-bloat-grp11111", f_by_id)
+            self.assertIn("group-chat-bloat-grp11111-tth-activ", f_by_id)
+            self.assertIn("group-chat-bloat-grp22222", f_by_id)
 
-            f_err = f_by_id["group-chat-bloat-grp11111-alpha-bot"]
+            f_err = f_by_id["group-chat-bloat-grp11111"]
             self.assertEqual(f_err["severity"], "error")
             self.assertEqual(f_err["dimension"], "home_chat_bloat")
             self.assertIs(f_err["fixable"], False)
             self.assertIsNone(f_err["fixAction"])
             self.assertIsNone(f_err["fixLabel"])
             self.assertIn("Growth Ops", f_err["title"])
-            self.assertIn("AlphaBot", f_err["title"])
-            self.assertIn("4000.0 KB", f_err["title"])
-            self.assertIn("output_blob 1200.0 KB", f_err["evidence"])
+            self.assertIn("严重 1 席", f_err["title"])
+            self.assertIn("偏高 1 席", f_err["title"])
+            # MiB-consistent units: 4000 KB renders as 3.9 MiB; blob 1200 KB is 23% (<30%) so it shows size
+            self.assertIn("3.9 MiB", f_err["evidence"])
+            self.assertIn("工具 1.2 MiB", f_err["evidence"])
+            self.assertIn("0 群内定时", f_err["evidence"])
             self.assertIn("移出群聊再重新加回", f_err["evidence"])
             self.assertIn("--chat new", f_err["evidence"])
-
-            # v1.4 structured fields: one merge key for every bloated group member, numeric meter, short row text
-            f_beta = f_by_id["group-chat-bloat-grp11111-beta-bot"]
-            self.assertEqual(f_err["groupKey"], "group-chat-bloat")
-            self.assertEqual(f_beta["groupKey"], "group-chat-bloat")
-            self.assertEqual(f_by_id["group-chat-bloat-grp22222-alpha-bot"]["groupKey"], "group-chat-bloat")
-            self.assertTrue(f_err["groupTitle"])
-            self.assertTrue(f_err["hint"])
-            self.assertEqual(f_err["metric"]["currentKb"], 4000.0)
-            self.assertGreater(f_err["metric"]["limitKb"], 0)
-            self.assertIn("AlphaBot", f_err["summary"])
-            self.assertIn("Growth Ops", f_err["summary"])
+            # The remove-and-re-add hint appears exactly once per card (no 7x repeated ban)
+            self.assertEqual(f_err["hint"].count("移出再加回"), 1)
             self.assertEqual(len(f_err["steps"]), 1)
             self.assertIn("AlphaBot", f_err["steps"][0])
-            self.assertIn("Growth Ops", f_err["steps"][0])
+            self.assertEqual(f_err["summary"], "Growth Ops · 严重 1 席 · 偏高 1 席")
+            self.assertEqual(f_err["metric"]["currentKb"], 4000.0)
+            self.assertEqual(f_err["metric"]["limitKb"], 3500.0)
+            gb = f_err["groupBloat"]
+            self.assertEqual(gb["groupName"], "Growth Ops")
+            self.assertEqual(gb["scope"], "group")
+            self.assertEqual(gb["flaggedCount"], 2)
+            self.assertEqual(gb["totalMembers"], 2)
+            self.assertEqual(gb["errorCount"], 1)
+            self.assertEqual(gb["warningCount"], 1)
+            self.assertEqual(len(gb["members"]), 2)
+            self.assertEqual(gb["members"][0]["botName"], "AlphaBot")
+            self.assertEqual(gb["members"][0]["blobPct"], 23)
+            self.assertEqual(gb["members"][1]["botName"], "BetaBot")
+            self.assertEqual(gb["members"][1]["blobPct"], 13)
+            self.assertEqual(gb["automations"], [])
+            swap = f_err["copyCommands"][0]
+            self.assertEqual(swap["label"], "复制换群清单")
+            self.assertIn("AlphaBot、BetaBot", swap["text"])
+            self.assertIn("1. 新建群组并拉入以上全部成员 Bot", swap["text"])
 
-            self.assertEqual(f_by_id["group-chat-bloat-grp11111-beta-bot"]["severity"], "warning")
-            self.assertEqual(f_by_id["group-chat-bloat-grp11111-tth-activ-alpha-bot"]["severity"], "warning")
-            self.assertEqual(f_by_id["group-chat-bloat-grp22222-alpha-bot"]["severity"], "warning")
+            self.assertEqual(f_by_id["group-chat-bloat-grp11111-tth-activ"]["severity"], "warning")
+            self.assertEqual(f_by_id["group-chat-bloat-grp22222"]["severity"], "warning")
+            # Unique merge key per room -> exactly one triage card per group
+            self.assertEqual(f_err["groupKey"], "group-chat-bloat:group-chat-bloat-grp11111")
+            self.assertEqual(
+                f_by_id["group-chat-bloat-grp11111-tth-activ"]["groupKey"],
+                "group-chat-bloat:group-chat-bloat-grp11111-tth-activ",
+            )
+            self.assertEqual(
+                f_by_id["group-chat-bloat-grp22222"]["groupKey"],
+                "group-chat-bloat:group-chat-bloat-grp22222",
+            )
+            self.assertTrue(f_err["groupTitle"])
+            self.assertTrue(f_err["hint"])
 
             # Verify zero leakage of chat prose & zero inclusion of former/orphan sessions
             serialized = json.dumps({"dim": dim, "findings": findings, "vitals": vitals}, ensure_ascii=False)
@@ -1618,6 +1641,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertEqual(len(gchats), 5)
             self.assertEqual(gchats[0]["kb"], 4000.0)
             self.assertEqual(gchats[0]["blobKb"], 1200.0)
+            self.assertEqual(gchats[0]["blobPct"], 23)
             self.assertEqual(gchats[-1]["kb"], 500.0)
             self.assertEqual(gchats[-1]["status"], "ok")
 
@@ -1805,18 +1829,19 @@ class TestOrcaDoctorCli(unittest.TestCase):
             )
             dim, findings, _ = cli._check_home_chat_bloat(paths, lang="en")
             self.assertEqual(dim["status"], "error")
-            sev_by_id = {f["id"]: f["severity"] for f in findings}
-            self.assertEqual(
-                sev_by_id,
-                {
-                    "group-chat-bloat-grp-thre-local-warn": "warning",
-                    "group-chat-bloat-grp-thre-local-err": "error",
-                },
-            )
-            warn_f = next(f for f in findings if f["id"] == "group-chat-bloat-grp-thre-local-warn")
-            err_f = next(f for f in findings if f["id"] == "group-chat-bloat-grp-thre-local-err")
-            self.assertIn("target < 800 KB", warn_f["evidence"])
-            self.assertIn("limit 1800 KB", err_f["evidence"])
+            # v1.9.1: both pi members live in one room -> one aggregated card
+            self.assertEqual(len(findings), 1)
+            f = findings[0]
+            self.assertEqual(f["id"], "group-chat-bloat-grp-thre")
+            self.assertEqual(f["severity"], "error")
+            self.assertIn("1 critical · 1 high", f["title"])
+            self.assertIn("LocalWarn (pi) high 900 KB", f["evidence"])
+            self.assertIn("LocalErr (pi) critical 1.9 MiB", f["evidence"])
+            self.assertIn("limit 800 KB/1.8 MiB", f["evidence"])
+            # 1200 KB stays under the cloud warn threshold (1500 KB) -> not flagged
+            self.assertNotIn("CloudBot", f["evidence"])
+            self.assertEqual(f["groupBloat"]["flaggedCount"], 2)
+            self.assertEqual(f["groupBloat"]["totalMembers"], 4)
 
     def test_group_member_bloat_graceful_degradation_and_case_fallback(self) -> None:
         base_bots = [{"id": "b1", "name": "Alpha", "folder": "alpha", "agent": "antigravity", "chatSessionId": "h1"}]
@@ -1869,7 +1894,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             dim, findings, _ = cli._check_home_chat_bloat(paths, lang="en")
             self.assertEqual(dim["status"], "warning")
             self.assertEqual(len(findings), 1)
-            self.assertEqual(findings[0]["id"], "group-chat-bloat-g-case-1-alpha")
+            self.assertEqual(findings[0]["id"], "group-chat-bloat-g-case-1")
 
     def test_group_member_bloat_bilingual_and_full_audit_schema(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1914,17 +1939,17 @@ class TestOrcaDoctorCli(unittest.TestCase):
                 self.assertEqual(len(snap["telemetry"]["groupChats"]), 1)
                 self.assertEqual(snap["telemetry"]["groupChats"][0]["groupName"], "Ops Briefing")
 
-            f_zh = next(f for f in snap_zh["findings"] if f["id"] == "group-chat-bloat-grp33333-bot")
+            f_zh = next(f for f in snap_zh["findings"] if f["id"] == "group-chat-bloat-grp33333")
             self.assertIn("Ops Briefing", f_zh["title"])
-            self.assertIn("CoordBot", f_zh["title"])
+            self.assertEqual(f_zh["groupBloat"]["members"][0]["botName"], "CoordBot")
             self.assertIn("移出群聊再重新加回", f_zh["evidence"])
             self.assertIn("0 KB 新会话", f_zh["evidence"])
             self.assertIn("--chat new", f_zh["evidence"])
 
-            f_en = next(f for f in snap_en["findings"] if f["id"] == "group-chat-bloat-grp33333-bot")
+            f_en = next(f for f in snap_en["findings"] if f["id"] == "group-chat-bloat-grp33333")
             self.assertIn("Ops Briefing", f_en["title"])
-            self.assertIn("CoordBot", f_en["title"])
-            self.assertIn("Remove this bot from the group in Group Settings", f_en["evidence"])
+            self.assertEqual(f_en["groupBloat"]["members"][0]["botName"], "CoordBot")
+            self.assertIn("Remove the bot(s) from the group in Group Settings", f_en["evidence"])
             self.assertIn("0 KB", f_en["evidence"])
             self.assertIn("--chat new", f_en["evidence"])
 
@@ -2300,7 +2325,10 @@ class TestOrcaDoctorCli(unittest.TestCase):
             _dim, findings, _ = cli._check_home_chat_bloat(paths, lang="zh")
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "unsafe")
-            self.assertEqual(f["groupKey"], "group-chat-bloat-freeze-risk")
+            self.assertTrue(f["groupKey"].startswith("group-chat-bloat-freeze-risk"))
+            # Exactly one red do-not-remove instruction, on the card hint
+            self.assertEqual(f["hint"].count("别移出单个 Bot"), 1)
+            self.assertIn("先迁走群内定时", f["hint"])
             self.assertGreaterEqual(f["freezeCheck"]["projectedKb"], cli.GROUP_FREEZE_SAFE_LAST40_KB)
             joined = "\n".join(f["steps"])
             self.assertIn("别移出", joined)
@@ -2317,7 +2345,7 @@ class TestOrcaDoctorCli(unittest.TestCase):
             _dim, findings, _ = cli._check_home_chat_bloat(paths, lang="zh")
             f = next(x for x in findings if x["id"].startswith("group-chat-bloat-"))
             self.assertEqual(f["freezeCheck"]["state"], "safe")
-            self.assertEqual(f["groupKey"], "group-chat-bloat")
+            self.assertTrue(f["groupKey"].startswith("group-chat-bloat:"))
             self.assertIn("移出「HeavyBot」再加回", f["steps"][0])
             self.assertIn("安全", f["steps"][0])
 
@@ -2333,6 +2361,164 @@ class TestOrcaDoctorCli(unittest.TestCase):
             self.assertIn("4.3 MiB", f["steps"][0])
             frozen = [x for x in findings if x["id"].startswith("group-frozen-bloat-")]
             self.assertEqual(len(frozen), 1)
+
+    def test_group_member_bloat_cross_scans_in_group_schedules(self) -> None:
+        aid_a = "05a2b06d-5981-4d24-87e5-331ed2c950a4"
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._setup_group_bloat_fixture(
+                Path(td),
+                profile_bots=[
+                    {"id": "b1", "name": "ToolBot", "folder": "tool-bot", "agent": "antigravity", "chatSessionId": "h1"},
+                    {"id": "b2", "name": "HeavyBot", "folder": "heavy-bot", "agent": "antigravity", "chatSessionId": "h2"},
+                ],
+                groups=[
+                    (
+                        "grpsched-aaaa-1111-2222-333333333333",
+                        {
+                            "id": "grpsched-aaaa-1111-2222-333333333333",
+                            "name": "Schedule Room",
+                            "members": [{"botId": "b1", "sessionId": "bot-group-member-tool-0001"}],
+                        },
+                    ),
+                    (
+                        "grpplain-bbbb-1111-2222-333333333333",
+                        {
+                            "id": "grpplain-bbbb-1111-2222-333333333333",
+                            "name": "Plain Room",
+                            "members": [{"botId": "b2", "sessionId": "bot-group-member-heavy-0002"}],
+                        },
+                    ),
+                ],
+                journal_items=[
+                    # 2000 KB payload + 4700 KB blob -> 70% tool output share
+                    ("bot-group-member-tool-0001", 2000 * 1024, 4700 * 1024, "TOOL_SECRET"),
+                    ("bot-group-member-heavy-0002", 2000 * 1024, 0, "HEAVY_SECRET"),
+                ],
+            )
+            autos_payload = {
+                "automations": [
+                    {
+                        "id": aid_a,
+                        "name": "Daily Report sk-abcdef1234567890zz",
+                        "enabled": True,
+                        "bot": {"runsIn": "chat", "chat": {"sessionId": "bot-group-member-tool-0001", "title": "Schedule Room"}},
+                    },
+                    {
+                        "id": "99999999-1111-4d24-87e5-331ed2c950a4",
+                        "name": "Disabled one",
+                        "enabled": False,
+                        "bot": {"runsIn": "chat", "chat": {"sessionId": "bot-group-member-tool-0001"}},
+                    },
+                    {
+                        "id": "88888888-1111-4d24-87e5-331ed2c950a4",
+                        "name": "Home chat one",
+                        "enabled": True,
+                        "bot": {"runsIn": "chat", "chat": {"sessionId": "h1"}},
+                    },
+                ]
+            }
+
+            def fake(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                if args[:2] == ["automations", "list"]:
+                    return True, autos_payload, ""
+                return False, None, "unexpected"
+
+            with mock.patch.object(cli, "_run_orca_json", side_effect=fake):
+                _dim, findings, _vitals = cli._check_home_chat_bloat(paths, lang="zh")
+
+            self.assertEqual(len(findings), 2)
+            by_name = {f["groupBloat"]["groupName"]: f for f in findings}
+            sched = by_name["Schedule Room"]
+            plain = by_name["Plain Room"]
+
+            # Dark-mine detection: 1 enabled in-group schedule, redacted name, short id
+            self.assertEqual(sched["groupBloat"]["automations"], [
+                {"id": aid_a, "shortId": "05a2b06d", "name": "Daily Report <REDACTED>"},
+            ])
+            self.assertIn("群内定时 1 条", sched["evidence"])
+            self.assertIn("05a2b06d", sched["evidence"])
+            self.assertIn("直接删旧群会断流", sched["evidence"])
+            self.assertNotIn("sk-abcdef", sched["evidence"])
+            # Single bound automation -> allowlisted self-heal action
+            self.assertTrue(sched["fixable"])
+            self.assertEqual(sched["fixAction"], f"move_automation_runs_in:{aid_a}")
+            self.assertEqual(sched["fixLabel"], "迁走群内定时")
+            self.assertIn("迁走群内定时", "\n".join(sched["steps"]))
+            self.assertIn("需先解绑群内定时", sched["copyCommands"][0]["text"])
+            # Tool output share surfaces in the main view
+            self.assertEqual(sched["groupBloat"]["members"][0]["blobPct"], 70)
+            self.assertIn("工具占 70%", sched["evidence"])
+
+            # No bound schedule -> explicit zero note, no fix action
+            self.assertIn("0 群内定时", plain["evidence"])
+            self.assertEqual(plain["groupBloat"]["automations"], [])
+            self.assertFalse(plain["fixable"])
+            self.assertIsNone(plain["fixAction"])
+
+            serialized = json.dumps(findings, ensure_ascii=False)
+            self.assertNotIn("TOOL_SECRET", serialized)
+            self.assertNotIn("HEAVY_SECRET", serialized)
+
+    def test_move_automation_runs_in_fix_moves_group_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = cli.DoctorPaths(
+                orca_bin="orca",
+                cleannest_bin="/nonexistent",
+                orca_support_dir=root,
+                orca_bots_dir=root / "bots",
+                codex_config_path=root / "missing.toml",
+                cleannest_metrics_db=root / "missing.sqlite3",
+            )
+            aid = "05a2b06d-5981-4d24-87e5-331ed2c950a4"
+            sid = "bot-group-member-278a7ff2-727a-4519-90ee-fff3e98f5e50"
+
+            # Short ids and junk targets fail closed
+            self.assertFalse(cli.run_fix(paths, "move_automation_runs_in:05a2b06d", lang="en")["ok"])
+            self.assertFalse(cli.run_fix(paths, "move_automation_runs_in:", lang="en")["ok"])
+
+            def show_fake(auto):
+                def fake(_paths: cli.DoctorPaths, args: list[str], timeout: int = 12):
+                    if args[:2] == ["automations", "show"]:
+                        return True, {"automation": auto}, ""
+                    return False, None, "unexpected"
+                return fake
+
+            bound_auto = {"id": aid, "name": "Daily Report", "enabled": True,
+                          "bot": {"runsIn": "chat", "chat": {"sessionId": sid}}}
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_fake(bound_auto)), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(0, "{}", "")) as run_cmd:
+                res = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="zh")
+            self.assertTrue(res["ok"])
+            self.assertIn("迁到新会话", res["message"])
+            edit_args = run_cmd.call_args[0][0]
+            self.assertEqual(edit_args[:3], ["orca", "automations", "edit"])
+            self.assertIn("--runs-in", edit_args)
+            self.assertEqual(edit_args[edit_args.index("--runs-in") + 1], "new")
+
+            # Not bound to a group member session -> fail closed
+            home_auto = {"id": aid, "name": "Home", "enabled": True,
+                         "bot": {"runsIn": "chat", "chat": {"sessionId": "home-chat-1"}}}
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_fake(home_auto)), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(0, "{}", "")) as run_cmd:
+                res = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="en")
+            self.assertFalse(res["ok"])
+            self.assertEqual(run_cmd.call_count, 0)
+
+            # Already running in a new session -> idempotent success
+            moved_auto = {"id": aid, "name": "Daily Report", "enabled": True,
+                          "bot": {"runsIn": "new", "chat": {"sessionId": sid}}}
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_fake(moved_auto)):
+                res = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="zh")
+            self.assertTrue(res["ok"])
+            self.assertIn("已在新会话", res["message"])
+
+            # Edit failure keeps the card actionable with a retry hint
+            with mock.patch.object(cli, "_run_orca_json", side_effect=show_fake(bound_auto)), \
+                 mock.patch.object(cli, "_run_cmd", return_value=(1, "", "boom")):
+                res = cli.run_fix(paths, f"move_automation_runs_in:{aid}", lang="zh")
+            self.assertFalse(res["ok"])
+            self.assertIn("--runs-in new", res["message"])
 
     def test_cli_strictly_readonly_for_orca_sqlite(self) -> None:
         src_path = Path(cli.__file__)

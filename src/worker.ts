@@ -352,7 +352,7 @@ export function normalizeDismissedMap(raw: unknown): Record<string, DoctorDismis
 export function isDismissibleFinding(f: Pick<DoctorFinding, 'id' | 'fixable' | 'fixAction'>): boolean {
   const act = String(f.fixAction || '')
   if (isCodexManagedMcpFinding(f)) return true
-  return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')))
+  return Boolean(f.id && f.id !== 'work-tab-scan-incomplete' && (!f.fixable || act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:') || act.startsWith('move_automation_runs_in:')))
 }
 
 export const CODEX_MCP_FIX_PREFIX = 'tighten_codex_global_mcp:'
@@ -663,7 +663,7 @@ function readManifestVersion(custom?: string): string {
       // try next path
     }
   }
-  return '1.9.0'
+  return '1.9.1'
 }
 
 export function resolveOrcaBin(custom?: string): string {

@@ -6,9 +6,9 @@
 
 [Install in Orca · 在 Orca 中安装](orca://plugins/n9896027.doctor?catalog=community) · [Plugin Store · 插件商店](https://orca.dev/plugins/n9896027/orca-doctor) · [English](#english) · [简体中文](#简体中文) · [Release notes · 更新记录](#release-highlights)
 
-最新正式版 / Latest release: [v1.9.0](https://github.com/n9896027/orca-doctor/releases/tag/v1.9.0)
+最新正式版 / Latest release: [v1.9.1](https://github.com/n9896027/orca-doctor/releases/tag/v1.9.1)
 
-[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.9.0-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
+[![Orca Plugin](https://img.shields.io/badge/Orca-Plugin%20v1.9.1-60a5fa.svg)](https://orca.dev/plugins/n9896027/orca-doctor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 
 ```bash
@@ -190,15 +190,15 @@ python3 skills/orca-doctor/scripts/orca_doctor_cli.py optimize --scope safe --la
 
 <a id="release-highlights"></a>
 <!-- release-highlights:start -->
-### What's New in v1.9.0 (2026-12-31)
+### What's New in v1.9.1 (2027-01-01)
 
 #### Added
-- **Worker Startup Early-Failure & OpenCode Stream Error Detection / 子代理启动早死与 OpenCode 流式报错检测**: Read-only audit now scans recent dispatches, agent sessions, and tail-bounded OpenCode logs/SQLite (`?mode=ro`) to catch startup crashes (`<=120s`, zero output) caused by quota exhaustion, authentication failures, or invalid model/provider routes. Automatically suppresses noise once a newer healthy worker takes over the same item or worktree, or once the item settles. / 只读体检新增近期子代理派单、会话与尾部限长 OpenCode 日志/数据库（`?mode=ro`）巡检，精准识别额度耗尽、鉴权失败或无效模型/Provider 路由导致的启动即报错退出（`<=120s` 且零产出）；同一任务或工作区已有新健康 worker 接手或任务结单后自动去噪。
-- **Silent Stale `working` / `in_progress` Item Watchdog / 进行中任务静默挂死守护**: Inspects `bot-items.sqlite` (`?mode=ro`) to surface items still stuck in `working`/`in_progress` after an associated worker failed (past a 15-minute grace window) or went silent for over 2 hours with no active session, worktree, or enabled tracking automation. Legacy items silent over 72 hours are folded into a single summary warning to prevent alert fatigue, while `waiting`, `needs_you`, `planned`, `done`, and `canceled` items stay silent. / 只读巡检 `bot-items.sqlite`（`?mode=ro`），对关联 worker 已报错退出仍挂在 `working`/`in_progress`（超过 15 分钟宽限期）或超过 2 小时零活动且无活跃会话/工作区/周期自动化的任务给出清晰告警；超过 72 小时的历史陈旧单据聚合为单条汇总提醒，被动或终态单据完全静默。
-- **Default Model & Optional Quota Ledger Route Health / 默认模型与可选额度账本路由健康核查**: Safely reads model routing strings from `~/.config/opencode/opencode.jsonc`/`opencode.json` (JSONC comments and UTF-8 BOM supported, credentials never read) plus active bot/automation routes, cross-checking them against observed 72-hour fatal provider errors and an optional external JSON ledger via `ORCA_DOCTOR_QUOTA_LEDGER` (or `--quota-ledger` in precheck). Flags routes still pointing to disabled or stop-threshold pools while staying completely silent (0 extra findings) when healthy. / 只读解析 `~/.config/opencode/opencode.jsonc`/`opencode.json` 中的模型路由字段（支持 JSONC 注释与 UTF-8 BOM，绝不触碰凭据）及活跃 Bot/启用自动化配置，结合近 72 小时实测致命报错与可选外部 JSON 额度账本（`ORCA_DOCTOR_QUOTA_LEDGER` / precheck `--quota-ledger`）交叉核验，命中已停用或触达急停线的额度池时精准告警，健康态零新增噪音。
+- **Per-Room Group Bloat Cards / 群聊膨胀卡片按群聚合**: Group-chat bloat alerts now aggregate into one high-density card per room (group or thread) instead of one flat card per member. Each card shows the room name with severity and flagged-seat counts (e.g. `严重 1 席 · 偏高 2 席`), a compact bloated-member list with per-member tool-output share (`工具占 70%`), the projected Mobile first-screen effect of removal, and a single red do-not-remove instruction on top (migrate in-group schedules → create a new group with the same bots → delete the old group as a whole). Per-member telemetry (`telemetry.groupChats`) keeps the fine-grained data. / 群聊膨胀告警从「每成员一张平铺卡」改为「每群一张高密度子卡」：卡片标题直接给出严重度与超标席位数，卡内呈现紧凑超标成员列表（含工具输出占比）、移出后手机首屏预估对比，顶部仅保留 1 条醒目红色禁令（迁定时 → 建新群 → 整组删旧群）；`telemetry.groupChats` 仍保留单成员细粒度数据。
+- **In-Group Schedule Dark-Mine Cross-Scan / 群内定时暗雷交叉扫描**: The read-only audit cross-scans enabled automations whose run location is a `bot-group-member-*` session of an audited group. Bound schedules are flagged on the room card with redacted names and short IDs (deleting the old group breaks them; rebinding alone regrows the bloat after 7 days), while rooms without any get an explicit `0 群内定时` note. / 只读体检交叉扫描运行位置指向被巡检群成员会话的启用中自动化：有绑定时在群子卡醒目标示暗雷（脱敏任务名 + 短 ID，删旧群会断流、只改绑新群 7 天后复发），无绑定时明确标注「0 群内定时」。
+- **Executable Exits: Move Fix & Group Swap List / 可执行出口：迁定时自愈与换群清单**: When exactly one in-group schedule is bound, the card offers an allowlisted `move_automation_runs_in` self-heal that runs `orca automations edit <id> --runs-in new` (no new plugin permissions, never writes Orca SQLite). Every room card also carries a **Copy group swap list** button with the full member roster, schedules to unbind first, and the 3-step safe replacement guide. / 群内恰绑 1 条定时时提供白名单自愈动作（`orca automations edit <id> --runs-in new`，零新增权限、绝不写 SQLite）；每张群子卡附「复制换群清单」按钮，一键复制完整成员名单、需先解绑的定时与 3 步安全替换指引。
 
-#### Fixed
-- **Hardened Credential Redaction & Read-Only Guardrails / 脱敏正则与只读边界加固**: Extended `redact_text()` to scrub JSON-quoted `cookie` keys, `cookie=<value>`, multi-segment `Cookie:` headers, and `Authorization: Basic` / real Base64 Basic tokens without false-matching plain English phrases such as `Basic authentication failed`. Enforced per-check exception isolation in `run_audit()`, ancestor symlink checks, and a 2048 KB size cap for config and ledger reads. Existing work-tab bloat thresholds remain unchanged (warning at 40 MiB, critical at 80 MiB). / 扩展 `redact_text()` 覆盖 JSON 引号 `cookie` 键、`cookie=<value>`、多段 `Cookie:` 头与 `Authorization: Basic` / 真实 Base64 凭据脱敏，同时避免误伤 `Basic authentication failed` 等普通英文文本；主审计增加分项异常隔离、父目录符号链接校验与 2048 KB 配置文件读取上限。既有工作页体积告警阈值继续保持 40 MiB 预警与 80 MiB 严重告警。
+#### Changed
+- **Consistent MiB Units on Group Cards / 群聊卡片单位统一**: Member sizes, tool blobs and warn/err thresholds on group-chat bloat cards now all render through one formatter (compact KB or one-decimal MiB), removing mixed KB/MiB presentations across zh/en copy and tests. / 群聊膨胀卡片的成员体积、工具输出与预警/严重阈值统一走同一格式化器（紧凑 KB 或一位小数 MiB 双档），消除中英文案与单测中 KB/MiB 混排的违和感。
 
 > Full release history: [CHANGELOG.md](CHANGELOG.md)
 <!-- release-highlights:end -->

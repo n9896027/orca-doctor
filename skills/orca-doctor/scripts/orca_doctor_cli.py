@@ -942,6 +942,14 @@ def _fmt_size_kb(kb: float) -> str:
     return f"{val:.0f} KB"
 
 
+def _blob_pct(payload_bytes: int, blob_bytes: int) -> int:
+    """Share (0-100) of tool output_blob inside a member session's total stored bytes."""
+    total = int(payload_bytes) + int(blob_bytes)
+    if total <= 0:
+        return 0
+    return max(0, min(100, round(int(blob_bytes) * 100 / total)))
+
+
 def _read_orca_app_version() -> str:
     """Best-effort read-only lookup of the installed Orca.app version."""
     try:
@@ -1928,12 +1936,40 @@ def _check_active_group_member_bloat(
                         else "safe"
                     )
 
+        # In-group schedule cross-scan (read-only): enabled automations whose run location is a
+        # bot-group-member-* session of an audited group are "in-group schedules" — dark mines.
+        # Deleting the old group breaks them, and rebinding alone regrows the bloat after 7 days.
+        room_members: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for m in measured:
+            room_members.setdefault((m["group_id"], m["thread_id"] or ""), []).append(m)
+
+        auto_by_session: dict[str, list[dict[str, Any]]] = {}
+        try:
+            ok_al, al_res, _al_err = _run_orca_json(paths, ["automations", "list", "--json"], timeout=10)
+        except Exception:
+            ok_al, al_res = False, None
+        if ok_al and isinstance(al_res, dict):
+            for auto in al_res.get("automations") or []:
+                if not isinstance(auto, dict) or not auto.get("enabled"):
+                    continue
+                bot_cfg = auto.get("bot") if isinstance(auto.get("bot"), dict) else {}
+                chat_cfg = bot_cfg.get("chat") if isinstance(bot_cfg.get("chat"), dict) else {}
+                auto_sid = str(chat_cfg.get("sessionId") or "").strip()
+                if not auto_sid.startswith("bot-group-member-"):
+                    continue
+                aid = str(auto.get("id") or "").strip()
+                if not aid:
+                    continue
+                auto_by_session.setdefault(auto_sid, []).append(
+                    {"id": aid, "shortId": aid[:8], "name": redact_text(str(auto.get("name") or aid[:8]))}
+                )
+
+        # Per-member telemetry rows keep the fine-grained data; only the card view aggregates.
         for m in measured:
             safe_gname = redact_text(m["group_name"])
             safe_bname = redact_text(m["bot_name"])
             safe_tname = redact_text(m["thread_name"]) if m["thread_name"] else None
             sid_short = _short_group_session_id(m["session_id"])
-
             if m["items"] > 0 or m["kb"] > 0:
                 group_chats.append(
                     {
@@ -1948,123 +1984,206 @@ def _check_active_group_member_bloat(
                         "items": m["items"],
                         "kb": m["kb"],
                         "blobKb": m["blob_kb"],
+                        "blobPct": _blob_pct(m["bytes"], m["blob_bytes"]),
                         "warnKb": m["warn_kb"],
                         "errKb": m["err_kb"],
                         "status": m["status"],
                     }
                 )
 
-            if m["status"] == "ok":
+        # One high-density card per room (group or thread): aggregate the flagged members, keep a
+        # single red "do not remove" instruction on top, and carry the in-group schedule dark-mine
+        # note plus the group-swap copy list.
+        room_order = sorted(
+            room_members.items(),
+            key=lambda kv: (
+                0 if any(x["status"] == "error" for x in kv[1]) else 1,
+                -max(float(x["kb"]) for x in kv[1]),
+                str(kv[1][0]["group_name"]),
+            ),
+        )
+        for (gid, tid), room_ms in room_order:
+            flagged = [m for m in room_ms if m["status"] != "ok"]
+            if not flagged:
                 continue
+            err_ms = [m for m in flagged if m["status"] == "error"]
+            warn_ms = [m for m in flagged if m["status"] != "error"]
+            worst = max(flagged, key=lambda m: (float(m["kb"]), int(m["items"])))
+            plan = room_plans.get((gid, tid), {"state": "unknown"})
+            plan_state = plan["state"]
+
+            autos: list[dict[str, Any]] = []
+            seen_auto_ids: set[str] = set()
+            for m in room_ms:
+                for a in auto_by_session.get(m["session_id"], []):
+                    if a["id"] in seen_auto_ids:
+                        continue
+                    seen_auto_ids.add(a["id"])
+                    autos.append(a)
+            autos.sort(key=lambda a: (str(a["name"]), str(a["id"])))
+
+            first = room_ms[0]
+            safe_gname = redact_text(first["group_name"])
+            safe_tname = redact_text(first["thread_name"]) if first["thread_name"] else None
+            scope_zh = f"群聊「{safe_gname}」子话题「{safe_tname}」" if safe_tname else f"群聊「{safe_gname}」"
+            scope_en = f'Group "{safe_gname}" thread "{safe_tname}"' if safe_tname else f'Group "{safe_gname}"'
 
             short_gid = (
-                _sanitize_slug(m["group_id"][:8])
-                or hashlib.sha256(m["group_name"].encode("utf-8")).hexdigest()[:8]
+                _sanitize_slug(gid[:8])
+                or hashlib.sha256(first["group_name"].encode("utf-8")).hexdigest()[:8]
             )
-            bot_slug = (
-                _sanitize_slug(m["bot_folder"])
-                or _sanitize_slug(m["bot_name"])
-                or _sanitize_slug(m["bot_id"][:8])
-                or hashlib.sha256(f"{m['group_id']}:{m['bot_id']}:{m['session_id']}".encode("utf-8")).hexdigest()[:8]
-            )
-            if m["thread_id"]:
+            if tid:
                 short_tid = (
-                    _sanitize_slug(m["thread_id"][:8])
-                    or hashlib.sha256((m["thread_name"] or "").encode("utf-8")).hexdigest()[:6]
+                    _sanitize_slug(tid[:8])
+                    or hashlib.sha256((first["thread_name"] or "").encode("utf-8")).hexdigest()[:6]
                 )
-                fid = f"group-chat-bloat-{short_gid}-t{short_tid}-{bot_slug}"
+                fid = f"group-chat-bloat-{short_gid}-t{short_tid}"
             else:
-                fid = f"group-chat-bloat-{short_gid}-{bot_slug}"
+                fid = f"group-chat-bloat-{short_gid}"
             if fid in used_fids:
                 suffix = (
-                    _sanitize_slug(m["session_id"][-6:])
-                    or hashlib.sha256(m["session_id"].encode("utf-8")).hexdigest()[:6]
+                    _sanitize_slug(gid[-6:])
+                    or hashlib.sha256(gid.encode("utf-8")).hexdigest()[:6]
                 )
                 fid = f"{fid}-{suffix}"
             used_fids.add(fid)
 
-            scope_zh = (
-                f"群聊「{safe_gname}」子话题「{safe_tname}」"
-                if safe_tname
-                else f"群聊「{safe_gname}」"
-            )
-            scope_en = (
-                f'Group "{safe_gname}" thread "{safe_tname}"'
-                if safe_tname
-                else f'Group "{safe_gname}"'
-            )
-            blob_note_zh = f"（含 tool output_blob {m['blob_kb']} KB）" if m["blob_kb"] > 0 else ""
-            blob_note_en = f" (incl. tool output_blob {m['blob_kb']} KB)" if m["blob_kb"] > 0 else ""
-            is_err = m["status"] == "error"
-            limit_tag_zh = f"阈值 {int(m['err_kb'])} KB" if is_err else f"建议 < {int(m['warn_kb'])} KB"
-            limit_tag_en = f"limit {int(m['err_kb'])} KB" if is_err else f"target < {int(m['warn_kb'])} KB"
+            seat_parts_zh = ([f"严重 {len(err_ms)} 席"] if err_ms else []) + ([f"偏高 {len(warn_ms)} 席"] if warn_ms else [])
+            seat_parts_en = ([f"{len(err_ms)} critical"] if err_ms else []) + ([f"{len(warn_ms)} high"] if warn_ms else [])
+            seats_zh = " · ".join(seat_parts_zh)
+            seats_en = " · ".join(seat_parts_en)
 
-            plan = room_plans.get((m["group_id"], m["thread_id"] or ""), {"state": "unknown"})
-            plan_state = plan["state"]
+            member_lines_zh: list[str] = []
+            member_lines_en: list[str] = []
+            member_rows: list[dict[str, Any]] = []
+            for m in sorted(flagged, key=lambda x: (-float(x["kb"]), str(x["bot_name"]))):
+                safe_bname = redact_text(m["bot_name"])
+                sid_short = _short_group_session_id(m["session_id"])
+                blob_pct = _blob_pct(m["bytes"], m["blob_bytes"])
+                if blob_pct >= 30:
+                    blob_note_zh = f"，工具占 {blob_pct}%"
+                    blob_note_en = f", tools {blob_pct}%"
+                elif m["blob_kb"] > 0:
+                    blob_note_zh = f"，工具 {_fmt_size_kb(m['blob_kb'])}"
+                    blob_note_en = f", tools {_fmt_size_kb(m['blob_kb'])}"
+                else:
+                    blob_note_zh = ""
+                    blob_note_en = ""
+                tag_zh = "严重" if m["status"] == "error" else "偏高"
+                tag_en = "critical" if m["status"] == "error" else "high"
+                member_lines_zh.append(
+                    f"{safe_bname}（{m['agent']}）{tag_zh} {_fmt_size_kb(m['kb'])} / {m['items']} 条"
+                    f"{blob_note_zh}（阈值 {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])}）"
+                    f" · session={sid_short}"
+                )
+                member_lines_en.append(
+                    f"{safe_bname} ({m['agent']}) {tag_en} {_fmt_size_kb(m['kb'])} / {m['items']} items"
+                    f"{blob_note_en} (limit {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])})"
+                    f" · session={sid_short}"
+                )
+                member_rows.append(
+                    {
+                        "botName": safe_bname,
+                        "agent": m["agent"],
+                        "sessionId": sid_short,
+                        "status": m["status"],
+                        "kb": m["kb"],
+                        "items": m["items"],
+                        "blobKb": m["blob_kb"],
+                        "blobPct": blob_pct,
+                        "warnKb": m["warn_kb"],
+                        "errKb": m["err_kb"],
+                    }
+                )
+
+            if autos:
+                auto_names_zh = "、".join(f"{a['name']}（{a['shortId']}）" for a in autos)
+                auto_note_zh = (
+                    f"⚠ 群内定时 {len(autos)} 条：{auto_names_zh} —— 直接删旧群会断流；"
+                    f"只改绑新群 7 天后仍会复发，需先迁移运行位置。"
+                )
+                auto_names_en = ", ".join(f'{a["name"]} ({a["shortId"]})' for a in autos)
+                auto_note_en = (
+                    f"{len(autos)} in-group schedule(s): {auto_names_en} — deleting the old group breaks them, "
+                    f"and rebinding alone regrows the bloat after 7 days; move their run location first."
+                )
+            else:
+                auto_note_zh = "0 群内定时 · 成员直接在群座位执行重工具堆积。"
+                auto_note_en = "0 in-group schedules · members pile heavy tool work directly in the group seats."
+
+            base_zh = "；".join(member_lines_zh)
+            base_en = "; ".join(member_lines_en)
+            flagged_names_zh = "、".join(sorted({redact_text(m["bot_name"]) for m in flagged}))
+            flagged_names_en = ", ".join(sorted({redact_text(m["bot_name"]) for m in flagged}))
             reset_zh = (
-                "请在群设置中将该 Bot 移出群聊再重新加回（若为群默认回复人则重新选回），"
+                "移出群聊再重新加回（若为群默认回复人则重新选回），"
                 "即可在完整保留群历史消息的前提下刷新为 0 KB 新会话；高负载任务请改走独立 worker 或 --chat new。"
             )
             reset_en = (
-                "Remove this bot from the group in Group Settings and add it back "
-                "(re-select it if it is the default replier) to reset its session to 0 KB "
+                "Remove the bot(s) from the group in Group Settings and add them back "
+                "(re-select if one is the default replier) to reset its session to 0 KB "
                 "while preserving full group history; route heavy tasks to an isolated worker or --chat new."
             )
-            base_zh = (
-                f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_zh}), "
-                f"{scope_zh}成员 {safe_bname}（{m['agent']}）当前 {m['kb']} KB / {m['items']} 条{blob_note_zh}"
-                f"（建议上限 < {int(m['warn_kb'])} KB / 严重阈值 {int(m['err_kb'])} KB）；"
-            )
-            base_en = (
-                f"session={sid_short}, items={m['items']}, bytes={m['bytes']} ({limit_tag_en}), "
-                f"{scope_en} member {safe_bname} ({m['agent']}) is at {m['kb']} KB / {m['items']} items{blob_note_en} "
-                f"(target < {int(m['warn_kb'])} KB; critical >= {int(m['err_kb'])} KB). "
-            )
-            group_key = "group-chat-bloat"
-            group_title = tr(lang, "Bot 群聊会话过大", "Bot group sessions too large")
+
             if plan_state == "unsafe":
                 cur_kb = plan["firstKb"]
                 proj_kb = plan["projectedKb"]
-                existing = plan["existingOverflow"]
-                why_zh = (
-                    f"群里已有冻结快照撑满手机首屏（{_fmt_size_kb(cur_kb)}），再移出会继续叠加"
-                    if existing
-                    else f"移出会把它近期的工具记录冻结进群消息，预估手机首屏从 {_fmt_size_kb(cur_kb)} 涨到约 {_fmt_size_kb(proj_kb)}"
+                if plan.get("existingOverflow"):
+                    why_zh = f"群里已有冻结快照撑满手机首屏（{_fmt_size_kb(cur_kb)}），再移出会继续叠加"
+                    why_en = (
+                        f"frozen snapshots already fill the Mobile first screen ({_fmt_size_kb(cur_kb)}); "
+                        f"removing more adds to them"
+                    )
+                else:
+                    why_zh = (
+                        f"移出会冻结成员的工具记录进群消息，预估手机首屏从 {_fmt_size_kb(cur_kb)} 涨到约 {_fmt_size_kb(proj_kb)}"
+                    )
+                    why_en = (
+                        f"removal freezes members' tool records into group messages: Mobile first screen "
+                        f"{_fmt_size_kb(cur_kb)} → about {_fmt_size_kb(proj_kb)}"
+                    )
+                ban_zh = (
+                    f"别移出单个 Bot：{why_zh}（手机端上限约 {_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}）。"
+                    f"正确做法：先迁走群内定时 → 建新群拉同批 Bot → 整组删旧群。"
                 )
-                why_en = (
-                    f"frozen snapshots already fill the Mobile first screen ({_fmt_size_kb(cur_kb)}); removing more adds to them"
-                    if existing
-                    else f"removing it freezes its recent tool records into group messages: Mobile first screen "
-                    f"{_fmt_size_kb(cur_kb)} → about {_fmt_size_kb(proj_kb)}"
+                ban_en = (
+                    f"Do not remove a single bot: {why_en} (Mobile limit about "
+                    f"{_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}). Correct path: move in-group schedules "
+                    f"first, create a new group with the same bots, then delete the old group as a whole."
                 )
-                evidence = tr(
-                    lang,
-                    base_zh
-                    + f"不要移出再加回：{why_zh}（手机端上限约 {_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}）。"
-                    f"改为新建群组拉入同样 Bot（新群全新会话，旧群不产生冻结快照）；高负载任务请改走独立 worker 或 --chat new。",
-                    base_en
-                    + f"Do not remove and re-add: {why_en} (Mobile limit about "
-                    f"{_fmt_size_kb(GROUP_FROZEN_MOBILE_LAST40_ERR_KB)}). Create a new group with the same bots instead "
-                    f"(fresh sessions, no snapshots in the old group); route heavy tasks to an isolated worker or --chat new.",
-                )
+                hint = tr(lang, ban_zh, ban_en)
                 steps = [
                     tr(
                         lang,
-                        f"{scope_zh}：别移出「{safe_bname}」（预估首屏会涨到 {_fmt_size_kb(proj_kb)}）",
-                        f'{scope_en}: do not remove "{safe_bname}" (screen would grow to {_fmt_size_kb(proj_kb)})',
-                    ),
-                    tr(
-                        lang,
-                        f"新建群组替代「{safe_gname}」拉同批 Bot；旧群不用时整组删除",
-                        f'Create a new group to replace "{safe_gname}" with the same bots',
+                        f"{scope_zh}：别移出超标成员（{seats_zh}；预估首屏会涨到 {_fmt_size_kb(proj_kb)}）",
+                        f'{scope_en}: do not remove the bloated members ({seats_en}; screen would grow to {_fmt_size_kb(proj_kb)})',
                     ),
                 ]
-                hint = tr(
-                    lang,
-                    "别移出（会冻结快照撑爆手机端），改为新建群组拉同批 Bot",
-                    "Do not remove (overflows Mobile); create a new group instead",
+                if autos:
+                    steps.append(
+                        tr(
+                            lang,
+                            "迁走群内定时：orca automations edit <id> --runs-in new（清单见「复制换群清单」）",
+                            "Move in-group schedules: orca automations edit <id> --runs-in new (see the copy list)",
+                        )
+                    )
+                steps.extend(
+                    [
+                        tr(
+                            lang,
+                            f"新建群组替代「{safe_gname}」拉同批 Bot",
+                            f'Create a new group to replace "{safe_gname}" with the same bots',
+                        ),
+                        tr(
+                            lang,
+                            "新群验证收发与定时正常后，整组删除旧群（冻结快照随旧群消失）",
+                            "Verify the new group (replies & schedules), then delete the old group as a whole",
+                        ),
+                    ]
                 )
-                group_key = "group-chat-bloat-freeze-risk"
+                evidence = tr(lang, f"{scope_zh}：{base_zh}。{why_zh}。{auto_note_zh}",
+                              f'{scope_en}: {base_en}. {why_en}. {auto_note_en}')
+                group_key_base = "group-chat-bloat-freeze-risk"
                 group_title = tr(
                     lang,
                     "Bot 群聊会话过大（别移出，会撑爆手机端）",
@@ -2072,74 +2191,147 @@ def _check_active_group_member_bloat(
                 )
             elif plan_state == "safe":
                 proj_kb = plan["projectedKb"]
-                evidence = tr(
-                    lang,
-                    base_zh + reset_zh + f"已预估移出后手机首屏约 {_fmt_size_kb(proj_kb)}，低于安全线。",
-                    base_en + reset_en + f" Projected Mobile first screen after removal: about {_fmt_size_kb(proj_kb)} (safe).",
-                )
-                steps = [
-                    tr(
-                        lang,
-                        f"{scope_zh}：移出「{safe_bname}」再加回（预估首屏 {_fmt_size_kb(proj_kb)}，安全）",
-                        f'{scope_en}: remove "{safe_bname}" and add it back (~{_fmt_size_kb(proj_kb)} screen, safe)',
-                    ),
-                ]
                 hint = tr(
                     lang,
-                    "群设置 → 移出该成员再加回，即可清零会话",
-                    "Group Settings → remove and re-add to reset session",
+                    f"可安全移出超标成员再加回（预估首屏 {_fmt_size_kb(proj_kb)}，低于安全线）；高负载任务改走独立 worker 或 --chat new。",
+                    f"Removing and re-adding the bloated members is safe here (projected first screen about "
+                    f"{_fmt_size_kb(proj_kb)}); route heavy tasks to an isolated worker or --chat new.",
                 )
-            else:
-                evidence = tr(lang, base_zh + reset_zh, base_en + reset_en)
                 steps = [
                     tr(
                         lang,
-                        f"{scope_zh}：移出「{safe_bname}」再加回（常用手机端改建新群）",
-                        f'{scope_en}: remove "{safe_bname}" and add it back (or create a new group for Mobile)',
+                        f"{scope_zh}：移出「{flagged_names_zh}」再加回（预估首屏 {_fmt_size_kb(proj_kb)}，安全）",
+                        f'{scope_en}: remove "{flagged_names_en}" and add them back (~{_fmt_size_kb(proj_kb)} screen, safe)',
                     ),
                 ]
+                if autos:
+                    steps.append(
+                        tr(
+                            lang,
+                            "迁走群内定时：orca automations edit <id> --runs-in new（清单见「复制换群清单」）",
+                            "Move in-group schedules: orca automations edit <id> --runs-in new (see the copy list)",
+                        )
+                    )
+                steps.append(
+                    tr(lang, "常用手机端建议改建新群并整组替换", "For Mobile, prefer replacing the whole group with a new one")
+                )
+                evidence = tr(
+                    lang,
+                    f"{scope_zh}：{base_zh}。{reset_zh}已预估移出后手机首屏约 {_fmt_size_kb(proj_kb)}，低于安全线。{auto_note_zh}",
+                    f'{scope_en}: {base_en}. {reset_en} Projected Mobile first screen after removal: about '
+                    f'{_fmt_size_kb(proj_kb)} (safe). {auto_note_en}',
+                )
+                group_key_base = "group-chat-bloat"
+                group_title = tr(lang, "Bot 群聊会话过大", "Bot group sessions too large")
+            else:
                 hint = tr(
                     lang,
                     "群设置 → 移出再加回（常用手机端建议新建群组）",
                     "Group Settings → remove & re-add (or new group for Mobile)",
                 )
+                steps = [
+                    tr(
+                        lang,
+                        f"{scope_zh}：移出「{flagged_names_zh}」再加回（常用手机端建议新建群组）",
+                        f'{scope_en}: remove "{flagged_names_en}" and add them back (or create a new group for Mobile)',
+                    ),
+                ]
+                if autos:
+                    steps.append(
+                        tr(
+                            lang,
+                            "迁走群内定时：orca automations edit <id> --runs-in new（清单见「复制换群清单」）",
+                            "Move in-group schedules: orca automations edit <id> --runs-in new (see the copy list)",
+                        )
+                    )
+                evidence = tr(lang, f"{scope_zh}：{base_zh}。{reset_zh}{auto_note_zh}",
+                              f'{scope_en}: {base_en}. {reset_en} {auto_note_en}')
+                group_key_base = "group-chat-bloat"
+                group_title = tr(lang, "Bot 群聊会话过大", "Bot group sessions too large")
+
+            member_names_zh = "、".join(sorted({redact_text(m["bot_name"]) for m in room_ms}))
+            member_names_en = ", ".join(sorted({redact_text(m["bot_name"]) for m in room_ms}))
+            swap_lines_zh = [f"群「{safe_gname}」换群清单" + (f" · 子话题「{safe_tname}」" if safe_tname else ""),
+                             f"成员：{member_names_zh}"]
+            swap_lines_en = [f'Group "{safe_gname}" swap list' + (f' · thread "{safe_tname}"' if safe_tname else ""),
+                             f"Members: {member_names_en}"]
+            if autos:
+                swap_lines_zh.append("需先解绑群内定时：" + "、".join(f"{a['name']}（{a['shortId']}）" for a in autos))
+                swap_lines_en.append("Unbind first: " + ", ".join(f'{a["name"]} ({a["shortId"]})' for a in autos))
+            swap_lines_zh.extend(
+                [
+                    "1. 新建群组并拉入以上全部成员 Bot",
+                    "2. 在新群验证收发正常、群内定时已迁到新位置",
+                    "3. 确认无误后整组删除旧群（冻结快照随旧群消失）",
+                ]
+            )
+            swap_lines_en.extend(
+                [
+                    "1. Create a new group and add every member bot above",
+                    "2. Verify replies in the new group and that schedules now run elsewhere",
+                    "3. Delete the old group as a whole once verified (frozen snapshots go with it)",
+                ]
+            )
+            swap_text = "\n".join(swap_lines_zh if lang != "en" else swap_lines_en)
+
+            fix_action: str | None = None
+            fix_label: str | None = None
+            if len(autos) == 1:
+                fix_action = f"move_automation_runs_in:{autos[0]['id']}"
+                fix_label = tr(lang, "迁走群内定时", "Move schedule off this group")
 
             findings.append(
                 {
                     "id": fid,
                     "dimension": "home_chat_bloat",
-                    "severity": "error" if is_err else "warning",
+                    "severity": "error" if err_ms else "warning",
                     "title": tr(
                         lang,
-                        f"{scope_zh}{safe_bname} 会话严重膨胀 ({m['kb']} KB)"
-                        if is_err
-                        else f"{scope_zh}{safe_bname} 会话体积偏高 ({m['kb']} KB)",
-                        f"{scope_en} {safe_bname} session critically bloated ({m['kb']} KB)"
-                        if is_err
-                        else f"{scope_en} {safe_bname} session growing large ({m['kb']} KB)",
+                        f"{scope_zh}成员会话膨胀 · {seats_zh}",
+                        f"{scope_en} member sessions too large · {seats_en}",
                     ),
                     "evidence": evidence,
-                    "fixable": False,
-                    "fixAction": None,
-                    "fixLabel": None,
-                    "groupKey": group_key,
+                    "fixable": fix_action is not None,
+                    "fixAction": fix_action,
+                    "fixLabel": fix_label,
+                    "groupKey": f"{group_key_base}:{fid}",
                     "groupTitle": group_title,
                     "summary": tr(
                         lang,
-                        f"{safe_bname} · {safe_gname}" + (f" / {safe_tname}" if safe_tname else ""),
-                        f"{safe_bname} · {safe_gname}" + (f" / {safe_tname}" if safe_tname else ""),
+                        f"{safe_gname}" + (f" / {safe_tname}" if safe_tname else "") + f" · {seats_zh}",
+                        f"{safe_gname}" + (f" / {safe_tname}" if safe_tname else "") + f" · {seats_en}",
                     ),
                     "hint": hint,
                     "steps": steps,
                     "metric": {
-                        "currentKb": m["kb"],
-                        "limitKb": m["err_kb"] if is_err else m["warn_kb"],
+                        "currentKb": worst["kb"],
+                        "limitKb": worst["err_kb"] if worst["status"] == "error" else worst["warn_kb"],
                     },
                     "freezeCheck": {
                         "state": plan_state,
                         "firstKb": plan.get("firstKb"),
                         "projectedKb": plan.get("projectedKb"),
                     },
+                    "groupBloat": {
+                        "groupName": safe_gname,
+                        "scope": "thread" if tid else "group",
+                        "threadName": safe_tname,
+                        "flaggedCount": len(flagged),
+                        "totalMembers": len(room_ms),
+                        "errorCount": len(err_ms),
+                        "warningCount": len(warn_ms),
+                        "firstKb": plan.get("firstKb"),
+                        "projectedKb": plan.get("projectedKb"),
+                        "members": member_rows,
+                        "automations": autos,
+                    },
+                    "copyCommands": [
+                        {
+                            "id": f"{fid}:swap-list",
+                            "label": tr(lang, "复制换群清单", "Copy group swap list"),
+                            "text": swap_text,
+                        }
+                    ],
                 }
             )
 
@@ -2147,8 +2339,8 @@ def _check_active_group_member_bloat(
         details.append(
             tr(
                 lang,
-                f"现役群成员会话: 已巡检 {active_count} 个（最大 {round(max_kb, 1)} KB，告警 {len(findings)} 项）",
-                f"Active group member sessions: audited {active_count} (max {round(max_kb, 1)} KB, {len(findings)} alert(s))",
+                f"现役群成员会话: 已巡检 {active_count} 个（最大 {_fmt_size_kb(max_kb)}，群告警 {len(findings)} 项）",
+                f"Active group member sessions: audited {active_count} (max {_fmt_size_kb(max_kb)}, {len(findings)} group alert(s))",
             )
         )
         detail_rows = [m for m in measured if m["status"] != "ok"]
@@ -2160,12 +2352,17 @@ def _check_active_group_member_bloat(
             safe_tname = redact_text(m["thread_name"]) if m["thread_name"] else None
             scope_zh = f"群聊「{safe_gname}」子话题「{safe_tname}」" if safe_tname else f"群聊「{safe_gname}」"
             scope_en = f'Group "{safe_gname}" thread "{safe_tname}"' if safe_tname else f'Group "{safe_gname}"'
-            blob_suffix = f", blob {m['blob_kb']} KB" if m["blob_kb"] > 0 else ""
+            blob_pct = _blob_pct(m["bytes"], m["blob_bytes"])
+            blob_suffix = f", tools {blob_pct}%" if blob_pct >= 30 else (
+                f", blob {_fmt_size_kb(m['blob_kb'])}" if m["blob_kb"] > 0 else ""
+            )
             details.append(
                 tr(
                     lang,
-                    f"  ↳ {scope_zh}{safe_bname} ({m['agent']}): {m['items']} 条 / {m['kb']} KB{blob_suffix} (上限 {int(m['warn_kb'])}/{int(m['err_kb'])} KB)",
-                    f"  ↳ {scope_en} {safe_bname} ({m['agent']}): {m['items']} items / {m['kb']} KB{blob_suffix} (limit {int(m['warn_kb'])}/{int(m['err_kb'])} KB)",
+                    f"  ↳ {scope_zh}{safe_bname} ({m['agent']}): {m['items']} 条 / {_fmt_size_kb(m['kb'])}{blob_suffix}"
+                    f" (上限 {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])})",
+                    f"  ↳ {scope_en} {safe_bname} ({m['agent']}): {m['items']} items / {_fmt_size_kb(m['kb'])}{blob_suffix}"
+                    f" (limit {_fmt_size_kb(m['warn_kb'])}/{_fmt_size_kb(m['err_kb'])})",
                 )
             )
     except sqlite3.Error:
@@ -8090,9 +8287,56 @@ def run_fix(paths: DoctorPaths, action: str, lang: str = "zh") -> dict[str, Any]
         res["action"] = action
         return res
 
-    if kind in {"dedupe_automation_triggers", "add_once_deadline", "stagger_pi_schedule"}:
+    if kind in {"dedupe_automation_triggers", "add_once_deadline", "stagger_pi_schedule", "move_automation_runs_in"}:
         if not RE_AUTOMATION_UUID.fullmatch(target):
             return unverified()
+
+    if kind == "move_automation_runs_in":
+        ok_a, a_res, err = _run_orca_json(paths, ["automations", "show", "--id", target, "--json"], timeout=8)
+        if not ok_a or not isinstance(a_res, dict):
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(lang, f"读取自动化失败: {err}", f"Failed to read automation: {err}"),
+            }
+        auto = a_res.get("automation")
+        if not isinstance(auto, dict) or auto.get("id") != target or not auto.get("enabled"):
+            return unverified()
+        bot_cfg = auto.get("bot") if isinstance(auto.get("bot"), dict) else {}
+        chat_cfg = bot_cfg.get("chat") if isinstance(bot_cfg.get("chat"), dict) else {}
+        bound_sid = str(chat_cfg.get("sessionId") or "").strip()
+        if not bound_sid.startswith("bot-group-member-"):
+            return unverified()
+        if str(bot_cfg.get("runsIn") or "").strip() == "new":
+            return {
+                "ok": True,
+                "action": action,
+                "message": tr(lang, "该自动化的运行位置已在新会话，无需迁移", "This automation already runs in a new session"),
+            }
+        cmd = [paths.orca_bin, "automations", "edit", target, "--runs-in", "new", "--json"]
+        rc, _, ed_err = _run_cmd(cmd, timeout=12)
+        if rc != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "message": tr(
+                    lang,
+                    f"迁移运行位置失败: {redact_text(ed_err)}（可重试，或手动执行 orca automations edit {target[:8]}… --runs-in new）",
+                    f"Failed to move the run location: {redact_text(ed_err)} (retry, or run "
+                    f"orca automations edit {target[:8]}… --runs-in new manually)",
+                ),
+            }
+        return {
+            "ok": True,
+            "action": action,
+            "message": tr(
+                lang,
+                f"已把「{redact_text(str(auto.get('name') or target[:8]))}」的运行位置迁到新会话（原群座位 {_short_group_session_id(bound_sid)}）；"
+                f"旧群删除后不再复发。",
+                f"Moved \"{redact_text(str(auto.get('name') or target[:8]))}\" to a new run location (was group seat "
+                f"{_short_group_session_id(bound_sid)}); it will not regrow after the old group is deleted.",
+            ),
+        }
 
     if kind == "dedupe_automation_triggers":
         ok_a, a_res, err = _run_orca_json(paths, ["automations", "show", "--id", target, "--json"], timeout=8)

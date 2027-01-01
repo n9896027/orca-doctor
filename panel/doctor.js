@@ -159,6 +159,11 @@ const I18N = {
     openCleanTabOk: '已按相同配置新建对话并收起该提醒。',
     fixFailedHint: (m) => `操作失败：${m}`,
     groupCount: (n) => `${n} 项`,
+    groupBloatScreen: (cur, proj) => `手机首屏 ${cur} → 移出后约 ${proj}`,
+    groupBloatItems: (n) => `${n} 条`,
+    groupBloatToolPct: (p) => `工具占 ${p}%`,
+    groupBloatAutoMine: (names) => `群内定时暗雷 ${names} —— 直接删旧群会断流；只改绑新群 7 天后仍会复发，需先迁移`,
+    groupBloatAutoNone: '0 群内定时 · 成员直接在群座位执行重工具堆积',
     tierLater: (n) => `可稍后处理（${n}）`,
     fixAllBusy: '自愈中…',
     fixAllDone: (ok, total) => `已自愈 ${ok}/${total} 项`,
@@ -418,6 +423,11 @@ const I18N = {
     openCleanTabOk: 'Opened a clean matching tab and dismissed this alert.',
     fixFailedHint: (m) => `Action failed: ${m}`,
     groupCount: (n) => `${n} items`,
+    groupBloatScreen: (cur, proj) => `Mobile first screen ${cur} → about ${proj} after removal`,
+    groupBloatItems: (n) => `${n} items`,
+    groupBloatToolPct: (p) => `tools ${p}%`,
+    groupBloatAutoMine: (names) => `In-group schedules: ${names} — deleting the old group breaks them; rebinding alone regrows in 7 days, move them first`,
+    groupBloatAutoNone: '0 in-group schedules · members pile heavy tool work directly in the group seats',
     tierLater: (n) => `Can wait (${n})`,
     fixAllBusy: 'Healing…',
     fixAllDone: (ok, total) => `Healed ${ok}/${total}`,
@@ -1402,7 +1412,8 @@ function getConsultedRecord(snap, findingId) {
 
 function isManualPerItemAction(action) {
   const act = String(action || '')
-  return act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:')
+  return act.startsWith('rerun_automation:') || act.startsWith('open_clean_tab:') || act.startsWith('stop_external_worker:') ||
+    act.startsWith('move_automation_runs_in:')
 }
 
 function isBatchAutoFixable(f) {
@@ -1631,6 +1642,46 @@ function renderAutoTier(tri, dismissedCount) {
   )
 }
 
+function renderGroupBloat(f) {
+  const dict = t()
+  const gb = f && f.groupBloat
+  if (!gb || !Array.isArray(gb.members) || !gb.members.length) return ''
+  const screen =
+    Number(gb.firstKb) > 0 && Number(gb.projectedKb) > 0
+      ? element('p', { class: 'tri-hint is-screen' }, dict.groupBloatScreen(fmtKb(gb.firstKb), fmtKb(gb.projectedKb)))
+      : ''
+  const members = element('ul', { class: 'tri-rows group-bloat-members' },
+    gb.members.map((mem) => {
+      const isErr = mem.status === 'error'
+      const bits = [fmtKb(mem.kb), dict.groupBloatItems(Number(mem.items) || 0)]
+      if (Number(mem.blobPct) >= 30) bits.push(dict.groupBloatToolPct(Number(mem.blobPct)))
+      return element('li', { class: 'tri-row' },
+        element('i', { class: `tri-dot ${isErr ? 'is-err' : 'is-warn'}`, 'aria-hidden': 'true' }),
+        element('span', { class: 'tri-row-text' }, `${mem.botName} · ${mem.agent} · ${bits.join(' · ')}`),
+      )
+    }),
+  )
+  const autos = Array.isArray(gb.automations) ? gb.automations : []
+  const sep = currentLang === 'en' ? ', ' : '、'
+  const autoNote = autos.length
+    ? element('p', { class: 'tri-hint is-auto-mine' },
+      dict.groupBloatAutoMine(autos.map((a) => `${a.name} (${a.shortId})`).join(sep)),
+    )
+    : element('p', { class: 'tri-hint is-muted' }, dict.groupBloatAutoNone)
+  return element('div', { class: 'group-bloat-panel' }, screen, members, autoNote)
+}
+
+function renderGroupBloatActionRow(g) {
+  const f = g.lead
+  if (!f || !f.groupBloat) return ''
+  const fixBtn = f.fixable && f.fixAction ? renderFixButton(f) : ''
+  const copyBtns = renderCopyButtons(g, true)
+  if (!fixBtn && !copyBtns.length) return ''
+  return element('div', { class: 'tri-action-row' },
+    element('div', { class: 'tri-quick-actions' }, fixBtn, ...copyBtns),
+  )
+}
+
 function renderRows(g, maxRows) {
   const dict = t()
   const rows = g.items.slice(0, maxRows)
@@ -1782,17 +1833,20 @@ function renderYouCard(g, snap) {
       )
       : ''
   const frontHandoff = hasFrontHandoffButtons(g)
+  const isGroupBloat = Boolean(g.lead.groupBloat)
   return element('article', { class: 'tri-card is-you', 'data-dim': g.lead.dimension || '' },
     element('div', { class: 'tri-card-top' },
       element('h3', { class: 'tri-title' }, groupTitleOf(g)),
       renderDismissButton(g),
     ),
     quotaPill,
-    g.lead.hint ? element('p', { class: 'tri-hint' }, g.lead.hint) : '',
+    g.lead.hint ? element('p', { class: `tri-hint${isGroupBloat ? ' is-ban' : ''}` }, g.lead.hint) : '',
     frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
+    isGroupBloat ? renderGroupBloatActionRow(g) : '',
     renderFixFailHint(g.lead),
     g.items.length === 1 ? renderLostReply(g) : '',
     g.items.length > 1 ? renderRows(g, 4) : '',
+    isGroupBloat ? renderGroupBloat(g.lead) : '',
     renderDetails(g, snap, dict.more, isOpen, frontHandoff),
   )
 }
@@ -1829,9 +1883,11 @@ function renderLaterTier(tri, snap) {
         ),
         oneLine ? element('p', { class: 'tri-hint is-muted' }, oneLine) : '',
         frontHandoff ? renderQuickHandoffActions(g, isOpen, dict.more) : '',
+        g.lead.groupBloat ? renderGroupBloatActionRow(g) : '',
         renderFixFailHint(g.lead),
         g.items.length === 1 ? renderLostReply(g) : '',
         g.items.length > 1 ? renderRows(g, 4) : '',
+        g.lead.groupBloat ? renderGroupBloat(g.lead) : '',
         renderDetails(g, snap, dict.more, isOpen, frontHandoff),
       )
     })
@@ -3185,7 +3241,7 @@ function renderAll(snap) {
   const verEl = $('versionPill')
   if (verEl) {
     const dict = t()
-    const ver = snap.pluginVersion || '1.9.0'
+    const ver = snap.pluginVersion || '1.9.1'
     const isFast = snap.pollMode === 'fast'
     const interval = snap.pollIntervalSeconds || (isFast ? 15 : 60)
     const rateTxt = isFast ? dict.pollLive(interval) : dict.pollBg(interval)

@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.9.1] - 2027-01-01
+
+### Added
+- **Per-Room Group Bloat Cards / 群聊膨胀卡片按群聚合**: Group-chat bloat alerts now aggregate into one high-density card per room (group or thread) instead of one flat card per member. Each card shows the room name with severity and flagged-seat counts (e.g. `严重 1 席 · 偏高 2 席`), a compact bloated-member list with per-member tool-output share (`工具占 70%`), the projected Mobile first-screen effect of removal, and a single red do-not-remove instruction on top (migrate in-group schedules → create a new group with the same bots → delete the old group as a whole). Per-member telemetry (`telemetry.groupChats`) keeps the fine-grained data. / 群聊膨胀告警从「每成员一张平铺卡」改为「每群一张高密度子卡」：卡片标题直接给出严重度与超标席位数，卡内呈现紧凑超标成员列表（含工具输出占比）、移出后手机首屏预估对比，顶部仅保留 1 条醒目红色禁令（迁定时 → 建新群 → 整组删旧群）；`telemetry.groupChats` 仍保留单成员细粒度数据。
+- **In-Group Schedule Dark-Mine Cross-Scan / 群内定时暗雷交叉扫描**: The read-only audit cross-scans enabled automations whose run location is a `bot-group-member-*` session of an audited group. Bound schedules are flagged on the room card with redacted names and short IDs (deleting the old group breaks them; rebinding alone regrows the bloat after 7 days), while rooms without any get an explicit `0 群内定时` note. / 只读体检交叉扫描运行位置指向被巡检群成员会话的启用中自动化：有绑定时在群子卡醒目标示暗雷（脱敏任务名 + 短 ID，删旧群会断流、只改绑新群 7 天后复发），无绑定时明确标注「0 群内定时」。
+- **Executable Exits: Move Fix & Group Swap List / 可执行出口：迁定时自愈与换群清单**: When exactly one in-group schedule is bound, the card offers an allowlisted `move_automation_runs_in` self-heal that runs `orca automations edit <id> --runs-in new` (no new plugin permissions, never writes Orca SQLite). Every room card also carries a **Copy group swap list** button with the full member roster, schedules to unbind first, and the 3-step safe replacement guide. / 群内恰绑 1 条定时时提供白名单自愈动作（`orca automations edit <id> --runs-in new`，零新增权限、绝不写 SQLite）；每张群子卡附「复制换群清单」按钮，一键复制完整成员名单、需先解绑的定时与 3 步安全替换指引。
+
+### Changed
+- **Consistent MiB Units on Group Cards / 群聊卡片单位统一**: Member sizes, tool blobs and warn/err thresholds on group-chat bloat cards now all render through one formatter (compact KB or one-decimal MiB), removing mixed KB/MiB presentations across zh/en copy and tests. / 群聊膨胀卡片的成员体积、工具输出与预警/严重阈值统一走同一格式化器（紧凑 KB 或一位小数 MiB 双档），消除中英文案与单测中 KB/MiB 混排的违和感。
+
 ## [1.9.0] - 2026-12-31
 
 ### Added

@@ -15,6 +15,44 @@ export interface DoctorCopyCommand {
   text: string
 }
 
+export interface DoctorGroupBloatMember {
+  botName: string
+  agent: string
+  sessionId: string
+  status: 'error' | 'warning'
+  kb: number
+  items: number
+  blobKb: number
+  /** Share (0-100) of tool output_blob inside the member session's stored bytes. */
+  blobPct: number
+  warnKb: number
+  errKb: number
+}
+
+export interface DoctorGroupBloatSchedule {
+  id: string
+  shortId: string
+  name: string
+}
+
+/**
+ * Group-chat bloat only: one aggregated card per room (group or thread) with the flagged member
+ * rows, in-group schedule dark mines, and the projected Mobile first-screen effect of removal.
+ */
+export interface DoctorGroupBloat {
+  groupName: string
+  scope: 'group' | 'thread'
+  threadName?: string | null
+  flaggedCount: number
+  totalMembers: number
+  errorCount: number
+  warningCount: number
+  firstKb?: number | null
+  projectedKb?: number | null
+  members: DoctorGroupBloatMember[]
+  automations: DoctorGroupBloatSchedule[]
+}
+
 export interface DoctorFindingMetric {
   currentKb: number
   limitKb: number
@@ -46,6 +84,8 @@ export interface DoctorFinding {
   issueDraft?: DoctorIssueDraft | null
   /** Safe one-line summary with no message text. */
   safeSummary?: string
+  /** Aggregated per-room group bloat payload (v1.9.1+); members stay fine-grained underneath. */
+  groupBloat?: DoctorGroupBloat
   /** Owning bot display name when the finding is about one bot. */
   botName?: string
   /** Commands the sidebar can copy. Text is a command, never message contents. */

@@ -1631,6 +1631,45 @@ html.light .btn-heal {
   color: var(--muted);
 }
 
+.tri-hint.is-ban {
+  color: var(--err);
+  border: 1px solid color-mix(in srgb, var(--err) 30%, var(--line));
+  border-left: 3px solid var(--err);
+  background: var(--err-bg);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-weight: 600;
+}
+
+.tri-hint.is-screen {
+  font-family: var(--mono);
+}
+
+.tri-hint.is-auto-mine {
+  color: var(--warn);
+}
+
+.group-bloat-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.group-bloat-members .tri-row {
+  align-items: flex-start;
+}
+
+.group-bloat-members .tri-row .tri-dot {
+  margin-top: 5px;
+}
+
+.group-bloat-members .tri-row-text {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
 .tri-single-metric {
   display: inline-flex;
   align-items: center;

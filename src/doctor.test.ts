@@ -1039,11 +1039,29 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
     id: 'group-chat-bloat-grp00001-alpha-bot',
     dimension: 'home_chat_bloat',
     severity: 'error' as const,
-    title: '群聊「测试群」alpha-bot 会话严重膨胀 (4200.0 KB)',
-    evidence: 'session=bot-group-member-demo0001, items=3200, bytes=4300800 (阈值 3500 KB), 请移出再加回刷新',
+    title: '群聊「测试群」成员会话膨胀 · 严重 1 席',
+    evidence: 'session=bot-group-member-demo0001, items=3200, bytes=4300800 (阈值 3.4 MiB), 请移出再加回刷新',
     fixable: false,
     fixAction: null,
     fixLabel: null,
+    groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-grp00001',
+    groupBloat: {
+      groupName: '测试群',
+      scope: 'group',
+      threadName: null,
+      flaggedCount: 1,
+      totalMembers: 5,
+      errorCount: 1,
+      warningCount: 0,
+      firstKb: 187,
+      projectedKb: 10650,
+      members: [{
+        botName: 'alpha-bot', agent: 'antigravity', sessionId: 'bot-group-member-demo0001',
+        status: 'error', kb: 4200.0, items: 3200, blobKb: 1100.0, blobPct: 21, warnKb: 1500, errKb: 3500,
+      }],
+      automations: [],
+    },
+    copyCommands: [{ id: 'group-chat-bloat-grp00001:swap-list', label: '复制换群清单', text: '群「测试群」换群清单' }],
   }
   const snap = makeSnapshot({
     status: 'error',
@@ -1105,6 +1123,10 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
   assert.equal(res.summary.totalDimensions, 7)
   assert.equal(res.telemetry?.groupChats?.length, 1)
   assert.equal(res.telemetry?.groupChats?.[0]?.kb, 4200.0)
+  // v1.9.1: the aggregated per-room groupBloat payload survives the worker pipeline untouched
+  assert.equal(res.findings?.[0]?.groupBloat?.members?.[0]?.botName, 'alpha-bot')
+  assert.equal(res.findings?.[0]?.groupBloat?.members?.[0]?.blobPct, 21)
+  assert.equal(res.findings?.[0]?.copyCommands?.[0]?.label, '复制换群清单')
 
   const c1 = await activeWorker.request('doctor.consult', {
     symptom: groupFinding.title,
@@ -1121,6 +1143,61 @@ test('group-chat-bloat findings preserve telemetry.groupChats and deduplicate co
   assert.equal(c2.ok, true)
   assert.equal(c2.alreadyDispatched, true)
   assert.equal(cliCalls.filter((c) => c.includes('orchestration') && c.includes('send')).length, sendsBefore)
+})
+
+test('panel renders aggregated group bloat card with member rows, schedule mines and swap list', () => {
+  const snap = {
+    ...makeSnapshot(),
+    findings: [{
+      id: 'group-chat-bloat-grp00001',
+      dimension: 'home_chat_bloat',
+      severity: 'error' as const,
+      title: '群聊「测试群」成员会话膨胀 · 严重 1 席',
+      evidence: '群聊「测试群」：alpha-bot（pi）严重 4.1 MiB / 3200 条，工具占 70%。',
+      fixable: true,
+      fixAction: 'move_automation_runs_in:05a2b06d-5981-4d24-87e5-331ed2c950a4',
+      fixLabel: '迁走群内定时',
+      groupKey: 'group-chat-bloat-freeze-risk:group-chat-bloat-grp00001',
+      groupTitle: 'Bot 群聊会话过大（别移出，会撑爆手机端）',
+      summary: '测试群 · 严重 1 席',
+      hint: '别移出单个 Bot：移出会冻结工具快照撑爆手机端首屏。正确做法：先迁走群内定时 → 建新群拉同批 Bot → 整组删旧群。',
+      steps: ['群聊「测试群」：别移出超标成员（严重 1 席）', '迁走群内定时：orca automations edit <id> --runs-in new'],
+      metric: { currentKb: 4200, limitKb: 3500 },
+      freezeCheck: { state: 'unsafe' as const, firstKb: 187, projectedKb: 10650 },
+      groupBloat: {
+        groupName: '测试群',
+        scope: 'group' as const,
+        threadName: null,
+        flaggedCount: 1,
+        totalMembers: 5,
+        errorCount: 1,
+        warningCount: 0,
+        firstKb: 187,
+        projectedKb: 10650,
+        members: [{
+          botName: 'alpha-bot', agent: 'pi', sessionId: 'bot-group-member-demo0001',
+          status: 'error' as const, kb: 4200, items: 3200, blobKb: 2900, blobPct: 70, warnKb: 800, errKb: 1800,
+        }],
+        automations: [{ id: '05a2b06d-5981-4d24-87e5-331ed2c950a4', shortId: '05a2b06d', name: '每日 09:05 早报' }],
+      },
+      copyCommands: [{ id: 'group-chat-bloat-grp00001:swap-list', label: '复制换群清单', text: '群「测试群」换群清单\n成员：alpha-bot' }],
+    }],
+  }
+  const { ctx, els } = renderDoctorPanel('zh-CN', snap as unknown as Record<string, unknown>)
+  runInContext(`snapshot = ${JSON.stringify(snap)}; renderFindings(snapshot)`, ctx)
+  const html = els.findingsBody.innerHTML
+  // One red ban instruction, aggregated member row with tool share, screen projection, schedule mine
+  assert.ok(html.includes('tri-hint is-ban'))
+  assert.ok(html.includes('group-bloat-members'))
+  assert.ok(html.includes('工具占 70%'))
+  assert.ok(html.includes('手机首屏 187 KB → 移出后约 10.4 MiB'))
+  assert.ok(html.includes('每日 09:05 早报 (05a2b06d)'))
+  assert.ok(html.includes('is-auto-mine'))
+  // Executable exits: allowlisted move fix + group swap copy list
+  assert.ok(html.includes('data-fix="move_automation_runs_in:05a2b06d-5981-4d24-87e5-331ed2c950a4"'))
+  assert.ok(html.includes('迁走群内定时'))
+  assert.ok(html.includes('data-copy-cmd='))
+  assert.ok(html.includes('复制换群清单'))
 })
 
 test('trend sampling throttles to 30 minutes, prunes old samples, and reports readiness after 6 hours', () => {
